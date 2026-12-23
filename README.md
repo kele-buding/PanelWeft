@@ -6,10 +6,11 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 ## 软件设计
 
-当前以 [SRS v1.0](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 和[概要设计 v1.0](./docs/software-architecture-design-v1.0.md) 为基线，正在核对两个模块的公共接口需求。
+当前需求以 [SRS v1.1](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.0](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。
 
 - [概要设计 Word 版](./02-小组文档资料/02%20详细设计/PanelWeft_软件概要设计说明书.docx) 按课程模板排版。
-- [公共接口需求清单](./docs/design-preparation/public-interface-requirements.md) 汇总 A、B 的调用需求、职责分歧、待确认事项及联调样例，供联合评审。
+- [公共接口契约说明书 v1.0](./docs/design/public-interface-contract-v1.0.md) 给出 Java 签名、数据约束、联合时序和验收场景，可[按 PI 编号查方法](./docs/design/public-interface-contract-v1.0.md#12-需求追踪)。
+- [公共接口需求清单确认版](./docs/design-preparation/public-interface-requirements.md) 记录 35 项能力、原报告来源、R1～R9 决议和待验证事项。
 - [设计准备任务书](./docs/design-preparation/design-preparation-taskbook.md) 说明两位模块负责人的交付要求。
 
 ## 需求分析与项目资料
