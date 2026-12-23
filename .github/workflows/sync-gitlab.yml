@@ -1,0 +1,79 @@
+name: Sync main to GitLab
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: course-gitlab-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main' && github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: course-gitlab
+      deployment: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync history to the course repository
+        shell: bash
+        env:
+          GITLAB_URL: ${{ secrets.GITLAB_URL }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_BRANCH: ${{ vars.GITLAB_BRANCH }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          if [[ -z "$GITLAB_TOKEN" ]]; then
+            echo '尚未同步。请在 course-gitlab 环境添加 GITLAB_TOKEN，再手动运行此工作流。' >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning::Missing GITLAB_TOKEN in course-gitlab. No commits were pushed.'
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            exit 0
+          fi
+          if [[ ! "$GITLAB_URL" =~ ^https://gitlab\.omniedu\.com/[A-Za-z0-9._/-]+\.git$ ]]; then
+            echo '::error::Check the course-gitlab GITLAB_URL secret. Use the HTTPS clone URL.'
+            exit 1
+          fi
+          echo "::add-mask::${GITLAB_URL%.git}"
+
+          # 令牌只由 Git 在需要密码时读取，不写入远端地址或 Git 配置。
+          export GIT_ASKPASS="$RUNNER_TEMP/course-gitlab-askpass"
+          cat > "$GIT_ASKPASS" <<'SH'
+          #!/bin/sh
+          printf '%s\n' "$GITLAB_TOKEN"
+          SH
+          chmod 700 "$GIT_ASKPASS"
+          course_git() {
+            git -c credential.helper= -c credential.username=git -c http.followRedirects=false "$@"
+          }
+
+          # 默认跟随 GitLab 的 HEAD。只有空仓库才自动创建 main。
+          target="$GITLAB_BRANCH"
+          if [[ -z "$target" ]]; then
+            refs=$(course_git ls-remote --symref "$GITLAB_URL" HEAD 'refs/heads/*')
+            if [[ -z "$refs" ]]; then
+              target=main
+            else
+              target=$(awk '$1 == "ref:" && $3 == "HEAD" { sub(/^refs\/heads\//, "", $2); print $2 }' <<< "$refs")
+              if [[ -z "$target" ]]; then
+                echo '::error::Cannot identify the GitLab default branch. Set GITLAB_BRANCH in course-gitlab.'
+                exit 1
+              fi
+            fi
+          fi
+          git check-ref-format "refs/heads/$target"
+          course_git push "$GITLAB_URL" "HEAD:refs/heads/$target"
+          printf '已将 GitHub main 的提交 `%s` 同步到 GitLab 的 `%s` 分支。\n' \
+            "$(git rev-parse --short HEAD)" "$target" >> "$GITHUB_STEP_SUMMARY"
