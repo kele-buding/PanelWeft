@@ -1,0 +1,6 @@
+package org.panelweft.ui;
+
+public enum View {
+    PROJECTS, LIBRARY, EDIT, HISTORY, COMPARE, TRACE, IMPACT, PLAN,
+    GENERATE, TASK, CANDIDATE, FRAME, PAGE, EXPORT, SETTINGS
+}

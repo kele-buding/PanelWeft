@@ -1,0 +1,84 @@
+package org.panelweft.app;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.panelweft.api.AssetId;
+import org.panelweft.api.DraftId;
+import org.panelweft.api.Position;
+import org.panelweft.api.ProjectId;
+import org.panelweft.api.Ref;
+import org.panelweft.api.Session;
+import org.panelweft.api.SessionId;
+import org.panelweft.api.VersionId;
+import org.panelweft.ui.Location;
+import org.panelweft.ui.View;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** The same registrations used by the graphical launcher, without starting JavaFX in CI. */
+class ViewRegistryTest {
+    private final ViewRegistry registry = new ViewRegistry();
+    private final StartViews pages = new StartViews();
+    private final StartViews.Tools tools = new StartViews.Tools();
+
+    @Test void installsNavigationAndProvidersInOrderExactlyOnce() {
+        var entries = new ArrayList<>(StartViews.navigation());
+        registry.register(entries, List.of(tools), List.of(pages));
+        entries.clear();
+        assertEquals(List.of(StartViews.HOME, StartViews.SETTINGS),
+                registry.entries().stream().map(entry -> entry.destination(Optional.empty())).toList());
+        for (var entry : registry.entries()) {
+            assertTrue(entry.visible(Optional.empty()));
+            var target = entry.destination(Optional.empty());
+            assertSame(pages, registry.provider(target.view()));
+            assertTrue(registry.panes().getFirst().supports(target));
+        }
+        assertNull(registry.provider(View.GENERATE));
+        assertThrows(IllegalStateException.class,
+                () -> registry.register(List.of(), List.of(), List.of()));
+    }
+
+    @Test void rejectsConflictingRoutesAndKeysWithoutPartialInstallation() {
+        var entry = new StartViews.Entry(tools.key(), "重复标识", StartViews.HOME);
+        assertThrows(IllegalArgumentException.class,
+                () -> registry.register(List.of(entry), List.of(tools), List.of(pages)));
+        assertThrows(IllegalArgumentException.class,
+                () -> registry.register(StartViews.navigation(), List.of(), List.of(pages, new StartViews())));
+        registry.register(StartViews.navigation(), List.of(tools), List.of(pages));
+        assertSame(pages, registry.provider(View.PROJECTS));
+    }
+
+    @Test void changingSlotReusesTabButChangingVersionOrSessionDoesNot() {
+        var session = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var version = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
+        var top = pageKey(session, version, Position.TOP);
+        assertEquals(top, pageKey(session, version, Position.BOTTOM));
+        var second = new Ref(version.asset(), new VersionId(UUID.randomUUID()));
+        assertNotEquals(top, pageKey(session, second, Position.TOP));
+        var reopened = new Session(session.project(), new SessionId(UUID.randomUUID()));
+        assertNotEquals(top, pageKey(reopened, version, Position.TOP));
+    }
+
+    @Test void unsavedEditorsHaveDistinctDraftIdentity() {
+        var session = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        assertNotEquals(editorKey(session), editorKey(session));
+    }
+
+    private static Location pageKey(Session session, Ref version, Position slot) {
+        return ViewRegistry.identity(new Location(View.PAGE, session, null, version, null, null,
+                slot, null, null, null, null, null));
+    }
+
+    private static Location editorKey(Session session) {
+        return ViewRegistry.identity(new Location(View.EDIT, session, null, null, null,
+                new DraftId(UUID.randomUUID()), null, null, null, null, null, null));
+    }
+}

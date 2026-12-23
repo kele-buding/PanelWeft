@@ -4,6 +4,12 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 例如，角色的袖章从圆形改成菱形后，创作者可以查出哪些画格沿用了旧设定，再逐一决定保留、修改或重新生成。
 
+## 工程启动
+
+使用 JDK 21，在根目录运行 `./mvnw clean verify`，再运行 `java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar`。Windows 使用 `.\mvnw.cmd clean verify`。
+
+当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
+
 ## 软件设计
 
 当前需求以 [SRS v1.1](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.0](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。
