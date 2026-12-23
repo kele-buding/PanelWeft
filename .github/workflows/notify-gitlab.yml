@@ -1,0 +1,16 @@
+name: Notify GitLab sync
+
+on:
+  push:
+    branches-ignore: [main]
+
+# 只发出 workflow_run 事件。此处不检出代码，也不访问 course-gitlab。
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo '已通知主分支工作流检查 GitLab 同步。'
