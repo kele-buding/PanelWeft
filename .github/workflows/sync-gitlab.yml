@@ -1,0 +1,110 @@
+name: Sync branches to GitLab
+
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: ["Notify GitLab sync"]
+    types: [completed]
+  # 旧分支没有通知工作流，定时检查可补上这些提交。
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: course-gitlab-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.deleted != true &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: course-gitlab
+      deployment: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync history to the course repository
+        shell: bash
+        env:
+          GITLAB_URL: ${{ secrets.GITLAB_URL }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_BRANCH: ${{ vars.GITLAB_BRANCH }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          if [[ -z "$GITLAB_TOKEN" ]]; then
+            echo '尚未同步。请在 course-gitlab 环境添加 GITLAB_TOKEN，再手动运行此工作流。' >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning::Missing GITLAB_TOKEN in course-gitlab. No commits were pushed.'
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            exit 0
+          fi
+          if [[ ! "$GITLAB_URL" =~ ^https://gitlab\.omniedu\.com/[A-Za-z0-9._/-]+\.git$ ]]; then
+            echo '::error::Check the course-gitlab GITLAB_URL secret. Use the HTTPS clone URL.'
+            exit 1
+          fi
+          echo "::add-mask::${GITLAB_URL%.git}"
+
+          # 令牌只由 Git 在需要密码时读取，不写入远端地址或 Git 配置。
+          export GIT_ASKPASS="$RUNNER_TEMP/course-gitlab-askpass"
+          cat > "$GIT_ASKPASS" <<'SH'
+          #!/bin/sh
+          printf '%s\n' "$GITLAB_TOKEN"
+          SH
+          chmod 700 "$GIT_ASKPASS"
+          course_git() {
+            git -c credential.helper= -c credential.username=git -c http.followRedirects=false "$@"
+          }
+
+          # main 先推到课程仓库的默认分支，避免空仓库误用功能分支作为默认分支。
+          refs=$(course_git ls-remote --symref "$GITLAB_URL" HEAD 'refs/heads/*')
+          target="$GITLAB_BRANCH"
+          if [[ -z "$target" ]]; then
+            if [[ -z "$refs" ]]; then
+              target=main
+            else
+              target=$(awk '$1 == "ref:" && $3 == "HEAD" { sub(/^refs\/heads\//, "", $2); print $2 }' <<< "$refs")
+              if [[ -z "$target" ]]; then
+                echo '::error::Cannot identify the GitLab default branch. Set GITLAB_BRANCH in course-gitlab.'
+                exit 1
+              fi
+            fi
+          fi
+          git check-ref-format "refs/heads/$target"
+          sync_branch() {
+            local oid="$1" branch="$2"
+            if grep -Fxq -- "$oid"$'\t'"refs/heads/$branch" <<< "$refs"; then
+              return 0
+            fi
+            course_git push "$GITLAB_URL" "$oid:refs/heads/$branch" || return 1
+            printf '已同步 `%s` 到 GitLab 分支 `%s`。\n' "${oid:0:12}" "$branch" >> "$GITHUB_STEP_SUMMARY"
+          }
+          sync_branch "$(git rev-parse HEAD)" "$target"
+
+          # 只传送 Git 对象，不检出或执行其他分支的代码。保留 GitLab 独有的分支。
+          branches=$(git for-each-ref --format='%(objectname) %(refname:strip=3)' refs/remotes/origin/)
+          failed=0
+          while read -r oid branch; do
+            case "$branch" in ''|HEAD|main) continue ;; esac
+            if [[ "$branch" == "$target" ]]; then
+              echo '::warning::A GitHub branch conflicts with the GitLab target for main. Skipping it.'
+              continue
+            fi
+            sync_branch "$oid" "$branch" || failed=1
+          done <<< "$branches"
+          if (( failed )); then exit 1; fi
+          echo '分支检查完成。未强制覆盖或删除 GitLab 历史。' >> "$GITHUB_STEP_SUMMARY"
