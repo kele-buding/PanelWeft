@@ -1,12 +1,13 @@
 # PanelWeft 详细设计说明书 · 核心资产引擎与公共基础设施
 
-**组长分册　v0.1 · 评审稿**　编制责任为组长，审核、批准及日期待实际评审登记。工程参照 [PR #3 的 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。本册与[测试与实现计划](verification-and-plan.md)配套。
+**组长分册　v0.2 · 评审稿**　编制责任为组长，审核、批准及日期待实际评审登记。工程参照 [PR #3 的 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。本册与[测试与实现计划](verification-and-plan.md)配套。
 
 **表 1　修订与证据状态**
 
 | 版本 | 基于 | 修订范围 | 证据状态 |
 | --- | --- | --- | --- |
 | 0.1 | SRS v1.1、概要 v1.0、契约 v1.0 | 首次细化 F01～F03、项目存储、工作台与联测边界 | 设计待评审，生产行为待实现与验证 |
+| 0.2 | 同上，基线与接口未变 | 本轮审查 D01～D03，明确章版基准、引用断点与解码预算，配套计划见 J19～J24 | 设计待评审，新增场景待实现 |
 
 **阅读顺序**　[引言](#intro) · [程序系统结构](#structure) · [版本](#f01) · [依赖与复核](#f02) · [增量更新](#f03) · [持久化](#storage) · [工作台](#ui) · [公共运行机制](#runtime) · [追踪](#coverage) · [风险与变更](#risks)
 
@@ -126,7 +127,7 @@ F01，主责 SRS-C01～C04，均为 P0。受理 PI-03、04、06、08、09、15�
 #### 3.1.4 输入信息
 
 - 一次列表请求传 `Window` 和 `Filter`。名称以 `strip()` 去首尾空白，再用 `Locale.ROOT` 转小写生成比较键。搜索是文字包含，空片段不过滤，SQL 用绑定参数与 `instr`，不解释通配符。按键、资产 UUID 升序。默认 MANAGE 排除停用，显式管理与 TRACE 能查旧稿。SELECT、GENERATE、LAYOUT 结合类型和可用性判断新选资格。
-- 单版查 `Ref`，历史列表查 `AssetId`，对照按从左到右给同一资产两个 Ref。任何写入先核实当前项目。编辑保存传 `Write.submitted`，次序非负。追加传原版和 `baseLinkRevision`，新建两者皆空。正文、名称、来源备注、变更说明按契约 §§3.2、4.1 保留语义。图片来自已核实的资源，不能凭任意路径构造引用。
+- 单版查 `Ref`，历史列表查 `AssetId`，对照按从左到右给同一资产两个 Ref。任何写入先核实当前项目。编辑保存传 `Write.submitted`，次序非负。`AssetEdit` 追加传原版和 `baseLinkRevision`，新建两者皆空。整书只以 `NovelEdit.base` 和 `ChapterEdit.base` 表达版本依据，图修订由 Core 读取并复验。正文、名称、来源备注、变更说明按契约 §§3.2、4.1 保留语义。图片来自已核实的资源，不能凭任意路径构造引用。
 - 切换传 `current,target`，恢复传 `current,source,linkRevision`，启停传 `current,expected,active,usageRevision`。均以曾展示给用户的值为准。来自不可信视图的名称、相同行号、页码均不能替代精确版本。
 
 #### 3.1.5 输出信息
@@ -167,10 +168,23 @@ F01  ·  正式稿登记内部步骤
 | 正式入口 | 具体判定与结果 |
 | --- | --- |
 | `save`、`importImage` | 设定正文保存描述。脚本的剧情、动作、对白至少一项非空。既有分镜允许空白待补。手修锁定原 FRAME，使用准备凭据或该稿受保护原件。普通手工记录 MANUAL，导入与外部手修记录 IMPORTED，真实或模拟候选按来源记录 GENERATED，另由 Mode 区分。导入按批固定类型、逐文件提交。 |
-| `saveNovel` | 首导非空源文、至少一章。按 UTF-16 左闭右开验证每段从上一段 end 开始、不切断 CRLF 或代理对，最后到全文长度。标题非空，正文可空。A 负责单章或 P1 识别及预览。后续只交整书基准、成员、删除集合与改稿，不重送 source。校验本地号与章身份唯一，旧章原稿与该组合匹配，缺章须等于确认移除集合。改章增章版，调序仅增书版，任一冲突整单拒绝。 |
+| `saveNovel` | 首导非空源文、至少一章。按 UTF-16 左闭右开验证每段从上一段 end 开始、不切断 CRLF 或代理对，最后到全文长度。标题非空，正文可空。A 负责单章或 P1 识别及预览。后续只交整书基准、成员、删除集合与改稿，不重送 source。校验本地号与章身份唯一，按下述规则核对旧章归属与编辑基准，缺章须等于确认移除集合。改章增章版，调序仅增书版，任一冲突整单拒绝。 |
 | `saveShots` | 对项目完整有序列表验结构修订，新项无 base 且有 SHOT 内容，既有项编辑基准一致。复制分配新身份，移除逐一验 Usage 修订并保留历史。按脚本筛选时从现有全序找出确切脚本版的槽位，仅允许在这些槽位内置换同一成员集合，不增删、复制或夹带编辑。分镜当前版、筛选归属或全序改变，均推进 shot_rev。 |
 | `savePage`、`reorderPages` | 新页核对 orderRevision，版、页格边、末尾成员和页序修订一起写。旧页核对原页与 linkRevision。单格 FULL，双格 TOP、BOTTOM，切单格需明确 keepFrom。拒绝用改版式绕过局部换图。调页序核对完整成员置换，只推进 page_rev。 |
 | `replaceSlots`、`adopt` | 前者验证勾选位置与其余逐因决定，后者在联合事务接收 B 核实过的候选。共用正式登记和影响计算，分别见 §3.3、§4。 |
+
+**整书修订的判定顺序（审查 D01）。** `StructureOperations` 对非首导先检查 `N = NovelEdit.base` 与原文当前 Ref。二者不一致即返回 `CHECK / VERSION_CONFLICT` 和 `Problem.differences` 中的 `Change(N, 当前原文)`。从历史版继续时，可以先对照并将改动逐章移到现行组合，也可以明确执行 `switchTo` 或 `restore` 后重读原文。两项历史操作各有独立确认、操作键和事务，只改变原文当前指向，恢复另存还追加一份复用原章版的书版。以重读的书版为 N，按 AssetId 比对新增、保留和移除的章，差异由 A 展示、用户取舍。历史章若已退出当前组合，可明确将其文字作为新章录入，沿用原身份则须先切回或恢复包含该章的组合。不得按序位覆盖、静默丢稿或把历史组合直接当现行组合提交。
+
+从 `chapter_member(N)` 建立按章 AssetId 索引的有序清单。对每个旧章，M 是清单锁定的章版，B 是 `ChapterEdit.base` 指定的编辑起点，C 是该章独立的 `asset.current_id` 所指版。M、B、C 须同属本项目同一章，B 须可核实。若旧章不属于 N，按非法引用拒绝。提交时按以下次序处理，先识别未改动的组合成员，再检查会改变用版的编辑。
+
+1. 新章以唯一 `local` 和空 B 提交，创建独立启用资产，首版为 1，当前指向首版。旧章不得借空 B 冒充原身份。未列入的旧章身份集合须恰等于已确认的 `removed`，只从新组合移除，不停用、不删除、不移动章指针。
+2. B = M 且标题、正文与 M 相同，直接复用 M。即使 C 已变化，调序也只新增书版。组合及书名均未变走普通等价分支。
+3. 改章或明确更换用版时，B ≠ C 即整单返回 `CHECK / VERSION_CONFLICT`，用 `Change(B,C)` 标出冲突，保留全书输入。用户可撤去该章改动保留 M，或对照 B 与 C 后明确以 C 为新起点，手动保留、调整或舍弃自己的文字，再以同稿更高次序和新操作键提交。B = C 时，即使 B ≠ M 也允许继续。内容等于 C 则组合选用 C，不重建章版。否则在该章历史最大号后另存，章指针移到新版，组合引用新版。
+4. `VersionWriter` 在同一写事务复核 N、成员归属、改章与换版所依据的 C 及图修订，冲突则整批回滚。新章、改章、原文新组合、相应指针、影响差集、草稿交接与成功回执一并提交，提交后才通知。先前单独确认的切换或恢复不随本次失败撤销。
+
+**例。** 书 1 为 [上 1，下 1]，修订成书 2 [上 1，下 2]。切回书 1 时下章当前仍为 2。只调序得到书 3 [下 1，上 1]，下章仍为 2。此时据下 1 改字会遇到 B = 下 1、C = 下 2 的冲突。对照后改以 2 为起点并保留不同的新文字，提交得到下 3 和书 4 [下 3，上 1]。若此后独立切回下 1，书 4 仍读下 3。另将书 1 恢复另存为书 5 只复用 [上 1，下 1]，不重建章节。
+
+**在用与影响。** F02 比较事务前后的启用资产当前根及沿制作边可达的精确版本。章与原文各自作为根，组合成员及选章出处仅用于还原和核实。新增章进入在用，移除不使仍启用的章退出。书版变化只从实际整书输入追踪，独立切章或恢复章只从该章的实际输入追踪，均不改任何既有组合。改章同时增书版时合并两路影响，保留各原因和位置。旧版若仍由在用成稿实际引用则继续在用，否则退出当前范围，历史仍可查。
 
 **C. 查看、比较与历史操作。** `compare` 先在一个一致读视图组装两份 Detail，用有效 Link 作多重集键。遍历左侧冲抵右侧相同项，未匹配的原位置列 removed，剩余右项按原序列 added。相同位置和用途的一减一增并排标换版，多义时保留两行避免错误配对。均摊时间和额外空间为 O(L+R)，L、R 是两侧边数。文本按字段并排，按行扫描公共前后缀，中间差异块着色，耗时与文本总长度线性，不声称给出最短编辑脚本。章序按成员身份和序位比较，页面按位置比对。图片分侧取得读取句柄，独立等比显示并在切换时关闭，不可读的一侧显示断点。
 
@@ -193,9 +207,9 @@ sequenceDiagram
   participant W as 统一写入器
   participant V as 核心视图
   A->>S: 冻结第 n 次编辑和原版
-  S->>S: 确定意图并读取计算快照
+  S->>S: 读取计算快照，整书核对组合与章版基准
   S->>W: 交付差集和预期修订
-  alt 另一提交已改变原稿
+  alt 原稿或待改章的当前版冲突
     W-->>S: 回滚业务并登记冲突
     S-->>A: CHECK 保留输入
     A->>V: 查看旧稿与现行版
@@ -235,7 +249,7 @@ classDiagram
 | 内部类与持有对象 | 关键内部操作和失败处理 |
 | --- | --- |
 | AssetQueries，持版本、资源与关系仓储 | `loadExact(ref,purpose)` 组装 Detail。先查项目与资产，再查版归属，分别报 SESSION_INVALID、ASSET_MISSING、VERSION_MISSING。`freezeExport` 由同一读取快照取得并保护原件，见 §4.7 和 §6.4 |
-| AssetCommands、StructureOperations，持 VersionWriter 与结构仓储 | `stage(edit,base)` 生成按本地稿关联的候选变化集。结构变更校验失败返回 STRUCTURE_CONFLICT，字段不合法返回 INVALID_ARGUMENT |
+| AssetCommands、StructureOperations，持 VersionWriter 与结构仓储 | `stage(edit,base)` 生成按本地稿关联的候选变化集。`StructureOperations.resolveChapter(M,B,C,edit)` 判定复用、换用、增版或 VERSION_CONFLICT。分镜及页序修订冲突返回 STRUCTURE_CONFLICT，字段不合法返回 INVALID_ARGUMENT |
 | VersionWriter，持编码器、写入协调器及 F02、F03 组件 | `prepare(snapshot,changes)` 返回拟增版本及影响差集。`append(prepared)` 只在已绑定写事务内分号、落表、组装 Binding。图依据变化时抛弃预计算 |
 | VersionOperations，持资产与关系仓储 | `diff(left,right)` 返回左右详情和增删引用。`move(current,target)` 复验后只移指针。`restore` 经 VersionWriter 登记，不可读返回 RESOURCE_UNREADABLE |
 
@@ -301,7 +315,7 @@ flowchart LR
 | 生成画格 | 采用候选的实际 inputs，其中 SOURCE → SHOT 一次，其余为确认使用的角色、场景文本版 | 与 GenerationSource 逐项一致。重绘目标单独保留，不附加制作边 |
 | 页面 | PANEL → FRAME | 对应 FULL 或 TOP、BOTTOM。逐处等同正式布局，不允许通过更正改变画面 |
 
-原文章节组合、分镜或页面编排、复制与恢复来源不作为制作边。非法用途、缺版、跨项目、资产自引返回 `FAILED / ILLEGAL_REFERENCE`，新增选材若原件不可读返回 RESOURCE_UNREADABLE。现有不可读引用仍允许查询、定位和纠正，不能静默删除。映射依 SRS-A08 与 C06/T07 覆盖借鉴历史画格的正例，初始化 Fake 的较窄支持范围不能充当正式拒绝规则。
+原文章节组合、分镜或页面编排、复制与恢复来源不作为制作边。新提交引用的非法用途、缺版、跨项目、资产自引返回 `FAILED / ILLEGAL_REFERENCE`，新增选材若原件不可读返回 RESOURCE_UNREADABLE。现有不可读引用仍允许查询、定位和纠正，不能静默删除。映射依 SRS-A08 与 C06/T07 覆盖借鉴历史画格的正例，初始化 Fake 的较窄支持范围不能充当正式拒绝规则。
 
 #### 3.2.5 输出信息
 
@@ -334,7 +348,7 @@ F02  ·  analyze(before, after, changes)
   live(graph) ← 在全部启用资产的当前版同时入队，沿 out 遍历的可达闭包
   L0, L1 ← live(before), live(after)
   seeds ← 当前指向或启停发生变化之资产的所有实际用版
-  seeds 并入 资源异常的全部持有版、出边变化的成稿、L0 与 L1 的对称差
+  seeds 并入 原件状态变化的全部持有版、内容访问状态变化的实际版、出边变化的成稿、L0 与 L1 的对称差
   affected ← 两图分别从 seeds 沿 users 做多源 BFS 后取并集，含种子
   对 affected 中离开 L1 的版本，撤出当前清单并保留历史
   在 after 中从 affected ∩ L1 沿 out 找出仍可贡献原因的完整上游
@@ -355,13 +369,23 @@ F02  ·  analyze(before, after, changes)
 | --- | --- | --- |
 | CHANGED | 实际输入版、现行目标版与该上游 current_epoch | 仅实际版不同于现行目标时成立。OPEN 经 KEEP 转 KEPT，DEFER 转 DEFERRED，MANUAL 或 GENERATE 转 TO_UPDATE。只有本次决定生效，其他输出不继承。目标换为 V3 时结束旧目标的当前待办并另建新原因 |
 | DISABLED | 被使用的停用版本与该资产 active_epoch | 重新启用或在用引用确已解除才解决。保留引用和历史，不接受 KEEP |
-| BROKEN | 原件失效按 ResourceId 与连续 failure_round 合并，实际持有版按资产、版本 UUID 升序取首。非文件断点按实际输入及连续故障依据区分 | 位置取所有仍有效的证据。原件恢复或路径消失时逐条撤证，最后一个受影响位置解除才 RESOLVED。复发用新轮次，保留历史 |
+| BROKEN | 原件失效按 ResourceId 与连续 failure_round 合并，实际持有版按资产、版本 UUID 升序取首。版本内容不可读按实际 Ref 与 content_round 合并 | 位置取所有仍有效的证据。相应故障复验消除或路径消失时逐条撤证，最后一个受影响位置解除才 RESOLVED。复发用新轮次，保留历史 |
 
 `review` 只处理 CHANGED，先复验目标和原因修订。过期时返回版本差异或状态冲突，禁止沿用按钮点击时的旧决定。暂缓仍在待查。转待更新仅供选择，不自动入计划。`recheck` 只将已消失的原因标为 RESOLVED，系统记录 choice 为空并写明依据。纯历史退出当前清单与原因消失分别处理，重新在用须复查，不能将 KEPT 的旧触发复用给新变化。
 
-**D. 按需返回路径。** `trace` 逐深度返回从起点出发的非空路径，`paths` 只返回通向选定原因实际输入的完整路径，资源归并时允许多个持有版。优先从位置证据子图剪枝。邻接按遍历到的资产 UUID、版本 UUID、位置、用途及稳定序号排序。按深度递增做限深迭代 DFS，保留当前栈而不缓存整层路径，命中目标深度才产出。原件缺失但版和边仍可查时标记 broken 并沿已知边继续，保留其他原因。版本确实不可定位时仅在该断点的目标深度输出一次并停止该支。不同路径可再次访问汇合点，禁止全局路径去重。
+**D. 按需返回路径。** `trace` 逐深度返回从起点出发的非空路径，`paths` 只返回通向选定原因实际输入的完整路径，资源归并时允许多个持有版。优先从位置证据子图剪枝。邻接按遍历到的资产 UUID、版本 UUID、位置、用途及稳定序号排序。按深度递增做限深迭代 DFS，保留当前栈而不缓存整层路径，命中目标深度才产出。原件缺失或内容不可读但版和边仍可查时标记 broken 并沿已知边继续，保留其他原因。只读诊断中版本记录确实缺失时仅在该断点的目标深度输出一次并停止该支。不同路径可再次访问汇合点，禁止全局路径去重。
 
-按结果顺序跳过 offset，最多读 limit+1 条以判定 nextOffset。分页依据用覆盖关系、有效性及问题证据变更的 data_rev，后页不符返回 STALE_QUERY。可在同一请求、同修订下保留一个可丢弃的遍历栈，失效后从头定位。最大深度不超过 V−1，额外空间 O(深度 × (limit+1))，时间按实际扫描的前缀数与复制的边数计，深页重扫可能昂贵，完整输出最坏指数级。检查取消和会话，首屏只取局部列表。折叠图不写数据库。
+按结果顺序跳过 offset，最多读 limit+1 条以判定 nextOffset。分页依据用覆盖关系、有效性及问题证据变更的 data_rev，后页不符返回 STALE_QUERY。可在同一请求、同修订下保留一个可丢弃的遍历栈，失效后从头定位。完整图最大深度不超过 V−1。只读诊断另允许最后一条指向缺失记录的断边，额外空间 O(深度 × (limit+1))，时间按实际扫描的前缀数与复制的边数计，深页重扫可能昂贵，完整输出最坏指数级。检查取消和会话，首屏只取局部列表。折叠图不写数据库。
+
+**E. 断点分类与读写边界（审查 D02）。** 先判断库及归属是否可信，再判断版本内容、原件是否可用。沿 `version_link` 的有效组读取，不从内容 JSON 反推缺失输入。先以 `(input_asset_id,input_id)` 还原 `Link.input`，以可空的 `(source_novel_asset_id,source_novel)` 还原章出处，保留用途、位置、备注和章序。对实际版、输入资产及其当前版分别按身份做 `LEFT JOIN`。实际号只取实际版，当前 Ref 只取可核实指针，当前号只取该指针对应行。反查同样保留原边方向及每一位置，不能以目标表内联筛掉断点。
+
+1. **图片原件缺失。** 版行、资源行及引用完整，仍返回真实版号。`VerifyResource` 排除受控隔离后复核对应文件，确认缺失记 `MISSING`。按 §3.2.7 合并同一原件的实际持有版。修复须在原资源身份下核实摘要、格式与可解码性，缩略图不能作为恢复证据。
+2. **版本内容不可读。** 库检查、归属、引用位置与版号均可信，但已支持格式的个别内容无法还原，例如合法 JSON 中缺必需的正文。详情无法组装时返回 `FAILED / PERSISTENCE_ERROR` 和定位信息，不构造空正文。路径照常显示版号与位置。读操作仅报告线索，`VerifyContent` 在独立快照复读原 Ref，事务外用对应格式解码。重复证实为局部内容故障后，标记 `CORRUPT`，按实际版核对在用下游。版本内容和原件两类故障分别核实，不让其中一项的恢复遮住另一项。
+3. **版本记录缺失。** 已登记的引用找不到对应行、出处或身份冲突，按 §4.4 拒绝正常打开或停写。仅在可信的只读诊断快照中，保留成稿、原始 Ref、位置及最后可核实路径。目标缺行时 `actualNumber=null`，标记 `MISSING` 和 `broken`，仍单独显示可查当前指向及编号。若缺的是出处，保留章版号并标明缺失的书版。仅截断无法延伸的分支，继续其余位置。不得插入 `issue`、补造资产或版本、改外键或以当前版替代。普通用户查询不存在的版本仍为 `VERSION_MISSING`，不凭一次查询失败推断库损坏。
+
+`Summary.content`、`VersionInfo.content` 与 `Edge.access` 按各自对应版合成。已确认的内容 CORRUPT 优先，其次显示原件故障。新建时由写入器对已完成编码和回读校验的内容登记 AVAILABLE。所需各项均已核实可用才返回 AVAILABLE，证据不足沿用上次可靠状态或 UNCHECKED。两个独立原因均保留，修好一项后仍显示另一故障。
+
+前两类在可信、可写的项目中共用 `ImpactAnalyzer`。首次发现、重开扫描和 `recheck` 都复验原身份。按有效边反查在用成稿及位置，写入器复验会话、内容依据、故障轮次和图修订，变化则重算。首次确认从可用或未核实转入故障才增轮次，持续故障只补差异。无在用使用者只记访问状态，后续进入在用时按同轮补登。复验原版内容可完整还原且与已知投影一致，才恢复其访问状态，不由核对器改写快照。仅撤销已消除的证据，保留其他 BROKEN、CHANGED 和 DISABLED。暂时 I/O 失败、预算不足、取消均不推进轮次或解除问题。未知模式、归属或关系投影冲突走 §4.4 的拒绝路径。
 
 #### 3.2.7 处理流程
 
@@ -370,17 +394,19 @@ F02  ·  analyze(before, after, changes)
 ```mermaid
 sequenceDiagram
   participant R as 读取或导出预检
-  participant V as Core 资源核对
+  participant V as Core 原件或内容核对
   participant G as ImpactAnalyzer
   participant W as 项目写入器
-  R-->>V: 按项目和资源合并异常线索
-  V->>V: 查隔离、授权、原件摘要及解码
-  alt 受控隔离或证据不足
+  R-->>V: 按项目及资源或实际版报告线索
+  V->>V: 核验库、归属，再核对原件或版本内容
+  alt 已登记的版本缺行或库不可信
+    V-->>R: 停写，拒绝打开或仅离线只读诊断
+  else 受控隔离、预算不足或证据不足
     V-->>R: 保留上次可靠事实，等待复验
   else 确认失效或恢复
-    V->>G: 全部持有版、连续轮次与访问事实
+    V->>G: 实际版集合、连续轮次与访问事实
     G-->>W: 在用使用者、位置差集和计算依据
-    W->>W: 复验并原子写资源状态与问题
+    W->>W: 复验并原子写访问状态、问题及位置
     opt 确有变化
       W-->>R: 提交后逐项发布 ISSUES_CHANGED
     end
@@ -405,6 +431,7 @@ classDiagram
   TraceCursor --> GraphSnapshot
   ImpactAnalyzer --> GraphSnapshot
   VerifyResource --> ImpactAnalyzer
+  VerifyContent --> ImpactAnalyzer
 ```
 
 **表 11　图与问题处理组件**
@@ -413,9 +440,10 @@ classDiagram
 | --- | --- |
 | GraphSnapshot、GraphValidator | 前者持修订、双向位置边及当前指针。`validate(snapshot,overlay)` 返回验证后的候选图或具体环与位置。禁止修改已发布快照 |
 | ImpactAnalyzer | `analyze(before,after,changes)` 产生影响差集与计算依据，工作队列和已访问集限定本次计算。取消则丢弃差集 |
-| TraceCursor | 持方向、栈、深度、偏移和修订。`page(window)` 返回路径批次，过期丢弃栈 |
-| DependencyOperations | 读 LinkRepository 和 IssueRepository。`correct` 组装完整候选图。`review` 核实决定。`recheck` 复用影响计算或资源核实。结果经统一写入器提交 |
+| TraceCursor | 持方向、栈、深度、偏移和修订。`page(window)` 以 Link 的身份对还原路径批次，仅截断不可定位的分支，过期丢弃栈 |
+| DependencyOperations | 读 LinkRepository 和 IssueRepository。`correct` 组装完整候选图。`review` 核实决定。`recheck` 复验问题修订，对 BROKEN 按 `Issue.resource` 有无分别调用 VerifyResource 或 VerifyContent，其他原因复用影响计算。结果经统一写入器提交 |
 | VerifyResource | 合并同一资源正在核对的事实。`verify(session,resource)` 返回确认状态和证据或暂不能确定。写入失败保留旧状态并待下次核实 |
+| VerifyContent | `verify(session,ref)` 经版仓储与 SnapshotCodec 区分局部解码故障、证据不足及库级错误。仅在第一类或确认恢复时向写入器提交可核实的状态差集 |
 
 #### 3.2.9 应说明的问题与限制
 
@@ -648,9 +676,9 @@ flowchart TB
 **Repository 与服务实例。** 每个已打开项目创建一组仓储，持有该项目受限的语句执行能力，不保留跨请求的 Connection 或 ResultSet。下列方法均为 Core 内部设计，输入中的版本、步骤和操作均已绑定当前项目。
 
 - `AssetRepository.load(ref)` 和 `StructureRepository.members(orderKind)` 返回确切行与有序成员，缺版与合法空列表分开处理。`AssetRepository.append` 只写已分配身份的不可变版本，变更当前指针时用旧指针作条件，未命中整单退出。
-- `LinkRepository.effective(output)` 只联接该版当前 link_rev，反查时先按 input_id 取边，再排除旧修订，切勿按输出资产的 current_id 排除仍在用的旧成稿。`IssueRepository.apply` 接收预计算的原因差集，按旧修订条件更新并追加记录。违反唯一约束时先核对原键，不能吞掉其他人的决定。
+- `LinkRepository.effective(output)` 据成稿当前 link_rev 取边，再按 §3.2.6 E 左联实际版和当前版，反查时先按 input_id 取边，再排除旧修订，切勿按输出资产的 current_id 排除仍在用的旧成稿。`IssueRepository.apply` 接收预计算的原因差集，按旧修订条件更新并追加记录。违反唯一约束时先核对原键，不能吞掉其他人的决定。
 - `PlanRepository.load(planId)` 返回同一修订的步骤、问题与输入。`PlanRepository.apply` 按预期计划修订批量更新，正式完成时校验 result_op 的主绑定等于 result_id，缺项回滚。`OperationRepository.lookup` 同时读取状态、回执与有序子项，成功行缺回执视为存储证据不可信。
-- `DraftOperations` 实现 DraftService，持有 DraftRepository 和 ResourceRepository。按草稿号读取最新稿与下界，判定 §4.6 的转移。`ResourceOperations` 实现 ResourceService，持有 ResourceFiles、ResourceRepository 与写入协调器。读取使用 ImageHandle，在 `close()` 时幂等交还本次保护，关闭后再开流须失败。首次解码异常由 Core 的读取层报告，调用方解码失败时可请求 `inspect` 复验，不添加写服务。
+- `DraftOperations` 实现 DraftService，持有 DraftRepository 和 ResourceRepository。按草稿号读取最新稿与下界，判定 §4.6 的转移。`ResourceOperations` 实现 ResourceService，持有 ResourceFiles、ResourceRepository、写入协调器及共享的 DecodeBudget。读取使用 ImageHandle，在 `close()` 时幂等交还本次保护与解码额度，关闭后再开流须失败。首次解码异常由 Core 的读取层报告，调用方在流外遇到真实解码异常时须按资源号调用 `inspect` 复验，即使元数据未变。限额或取消单独处理，不添加写服务。
 
 ### 4.2 物理表与查询设计
 
@@ -658,7 +686,7 @@ flowchart TB
 
 - `U` 为标准 UUID 文本，`T` 为 TEXT，`H` 为 64 位小写十六进制摘要，`J` 为带格式版本的 UTF-8 JSON 文本，`Z` 为固定九位小数 UTC 时间文本。上述均落为 SQLite TEXT。`I` 为非负 INTEGER，`B` 为 INTEGER 且限定 0 或 1。枚举用其契约名，按冻结枚举建 CHECK。
 - `?` 表示可空、默认 NULL，`=值` 表示默认值，其余列必填、无默认。行序号 `seq` 为 SQLite 自动分配的 INTEGER PRIMARY KEY，用于只追加的流水表。PK、UK、IX 分别表示主键、唯一键、普通索引。外键默认禁止级联删除。
-- `A`、`V`、`R`、`P`、`S`、`Q` 分别为 U 外键，指向 `asset`、`asset_version`、`resource`、`update_plan`、`plan_step`、`issue` 的 id。`O` 为 I 外键，指向 `operation.seq`，只在库内缩写完整 OpKey。所有 Ref 入库前须查询 `(asset_id,id)` 成对命中，读取时按版本反查所属资产。尚未核实的请求身份只作定位，不充当实体外键。
+- `A`、`V`、`R`、`P`、`S`、`Q` 分别为 U 外键，指向 `asset`、`asset_version`、`resource`、`update_plan`、`plan_step`、`issue` 的 id。`O` 为 I 外键，指向 `operation.seq`，只在库内缩写完整 OpKey。所有 Ref 入库前须查询 `(asset_id,id)` 成对命中，单列 V 读取时按版本反查所属资产。version_link 的输入与章出处从本行读取成对身份再核实，不依赖目标行拼出 Ref。尚未核实的请求身份只作定位，不充当实体外键。
 
 **图 11　按事实来源分组的主要关系，箭头从持有外键的一方指向被引用对象**
 
@@ -669,7 +697,8 @@ flowchart LR
         A -->|current_id| V
         M["chapter_member"] -->|原文版与章版| V
         K["order_member"] --> A
-        L["version_link"] -->|成稿版和输入版| V
+        L["version_link"] -->|成稿版、实际版与可选出处版| V
+        L -->|输入与出处的资产身份| A
         H["link_correction"] --> V
     end
     subgraph Review["复核及计划"]
@@ -714,13 +743,13 @@ flowchart LR
 | 表 | 列 | 约束、含义及索引 |
 | --- | --- | --- |
 | `asset` | id U, kind T, active B=1, current_id V, current_epoch I, active_epoch I | PK(id)，当前版复合外键见 §4.3。IX(kind,active,id)。两个 epoch 分别取最近改变当前指向、启停时的新 graph_rev，初建同值 |
-| `asset_version` | id U, asset_id A, version_number I, name T, name_key T, origin T, saved Z, source_note T?, change_note T?, restored_from V?, copied_from V?, content J, generation J?, resource_id R?, link_rev I=0 | PK(id)，UK(asset_id,version_number)，UK(asset_id,id)。版号正，恢复来源必须属于自身。按 name_key、asset_id 搜索，按 resource_id 反查全部图版，按资产与版号倒序读取 |
+| `asset_version` | id U, asset_id A, version_number I, name T, name_key T, origin T, saved Z, source_note T?, change_note T?, restored_from V?, copied_from V?, content J, generation J?, resource_id R?, link_rev I=0, content_access T=UNCHECKED, content_round I=0 | PK(id)，UK(asset_id,version_number)，UK(asset_id,id)。版号正，恢复来源必须属于自身。按 name_key、asset_id 搜索，按 resource_id 反查全部图版，按资产与版号倒序读取 |
 | `asset_history` | seq, asset_id A, op O, before_id V?, after_id V, subject_id V, active B, graph_rev I, at Z | IX(asset_id,seq DESC)，IX(op)。before_id 只在首建为空，after_id 始终是操作后当前版，subject_id 是实际操作版，允许更正历史版。动作取 op，非建版历史不复制旧备注 |
 | `novel_source` | novel_id A, source T | PK(novel_id)，保留非空首导源文。后续版本不再存整书正文 |
-| `chapter_member` | novel_version V, ordinal I, chapter_asset A, chapter_version V, span_start I?, span_end I? | PK(novel_version,ordinal)，UK(novel_version,chapter_asset)，章资产与版复合外键。首导区间成对、左闭右开。IX(chapter_version)。标题读当时章版名 |
+| `chapter_member` | novel_version V, ordinal I, chapter_asset A, chapter_version V, span_start I?, span_end I? | PK(novel_version,ordinal)，UK(novel_version,chapter_asset)，章资产与版复合外键。首导区间成对、左闭右开。IX(chapter_version)。组合只追加，章身份和用版均固定。标题读当时章版名，独立当前指针见 asset |
 | `order_member` | kind T, ordinal I, asset_id A | PK(kind,ordinal)，UK(kind,asset_id)。kind 限 SHOTS、PAGES。只保留当前完整顺序，按种类从 0 连排 |
 | `import_batch` | id U, kind T | PK(id)，kind 限 IMAGE、FRAME。首次受理合法类型后固定，同批逐文件分别处理 |
-| `version_link` | output_id V, revision I, ordinal I, input_id V, use_kind T, position T, note T?, source_novel V?, chapter_index I? | PK(output_id,revision,ordinal)。正向按主键，反向 IX(input_id,output_id,revision)。单章出处复合外键见 §4.3。PANEL 按同版同修订同位置唯一 |
+| `version_link` | output_id V, revision I, ordinal I, input_asset_id A, input_id V, use_kind T, position T, note T?, source_novel_asset_id A?, source_novel V?, chapter_index I? | PK(output_id,revision,ordinal)。正向按主键，反向 IX(input_id,output_id,revision)。输入与出处各保留资产和版本，出处与章序同空同有。复合外键见 §4.3。PANEL 按同版同修订同位置唯一 |
 | `link_correction` | output_id V, revision I, graph_rev I, op O, at Z, reason T | PK(output_id,revision)，revision 从 1 连续递增，IX(output_id,graph_rev)。理由非空。前值取上一组，后值取本组，无边的修订仍记一行 |
 
 `SnapshotCodec` 使用 Jackson 显式按 `kind` 与格式版本选择白名单类型，禁止从项目数据加载 Java 类。文本类存完整 TextContent，图片存 ImageContent 的资源号，页面存完整 PageLayout 及各 Slot 的具体 Ref。原文存有序章版组合，读 NovelContent 时从 novel_source 注入原始 source。首版确认的原文和后续校订的章节分别保存。生成画格另存完整 GenerationSource，含真实版本、脱敏端点、确认文本、发送参数与任务定位。重绘原稿、复制源、恢复源都不产生制作边。
@@ -733,7 +762,7 @@ flowchart LR
 
 | 表 | 列 | 约束、含义及索引 |
 | --- | --- | --- |
-| `issue` | id U, output_id V, kind T, actual_id V, target_id V?, resource_id R?, trigger_epoch I, state T=OPEN, revision I=0 | PK(id)，IX(output_id,state)，IX(actual_id,kind)。仅 CHANGED 要求目标版。资源号仅用于原件 BROKEN。两种部分唯一索引见下 |
+| `issue` | id U, output_id V, kind T, actual_id V, target_id V?, resource_id R?, trigger_epoch I, state T=OPEN, revision I=0 | PK(id)，IX(output_id,state)，IX(actual_id,kind)。actual_id 必须指向可核实版行，内容故障不填资源号。仅 CHANGED 要求目标版。资源号仅用于原件 BROKEN。两种部分唯一索引见下 |
 | `issue_position` | issue_id Q, issue_rev I, output_id V, link_rev I, ordinal I | PK(全部列)，末三列外键指向 version_link 对应位置，前两列外键指向 issue_record。按证据修订保留涉及的不同位置边，无须枚举路径串 |
 | `issue_record` | issue_id Q, revision I, graph_rev I, actual_id V, state T, choice T?, reason T, at Z, op O? | PK(issue_id,revision)，IX(op)。系统发现或复查 choice 为空，后台核实允许无 op。人工决定有选择、理由及原操作，追加保留每次证据 |
 | `update_plan` | id U, created_seq O, commit_no I, confirmed_rev I, revision I=0 | PK(id)，UK(created_seq)，UK(commit_no)。confirmed_rev 是预案依据。commit_no 在创建事务中递增，列表按实际提交倒序 |
@@ -744,7 +773,7 @@ flowchart LR
 
 plan_step 和 step_record 仅在 BLOCKED 时要求 block_kind 非空，其他状态为空。取值 SELF 为自身失败、UPSTREAM 为仅前置未满足且受阻、UNCERTAIN 为结果待核对。按未知、自身失败、前置受阻的优先次序判断，恢复时重查原操作与全部前置，不能仅解析 message 自动解锁。
 
-普通原因用条件唯一键 `(output_id,kind,actual_id,trigger_epoch) WHERE resource_id IS NULL`。CHANGED 取来源 current_epoch，DISABLED 取 active_epoch，非文件不可读按首次确认的 graph_rev 记录连续轮次。原件失效另用 `(output_id,resource_id,trigger_epoch) WHERE resource_id IS NOT NULL`，trigger_epoch 取 failure_round。多版共用同一原件时 actual_id 取可达持有版中按资产、版本标识升序的首版。位置和持有版变化更新证据，不另开一轮。重复发现不重复记流水。
+普通原因用条件唯一键 `(output_id,kind,actual_id,trigger_epoch) WHERE resource_id IS NULL`。CHANGED 取来源 current_epoch，DISABLED 取 active_epoch，版本内容不可读取该版 content_round。content_access 与轮次是访问元数据，和 link_rev 一样不改内容、版号或指针。issue 与 issue_record 的 actual_id 外键始终生效。原件失效另用 `(output_id,resource_id,trigger_epoch) WHERE resource_id IS NOT NULL`，trigger_epoch 取 failure_round。多版共用同一原件时 actual_id 取可达持有版中按资产、版本标识升序的首版。位置和持有版变化更新证据，不另开一轮。重复发现不重复记流水。
 
 按问题修订保留通往源头的边集合，汇合共边只存一次。查看路径时从成稿沿同一修订的边按需展开，当前在用集合与历史决定分别查询。每个有效修订追加 issue_record 并写齐这一修订的参与边。证据与状态均未变则不追加。RESOLVED 当前不再有生效边，可查前一非空证据。仅退出在用范围不删除历史。若同轮同一原因已解除后又因路径恢复而重现，复用原问题号并追加 OPEN，需重新核对。不同触发不得复制旧 KEEP。
 
@@ -822,6 +851,10 @@ CREATE TABLE asset_version (
   generation TEXT CHECK(generation IS NULL OR json_valid(generation)),
   resource_id TEXT REFERENCES resource(id),
   link_rev INTEGER NOT NULL DEFAULT 0 CHECK(link_rev>=0),
+  content_access TEXT NOT NULL DEFAULT 'UNCHECKED'
+    CHECK(content_access IN ('UNCHECKED','AVAILABLE','CORRUPT')),
+  content_round INTEGER NOT NULL DEFAULT 0 CHECK(content_round>=0),
+  CHECK(content_access<>'CORRUPT' OR content_round>0),
   UNIQUE(asset_id,version_number), UNIQUE(asset_id,id),
   FOREIGN KEY(asset_id,restored_from) REFERENCES asset_version(asset_id,id),
   CHECK((origin='GENERATED')=(generation IS NOT NULL))
@@ -844,13 +877,18 @@ CREATE INDEX chapter_use ON chapter_member(chapter_version);
 CREATE TABLE version_link (
   output_id TEXT NOT NULL REFERENCES asset_version(id),
   revision INTEGER NOT NULL CHECK(revision>=0), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  input_asset_id TEXT NOT NULL REFERENCES asset(id),
   input_id TEXT NOT NULL REFERENCES asset_version(id),
   use_kind TEXT NOT NULL CHECK(use_kind IN ('SOURCE','SCRIPT','CHARACTER','SCENE',
                                             'PROP','REFERENCE_IMAGE','MATERIAL','PANEL')),
-  position TEXT NOT NULL, note TEXT, source_novel TEXT, chapter_index INTEGER,
+  position TEXT NOT NULL, note TEXT, source_novel_asset_id TEXT REFERENCES asset(id),
+  source_novel TEXT, chapter_index INTEGER,
   PRIMARY KEY(output_id,revision,ordinal), CHECK(output_id<>input_id),
+  CHECK((source_novel_asset_id IS NULL)=(source_novel IS NULL)),
   CHECK((source_novel IS NULL)=(chapter_index IS NULL)),
   CHECK(chapter_index IS NULL OR (use_kind='SOURCE' AND chapter_index>=0)),
+  FOREIGN KEY(input_asset_id,input_id) REFERENCES asset_version(asset_id,id),
+  FOREIGN KEY(source_novel_asset_id,source_novel) REFERENCES asset_version(asset_id,id),
   FOREIGN KEY(source_novel,chapter_index,input_id)
     REFERENCES chapter_member(novel_version,ordinal,chapter_version)
 ) STRICT;
@@ -864,7 +902,7 @@ CREATE UNIQUE INDEX panel_slot ON version_link(output_id,revision,position)
 ### 4.4 独占、迁移和事务执行
 
 1. **独占。** 预检授权根目录与项目号，停稳原项目，使用进程内规范路径注册和 `FileChannel.tryLock` 独占固定锁文件。文件存在本身不代表占用，不能删除锁文件抢占。发现目录时先读项目号，锁后重新核验。只有明确创建流程允许建库，打开路径无库时拒绝。目标准备失败关闭目标连接和锁、恢复旧会话，不能提前清空工作区。
-2. **数据库准备。** 使用 Xerial SQLite JDBC，打开时先允许 SQLite 完成自身的日志恢复。检查项目单例、模块历史、快照格式、`integrity_check` 和 `foreign_key_check`，核对受保护文件和隔离记录。每连接启用并读取确认 foreign_keys。初始方案采用本地 WAL、写连接 synchronous=FULL、单写和最多两个只读连接，读连接设置 query_only。只读查询不借写连接修改业务。锁不可用、校验失败、结构过新或来源不可信时拒绝危险写入，保护原目录。
+2. **数据库准备。** 使用 Xerial SQLite JDBC，在独占下先完成必要的 SQLite 日志恢复，校验通过前禁止应用写入。检查项目单例、模块历史、快照格式、`integrity_check` 和 `foreign_key_check`，核对受保护文件和隔离记录。每连接启用并读取确认 foreign_keys。初始方案采用本地 WAL、写连接 synchronous=FULL、单写和最多两个只读连接，读连接设置 query_only。只读查询不借写连接修改业务。锁不可用、结构过新或完整性、外键、关系归属校验失败时拒绝打开，不发布会话，不迁移、不补回执、不清理文件。已运行时发现同类问题立即停止接单，回滚未提交写入并隔离会话，未确定结果按 §4.5 保留。仅当能取得包含必要日志的一致副本、且相关表和有效修订可核实时，才在副本上以只读连接和 query_only 按 §3.2.6 E 离线诊断。无法信任读结果则终止诊断。由可信备份恢复后须重新通过全部校验再做正常复查。
 3. **迁移。** 在正常接单前，按项目独占完成检查点并关闭连接，连同必要资源及恢复资料做一致备份。验证备份库、项目号和文件清单后再执行。persistence 引导 schema_version，装配清单按 Core、B 顺序选择缺失的连续脚本。首版只迁数据库，脚本与版本行在同一迁移事务提交，已应用文本摘要变化拒绝继续。JSON 版本单独升级，先用旧解码器读取、内存转换并校验，必要回写保持原版本号和引用，不触发正式建版。失败先回滚、复验，必要时从已核实备份恢复原集合，恢复不明不发布会话。中断后据版本行和备份清单核对，不重复跑已提交脚本。
 4. **执行。** `read(project,session,work)` 在短一致快照内提取不可变行，关闭游标和读事务后再进行图遍历、图像解码和 UI 交付。`write(project,session,work,commitIf)` 在进入和提交前核对会话，拒绝旧任务。回调或谓词抛错、谓词为假或条件复验失败时回滚。只有事务完成后才完成返回阶段。排队的逐文件导入每项让出写线程。关闭时停止接单、等待读写和句柄停稳、完成 WAL 检查点、关闭连接、最后解锁，检查点不确定不能移交目录。
 5. **失败映射。** 过期会话报 SESSION_INVALID，未授权报 FORBIDDEN，目标或结构竞争按 VERSION_CONFLICT、STRUCTURE_CONFLICT 返回 CHECK。先区分数据冲突与 SQL 故障，确定回滚才将数据库错误映射为 FAILED/PERSISTENCE_ERROR。提交阶段失联、终态写入未证实均返回 UNKNOWN/PENDING。日志仅记操作、阶段及诊断号，不带参数值、正文、凭据或原始异常栈。
@@ -947,15 +985,23 @@ A、B 在 FX 线程冻结 Edit 后交后台暂存，初值按停顿 800 ms 或�
 | 第 9 次早于结果暂存 | 保留 9 的正文和引用，仅在同次成功事务内重绑基准、结构修订及嵌套身份。已有新章、新分镜依 Binding.local 对应，首导转为修订。若 9 已移除本次建成成员，保留待确认移除意图 | 不再是同一编辑依据则停止覆盖并提示核对。仍在内存的 9 由编辑器取得 8 的回执后改绑再暂存，已在途的 9 只有能证明源于该次保存才可改绑 |
 | `discard(session,through)` | 仅经用户明确同意，取下界较大值，仅移除对应范围及其保护。重复放弃安全，结束编辑后新稿换 DraftId | 仍有未决提交先核对，禁止误释在途保护。迟到的旧暂存不得重建草稿 |
 
-重开时先核对正式回执，按 saved_at 降序、id 升序列出最新成功稿。恢复后仍标为未保存，起始稿变化时先对照。自动暂存与明确放弃均不生成正式回执、不增版、不触发复核。
+重开时先核对正式回执，按 saved_at 降序、id 升序列出最新成功稿。恢复后仍标为未保存，起始稿变化时先对照。自动暂存与明确放弃均不生成正式回执、不增版、不触发复核。 整书暂存保留 N、各章 local 与 B、完整目标顺序和移除集合。重开按 N 还原 M，另查 C，按 §3.1.6 逐章核对。仅本稿成功回执可自动重绑相应成员，独立切版不会重写草稿基准。
 
 ### 4.7 资源发布、使用和异常恢复
 
-**准备和发布。** `ResourceFiles` 以独占新建方式将授权文件流式写入同卷 tmp，按内容验证 PNG 或 JPEG 并完整试解码，计算 SHA-256，刷写关闭后复核。后缀不符保留 mismatch，提示后 importImage 要求 formatSeen=true，坏图拒绝。相同摘要的准备按项目内摘要串行协调，在事务外持短期读取保护，核实原件可读且逐字节相同才复用。无可复用文件时分配新 UUID，移动到未占用的最终相对路径并核对，不替换原件。随后短事务复验资源状态、独占及隔离条件，登记资源并为本次申请单独写 HELD。只在提交成功后返回 PreparedImage。此处不产生正式版本或操作回执。
+**解码前检查与并发额度（审查 D03）。** app 装配时给 Core 的 `ResourceFiles`、`ResourceOperations` 和 `VerifyResource` 注入同一个进程内 `DecodeBudget`。准备、复核、预览、导出预检与实际读取共用总额 B。内部只保存上限、已预留字节数及各次预留的大小和释放标记，不落库，不改变 `ResourceId`、`PreparationId` 或长期引用。表中宽高只记录已核实原件的真实值，不能用上次尺寸替代本次文件检查。
+
+1. 在后台以有限字节读取同一受保护输入的文件头，按 PNG、JPEG 实际格式取得宽高、位深与通道。禁用无关元数据展开。读取不完整、格式矛盾或布局无法安全估计时停止，不尝试整图分配。先验宽高为正且各不超过单边限额，再用带溢出检查的 64 位运算求 `P = 宽 × 高`，检查总像素上限和解码器允许的行长、数组长度。
+2. 在申请像素缓冲前估计 `E = 源行跨度 × 源高 + 目标行跨度 × 目标高 + 转换及编解码工作区`。行跨度按实际位深、展开通道数、行对齐和解码器输出布局向上取整，覆盖同时存活的中间副本、色彩转换和流缓冲。逐次检查乘法、加法与取整溢出，任何无法界定的布局均拒绝。仅 `THUMBNAIL` 在确认解码器能受控下采样时可缩小目标并重算，源图仍须通过硬限制，无法证明节省时按完整源图计。不得用缩略图替代准备、原图核验或导出。
+3. `DecodeBudget.tryReserve(E)` 在同一临界区检查 `0 < E ≤ B − 已预留` 并扣留额度，成功才在计算池解码，退出临界区后执行耗时工作。单项超过 B 不排队。额度不足时不启动完整解码。导入超限、尺寸非法或算术溢出返回 `FAILED / INVALID_ARGUMENT` 并标出文件和限制。已有原件超过本次预算，或任一任务（含导入）单项未超限但并发余量不足时返回 `FAILED / RESOURCE_BUSY`，提示调整条件或稍后重试。不占写线程等待，不持一份额度等待下一份。
+4. 内部试解码、核对和预检按件在 `finally` 关闭读取器并归还额度。`acquire` 先建 READ 保护，预留失败撤销本次保护，成功把额度交给现有 `ImageHandle`。A、B 与核心视图在句柄有效期内后台解码一次，流与句柄在完成、异常、取消或迟到时均关闭。预留后若计算池拒收、排队时取消、会话失效或句柄未交付，由当前持有方回收未使用的额度、流和本次 READ。执行中的解码须待真正退出后才释放，重复关闭不重复归还。比对与多格输出逐件完成后再开下一件。只保留当前显示所需结果，缩略图入缓存按解码后实际占用另计，见 §6.2。
+5. 预算、队列或取消导致的中止不证明原件损坏或已修复，不改 Access、失效轮次或问题。确有文件异常才按 §3.2.6 E 核实。失败只清理本项未发布的临时文件和本次占用，不进入正式导入，已提交项及其回执不变，批内其余项继续。导出预检任一项超限则指出页格、释放整组并停止本次输出。
+
+**准备和发布。** `ResourceFiles` 以独占新建方式将授权文件流式写入同卷 tmp，按上述步骤验头、预留并完整试解码 PNG 或 JPEG，计算 SHA-256，刷写关闭后复核。后缀不符保留 mismatch，提示后 importImage 要求 formatSeen=true，坏图拒绝。相同摘要的准备按项目内摘要串行协调，在事务外持短期读取保护，核实原件可读且逐字节相同才复用。无可复用文件时分配新 UUID，移动到未占用的最终相对路径并核对，不替换原件。随后短事务复验资源状态、独占及隔离条件，登记资源并为本次申请单独写 HELD。只在提交成功后返回 PreparedImage。此处不产生正式版本或操作回执。
 
 **使用和回收。** 导入、手修、候选登记先按原键核对，再验 HELD、准备与资源、所属项目和会话。受理后凭 locked_op 阻止释放。正式提交时先建立版或候选保护，结清该准备并撤销本次在途保护。手修无变化只结清准备。另一份共享准备不受影响。合法释放 HELD 置 RELEASED，已消费或已释放返回 DONE，跨会话拒绝，未决锁定返回 RESOURCE_BUSY。重开时只清旧执行环境已结束且确定无主的残留准备和读占用，旧准备号不跨会话复用。
 
-`acquire` 在读原件前独立建立 READ 保护，绑定本会话和句柄，关闭仅解除该次保护。导出先以同一快照取页序、范围、页版、具体格位、问题与原件，按资源去重。短事务复验修订并一次建立整组 EXPORT 保护，随后在事务外逐件预检。任何缺格、缺图或损坏按原页码与格位报告，拒绝整次输出并释放全部占用。成功后即使改页序也不改变本次输入。B 每次按导出用途传 exportLease，Core 在 acquire 时校验会话和覆盖范围。预览结束释放，启动前重新冻结并比对范围、页序、页版、用图与问题。不同则释放并请用户重确。B 在 finally 先关流与句柄，再幂等 `releaseExport`。读取、预览和预检失败只报告事实，由 Core 独立执行 VerifyResource。核对前排除隔离与取消，确认连续失效时才推进轮次并登记原因，详见 §3.2。
+`acquire` 在读原件前独立建立 READ 保护，绑定本会话和句柄，关闭仅解除该次保护。导出先以同一快照取页序、范围、页版、具体格位、问题与原件，按资源去重。短事务复验修订并一次建立整组 EXPORT 保护，随后在事务外逐件预检。任何缺格、缺图或损坏按原页码与格位报告，拒绝整次输出并释放全部占用。成功后即使改页序也不改变本次输入。B 每次按导出用途传 exportLease，Core 在 acquire 时校验会话和覆盖范围。预览结束释放，启动前重新冻结并比对范围、页序、页版、用图与问题。不同则释放并请用户重确。B 在 finally 先关流与句柄，再幂等 `releaseExport`。读取、预览和预检发现原件异常只报告事实，由 Core 独立执行 VerifyResource。核对前排除隔离与取消，确认连续失效时才推进轮次并登记原因，详见 §3.2。
 
 **表 22　文件中断核对**
 
@@ -1159,7 +1205,7 @@ FX 线程临时持有新建的页及 `supports(target)` 为真的面板，逐一
 
 保存 asset、选中 Ref、比较队列和两套分页修订。并行读 `summary` 与 `versions(window, asset, MANAGE)`，按正式编号倒序。操作记录另读 `VersionService.history`，用 beforeNumber、afterNumber 展示指向变化。选行用 `detail` 显示当时名称、来源、两项备注、恢复来源、实际取材与更正说明。分别呈现停用、当前、在用和内容可达状态。任一返回显示的当前版不一致时重读并暂停确认。
 
-切换前确认当前版与目标版，调用 `switchTo`。恢复先列原稿及核实引用，带所见 `linkRevision` 调 `restore`。启停先读 `usage`，列使用者和具体位置，以当前版、预期状态、目标值及 `usageRevision` 调 `setActive`。读取失败、目标必要内容不可读或所见依据已变时禁止相应提交。成功后重读摘要及操作记录，提示受影响成稿数，不改变已开编辑器或页面用图。无删除版本入口。
+切换前确认当前版与目标版，调用 `switchTo`。恢复先列原稿及核实引用，带所见 `linkRevision` 调 `restore`。原文操作展示目标组合及独立章当前版，按 §3.1.6 提醒保留未提交输入。启停先读 `usage`，列使用者和具体位置，以当前版、预期状态、目标值及 `usageRevision` 调 `setActive`。读取失败、目标必要内容不可读或所见依据已变时禁止相应提交。成功后重读摘要及操作记录，提示受影响成稿数，不改变已开编辑器或页面用图。无删除版本入口。
 
 ### 5.6 版本对照
 
@@ -1173,7 +1219,7 @@ FX 线程临时持有新建的页及 `supports(target)` 为真的面板，逐一
 核实引用变化    上格  甲 1 → 甲 2（换版）    下格  无变化
 ```
 
-以有方向的 Ref 对请求 `compare(query, left, right)`，依据 `Diff.left/right` 渲染快照与两项备注，`removed/added` 按用途和位置配对，单侧保留增删。文本标明字段及段落，页面按格位核对，图片分别申请原版预览、后台解码并等比显示。缺图侧显示位置、版号和“内容不可读”，另一侧及文字证据仍可查。切换方向后旧请求失效，不修改当前指向。
+以有方向的 Ref 对请求 `compare(query, left, right)`，依据 `Diff.left/right` 渲染快照与两项备注，`removed/added` 按用途和位置配对，单侧保留增删。文本标明字段及段落，页面按格位核对，图片逐侧申请原版预览、后台解码并等比显示，释放本侧句柄再开另一侧，资源忙时保留可见一侧并可重试。缺图侧显示位置、版号和“内容不可读”，另一侧及文字证据仍可查。切换方向后旧请求失效，不修改当前指向。
 
 ### 5.7 上下游依赖追踪
 
@@ -1187,7 +1233,7 @@ FX 线程临时持有新建的页及 `supports(target)` 为真的面板，逐一
 [展开下一层]  [更多路径]  [定位原处]  [查看详情]
 ```
 
-保存起点、Direction、查询修订、展开路径与焦点。调用 `trace` 分页，以路径上每段的成稿、实际输入、用途和位置区分行。反查从选定 Ref 换向发新请求，箭头保持制作引用方向。断点显示末个可知位置，无登记显示“无已知引用”，查询失败提供重试。C15 按已加载路径生成局部节点与位置边，合并同版节点时保留平行边，折叠只撤去该分支对图的显示贡献。按需查 `impacts` 标明问题类型。图只读，不提供连线。误记更正从详情单独进入，列出原值和完整拟核实值，提交理由及引用修订给 `correct`。遇环展示 `Problem.cycle`，保留输入供调整。
+保存起点、Direction、查询修订、展开路径与焦点。调用 `trace` 分页，以路径上每段的成稿、实际输入、用途和位置区分行。反查从选定 Ref 换向发新请求，箭头保持制作引用方向。断点保留实际 Ref、可查编号和末个已知位置，标明原件缺失或内容不可读，无登记显示“无已知引用”，查询失败提供重试。C15 按已加载路径生成局部节点与位置边，合并同版节点时保留平行边，折叠只撤去该分支对图的显示贡献。按需查 `impacts` 标明问题类型。图只读，不提供连线。误记更正从详情单独进入，列出原值和完整拟核实值，提交理由及引用修订给 `correct`。遇环展示 `Problem.cycle`，保留输入供调整。
 
 ### 5.8 影响清单与逐因复核
 
@@ -1297,7 +1343,7 @@ FX 捕获 session、request、页实例及存活代次，登记这次请求
       通过 → 应用只读结果，有脏稿时只显示版本差异
 ```
 
-A、B 所属编辑页以停顿 800 ms 或连续编辑满 5 s 触发暂存作为试验初值，先到者触发，不以计时器触发代替持久化完成。查询初值每批 50 行，续页带原 revision，STALE_QUERY 重取首批。优先加载可见缩略图，按项目、ResourceId、目标宽高缓存，按解码占用估算 LRU 预算初值 64 MiB。失效或换项目清理缓存，不能用缓存证明原件有效。图片句柄与流在后台解码结束后立即关闭，异常路径同样关闭。正式写回执即使视图已失活也保留待交付依据，不把丢弃迟到 UI 响应当作业务取消。
+A、B 所属编辑页以停顿 800 ms 或连续编辑满 5 s 触发暂存作为试验初值，先到者触发，不以计时器触发代替持久化完成。查询初值每批 50 行，续页带原 revision，STALE_QUERY 重取首批。优先加载可见缩略图，按项目、ResourceId、目标宽高缓存，按解码后字节数淘汰，LRU 缓存试验初值 64 MiB。缓存上限与 §4.7 并发解码总额分别计量，均不能代表进程内存上限。文件头读取交 I/O 池，像素解码与缩放交计算池，FX 只更新进度与已就绪结果，禁止同步等待或在 FX 构造触发解码的图片。失效或换项目清理缓存，不能用缓存证明原件有效。图片句柄与流在后台解码结束后立即关闭，异常路径同样关闭。正式写回执即使视图已失活也保留待交付依据，不把丢弃迟到 UI 响应当作业务取消。
 
 `SessionEventBus` 实现 `EventBus`，维护主题订阅、会话及事件 ID 去重集合。空会话订阅仅允许项目生命周期主题。正式命令提交后按原 OpKey 关联不同事件 ID，联合事务由装配方汇总并一次派发。拒绝、回滚、重放均不发成功事件。异步逐订阅交付，隔离运行时异常，只记录订阅和事件标识。订阅关闭幂等，队列中的回调也要复验。释放会话时清除其订阅与去重数据，关闭通知只交给仍有效的生命周期订阅者。
 
@@ -1355,14 +1401,14 @@ A、B 所属编辑页以停顿 800 ms 或连续编辑满 5 s 触发暂存作为�
 
 | 需求 | 入口与内部实现 | 落盘或读取的关键事实 | 验证入口 |
 | --- | --- | --- | --- |
-| C01 | PI-06、08、09，VersionWriter | 版号、Binding、原键回执、草稿下界 | U01、K10、J04、J05、S06 |
-| C02 | PI-04、15，AssetQueries、VersionOperations | 精确版与两组引用差异 | U02、K13、S13 |
-| C03 | PI-16，VersionOperations | 当前指针、来源版和提交历史 | U01、K14、S13 |
+| C01 | PI-06、08、09，VersionWriter | 版号、Binding、原键回执、草稿下界 | U01、K10、J04、J05、S06、J19～J20 |
+| C02 | PI-04、15，AssetQueries、VersionOperations | 精确版与两组引用差异 | U02、K13、S13、J21 |
+| C03 | PI-16，VersionOperations | 当前指针、来源版和提交历史 | U01、K14、S13、J19～J20 |
 | C04 | PI-16、18、34，VersionOperations | 使用修订、启停与 ASSET_STATE_CHANGED | K14、S14 |
-| C05 | PI-17，DependencyOperations | 原始组、有效修订与更正原因 | U03、K15、S01 |
+| C05 | PI-17，DependencyOperations | 原始组、有效修订与更正原因 | U03、K15、S01、J22 |
 | C06 | PI-17，GraphValidator | 整批位置边的闭环证据，拒绝时原组不变 | U04、S07 |
-| C07 | PI-18，TraceCursor | 前后向路径、版号与使用位置 | U05、S01、S15 |
-| C08 | PI-19，ImpactAnalyzer | 进入或退出在用、按成稿合并的原因 | U05～U07、S02、S03 |
+| C07 | PI-18，TraceCursor | 前后向路径、版号与使用位置 | U05、S01、S15、J19、J21～J22 |
+| C08 | PI-19，ImpactAnalyzer | 进入或退出在用、按成稿合并的原因 | U05～U07、S02、S03、J19～J21 |
 | C09 | PI-19，DependencyOperations | 单一原因的修订、决定及理由 | U07、K15、S02、S03 |
 | C10 | PI-20，PlanBuilder | 等待边、选定范围和前置依据 | U09、U10、K16、S07 |
 | C11 | PI-12、21、25、26，VersionWriter 与 CandidateCoordinator | 手改或确认的生成依据、候选关联及回执 | J13、S02、S04、S11 |
@@ -1370,7 +1416,7 @@ A、B 所属编辑页以停顿 800 ms 或连续编辑满 5 s 触发暂存作为�
 | C13 | PI-28、30，AssetCommands | 旧页格位、局部替换和余项映射 | K19、J16、S02 |
 | C14 | PI-21、34，StepTransitions | 结果版、原操作、后继与任务绑定 | U11、U12、J15、S10 |
 | C15（P1） | PI-18，TraceTab | 复用路径，只读展开 | U05、S01、S14 |
-| C16 | PI-05、19、31，VerifyResource | 失效轮次、受影响位置和复验记录 | U08、J12、S12、S14 |
+| C16 | PI-05、19、31，VerifyResource、VerifyContent | 失效轮次、受影响位置和复验记录 | U08、J12、S12、S14、J21～J22、J23～J24 |
 
 ### 7.2 跨模块交接与冻结项
 
@@ -1378,13 +1424,13 @@ A、B 所属编辑页以停顿 800 ms 或连续编辑满 5 s 触发暂存作为�
 
 | 公共能力 | 主责与依赖 | 设计位置 | 联测 |
 | --- | --- | --- | --- |
-| PI-01、02、35 | app 协调项目，persistence 控制独占与迁移，B 停稳 | §§4.1、4.4～4.5、6.1 | K09、J01～J03、S08 |
-| PI-03～09 | A 浏览、导入与提交，Core 核对名称、资源、用版和原操作 | §§3.1、4.5～4.7 | K02、K06、K10、J05、S06、S18 |
-| PI-10～14 | A 的整书、分镜和手修，A、B 的提交次序与恢复 | §§3.1、4.6 | K07、K11～K13、J08～J11、S15、S17 |
-| PI-15～21 | 核心视图调用版本、依赖、计划，A、B 交接具体步骤 | §§3.1～3.3、5.5～5.9 | U01～U12、K14～K16、S01～S03、S07、S10、S13～S14 |
+| PI-01、02、35 | app 协调项目，persistence 控制独占与迁移，B 停稳 | §§4.1、4.4～4.5、6.1 | K09、J01～J03、S08、J22 |
+| PI-03～09 | A 浏览、导入与提交，Core 核对名称、资源、用版和原操作 | §§3.1～3.2、4.5～4.7、6.2 | K02、K06、K10、J05、S06、S18、J12、J21～J24 |
+| PI-10～14 | A 的整书、分镜和手修，A、B 的提交次序与恢复 | §§3.1、4.6 | K07、K11～K13、J08～J11、S15、S17、J19～J20 |
+| PI-15～21 | 核心视图调用版本、依赖、计划，A、B 交接具体步骤 | §§3.1～3.3、5.5～5.9 | U01～U12、K14～K16、S01～S03、S07、S10、S13～S14、J19～J22 |
 | PI-22～27 | app 平台服务、B 任务核对与联合事务 | §§3.3、4.8、6.3 | K08、K17～K18、K20、J13～J15、S04、S08～S11、S16、S19 |
-| PI-28～31 | B 组织页面和输出，Core 固定用版，app 核准目标 | §§3.1、3.3、4.7、6.4 | K19、J16～J17、S05、S12 |
-| PI-32～34 | 三方注册到单工作台，app 管理任务和订阅 | §§5～6 | U16、K03～K05、J18、X01 |
+| PI-28～31 | B 组织页面和输出，Core 固定用版，app 核准目标 | §§3.1、3.3、4.7、6.4 | K19、J16～J17、S05、S12、J12、J24 |
+| PI-32～34 | 三方注册到单工作台，app 管理任务和订阅 | §§5～6 | U16、K03～K05、J18、X01、J24 |
 
 SRS 数据 D01～D03、D06～D10、D14 的正式事实见 §4。D04 由 B 使用平台设置与凭据，D05、D15 是 B 的版式及本次输出输入，D11～D13 留在 B，联合写入只访问明确参与端口。N01～N12 逐项对应测试 Q01～Q12，T01～T19 逐项对应 S01～S19。
 
@@ -1402,6 +1448,6 @@ R1～R3 分别由分页和用途、重名与原稿冲突、持久键和交付保
 | 同步事务与异步文件发布 | 预先核实文件，短事务只复验和转换占用。结果不明不覆盖、不清理 | J03～J06、J09、J13～J17 记录进程前后两份清单、原键与所有者 |
 | 引用汇合及热更新 | 单次保存不枚举路径，按图修订复验，列表按需加载 | Q08、Q09 记录热点输出数、证据量、重算、延迟与峰值内存 |
 | 跨项目迟到、凭据及授权 | 只恢复已记录任务。原生凭据库不可用时保留离线操作，不允许明文降级 | S08、S09、S16、X02 分别取模拟、授权真实及打包证据 |
-| 线程数、缓存、分页、暂存周期 | 初值及试验分档见测试计划 §7.2，测量前不写为性能承诺 | 固定机器与数据逐项对比，保留配置、结果和失败样本 |
+| 线程数、解码限额、缓存、分页、暂存周期 | 初值及试验分档见测试计划 §7.2，单边、像素、工作区余量及总额均待实测 | 固定机器与数据逐项对比，保留配置、结果和失败样本 |
 
 本版未修改七项功能、44 条正式需求、39 条 P0 与 5 条 P1。A02 自动分章保留为条内 P1。未调整八模块依赖和 158 个冻结声明。没有新增公共操作或要求撤回既有评审决议。今后若需要变更需求、所有权、交付平台或公共契约，记录原条目、失败样例、影响方与替代方案，提交组长确认后再修订。真实服务外发、费用额度与素材授权另行确认。
