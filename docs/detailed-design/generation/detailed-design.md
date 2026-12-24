@@ -1,0 +1,538 @@
+# PanelWeft 模块 B 详细设计说明书
+
+**Maven 模块：`generation`（`org.panelweft.generation`）**  
+版本：v1.0　｜　作者：模块 B 负责人（角色 B）　｜　日期：2026-12-24  
+基线：SRS v1.1；概要设计 v1.0（勘误）；公共接口契约 v1.0（冻结，main `5226065`）；《PanelWeft 详细设计阶段任务书》v1.0  
+版本历史：2026-12-24 v1.0 初稿，覆盖 F06/F07 及 B01～B14，待组长评审；未以早期设计草稿替代正式基线。
+
+## 1　引言
+
+### 1.1 编写目的
+
+本文把已确认的 SRS v1.1、概要设计和冻结公共接口转化为 `generation` 模块内部可编码、可测试、可集成的设计。读者为组长、模块 B 开发者、测试者。**公共签名不在此重新定义**；凡与公共契约不一致，一律以 `docs/design/public-interface-contract-v1.0.md` 为准。文内设计测试是验收计划，不代表已经执行或通过。
+
+### 1.2 背景与负责人
+
+模块 B 负责 **F06 AI 创作与生成任务管理**（B01～B08、B12～B14）和 **F07 漫画排版与成品输出**（B09～B11）。F06 从配置、上下文、生成、尝试、候选、采纳/清理到历史恢复；F07 从组页、草稿、保存、页序、逐格换图到导出。正式资产、版本、引用、页面版本与页序、依赖问题及计划由 Core 保存；app 装配 `CandidateService` 联合用例、`TaskManager`、`EventBus`、`PlatformService` 等。B 不读取 Core 表或资源文件，不直接依赖 `core`、`asset-editor` 或 `app` 实现；只依赖 `core-api` 声明的端口、`ui-common` 注册接口与 `persistence` 授权执行环境。
+
+### 1.3 术语与边界
+
+- **公共服务类型**：`org.panelweft.api.*`（`Result<T>`、`Write`、`Receipt`、`CandidateService` 等）与 `ui-common` 的 `WorkspaceTab` 等；不得改写。
+- **业务生成任务**：B 持久化的 `GenerationTask`；其状态是冻结的 `org.panelweft.generation.api.TaskState`。**公共后台作业**是 `TaskManager` 的本地 `JobState`，两者不是同一事实；Job 完成≠远端生成成功。
+- **尝试**：同一任务下一次实际外发推理的执行单元，从 1 连续编号；P1 手动重试新增尝试，仍用原任务快照。**实际推理调用**：真实发往供应商的一次推理请求，独立记录；一次尝试可有 0..n 条实际调用（首期正常路径通常 1 条），单次返回多图。
+- **候选**：`CandidateId` 唯一；必须经 `ResourceService.prepare` 准备、`CandidateService.retain` 登记后才是可审核的有效候选。候选原图由 Core 资源服务登记占用，B 不删除原件。
+- **Ref/Summary/Detail**：具体用版只用 `Ref(asset,version)`；当前版号、版本总数、显示序位各自独立。B 不自行判有效性、不换用当前版。
+- **草稿**：页面/换图/页序的暂存由 Core `DraftService` 管理（`PageEdit/Swap/PageOrder` + `DraftMark`）；B 只维护编辑会话、采集、重试与恢复交互，不建第二套草稿库。
+- **CHECK/UNKNOWN**：结果四态为 `OK/CHECK/FAILED/UNKNOWN`。CHECK 未写入，需看 `Problem.differences/matches` 与 `Evidence` 重新确认；UNKNOWN 仅按原 `OpKey`/原任务核对，绝不新建操作重提。只有确定失败才允许新操作。
+
+### 1.4 参考资料
+
+SRS v1.1（`02-小组文档资料/01 需求/PanelWeft_软件需求规格说明书.docx`）；`docs/software-architecture-design-v1.0.md`；`docs/design/public-interface-contract-v1.0.md`；`docs/design-preparation/public-interface-requirements.md`；`docs/requirements-analysis/generation-requirements-analysis.md`；课程模板 `docs/提交包模板.rar` 内 `ETC_01_详细设计说明书.doc`。旧版 `docs/design/generation-detailed-design.md`/内部 v2 草稿不是正式依据，未纳入本分册。
+
+## 2　程序系统结构
+
+### 2.1 模块边界及内部包结构
+
+`generation` 主代码只依赖 `core-api`、`ui-common`、`persistence`；测试依赖 `test-support`（不反向依赖）。主代码不引用 JavaFX 之外的 UI 实现、JDBC 直连、`asset-editor`/`core` 实现类。建议内部包：
+
+```text
+org.panelweft.generation
+├─ api/              [冻结] GenerationPort, TaskView, TaskState
+├─ spi/              [冻结] CandidateParticipant
+├─ bootstrap/        GenerationModule（装配入口）、GenerationRuntime
+├─ provider/         ImageProviderAdapter、MockImageProvider、OpenAiImagesProvider、
+│                    ProviderCapabilities、ProviderOutcome、RawImage、ProviderCallException
+├─ task/             GenerationService（实现 GenerationPort）、SubmissionService、
+│                    TaskCoordinator、TaskExecutor、ReconcileService、RetryService、
+│                    CapabilityPolicy、PromptComposer、TaskViewMapper
+├─ candidate/        CandidateWorkflow（prepare/retain/adopt/clean 调用）、CandidateRepository、
+│                    CandidateParticipantImpl、ImageVerifier
+├─ page/             PageEditService、PageDraftCoordinator、PageLayoutModel、PageRenderProfile、
+│                    PageRenderer、ReplacementService、PageOrderService
+├─ export/           ExportService、ExportPreflight、ExportSnapshotComparator、PngExporter、PdfExporter
+├─ history/          TaskHistoryQuery、UsageRepository、UsageView
+├─ store/            GenerationSchema、TaskRepository、AttemptRepository、CallRepository、
+│                    ProjectTxSupport（只在 persistence 提供的项目事务中访问自有表）
+└─ ui/               GenerationTabProvider、GenerationWorkspaceTab、TaskQueueTab、CandidateTab、
+                     FrameTab、PageTab、ExportTab、ServiceSettingsTab、GenerationViewModel 等
+```
+
+不另建窗口、菜单、全局导航、全局服务定位器。`ui` 的包可见实现经 `TabProvider/NavigationContribution/ToolPaneProvider` 注册，由 app 传入 `Workbench`；UI 签名才使用 `javafx.scene.Node`。
+
+### 2.2 组件职责、依赖和注入
+
+| 组件 | 职责 | 依赖（全部构造器注入） | 禁止 |
+| --- | --- | --- | --- |
+| `GenerationModule` | app 装配唯一入口；创建 Repository、provider、协调器与 UI 贡献并注册 | `ProjectTransactions`、已授权项目存储目录、`PlatformService`、`CredentialStore`、`ResourceService`、`CandidateService`、`CandidateService` 等公共接口；不跨模块取实现 | 不 service locator；不在构造时假设已打开项目 |
+| `GenerationRuntime`（session 作用域） | 绑定一次 `Session`/项目；启动/暂停接收、订阅、恢复任务与草稿；释放句柄/线程；`quiesce/resume` | `Session`、TaskCoordinator、ProviderRegistry、仓储、TaskManager、EventBus | 不跨项目复用，不保留旧 Session 回调写入 |
+| `GenerationService` | 实现冻结 `GenerationPort.status/reconcile/quiesce/resume`；本模块 UI 的任务命令入口 | Runtime、TaskCoordinator、TaskViewMapper | 不改签名；不把本地 Job 状态作为 TaskView.state |
+| `TaskCoordinator` | 单线程命令/事件队列；受理、状态迁移、尝试/调用持久化、派发、回收 worker 事件；按 session 核验 | TaskRepository、AttemptRepository、CallRepository、ProviderRegistry、TaskManager（可选本地作业展示）、EventBus | 不在 FX 线程等 HTTP；无证据不进入确定失败/成功 |
+| `TaskExecutor` | I/O 线程调用 provider、取图/临时落盘、发 `WorkerEvent` | ImageProviderAdapter、`ResourceService`、限流并发控制 | 不直接改 TABLE/UI；取消仅协作；不把密钥带出借用回调 |
+| `CandidateWorkflow` / `CandidateParticipantImpl` | B 准备原图并调用联合 `CandidateService.retain/adopt/clean`；实现 `attach/lock/link/markCleaned` 的受限事务逻辑 | `ResourceService`、`CandidateService`、B Repository、`Session`（仅命令参数） | 不自行写 Core 正式版本/资源占用；参与端口不在事务外调用/开子事务 |
+| `PageEditService`/`PageDraftCoordinator` | 组页、选择正式画格、草稿 `DraftService.put/read/list/discard`、正式保存/换图/调序调用 | `AssetQueryService`、`AssetCommandService`、`StructureService`、`DraftService`、`DependencyService` | 不自建页面/页序/草稿库；不绕开 `Write` |
+| `ExportService` + renderers | 冻结输入、预检、逐页渲染、临时文件、发布、资源释放 | `AssetQueryService.freezeExport`、`ResourceService.acquire/releaseExport`、`PlatformService.inspectOutput/publish/abandon`、`TaskManager` | 不把输出当资产；不越过 `publish` 写目标；不混用预览/正式占用 |
+| `TaskHistoryQuery` / `UsageRepository` | 当前会话任务/尝试/候选/调用只读查询，`TaskView` 映射 | B Repository（只读） | 不读项目外数据，不向 Core 表查询 |
+
+**构造/生命周期**：app 先创建公共平台、Core、persistence，再把所需 `core-api` 接口传给 `GenerationModule` 构造器；`GenerationModule` 提供自己的 `GenerationPort` 与 `CandidateParticipant` 由 app 注入联合用例。打开项目成功后 app 调 `GenerationPort.resume(session)`；切换/关闭前调 `quiesce(session,detachConfirmed)`，成功交接后才关闭旧运行环境，新环境再 `resume`。只有当前有效 `Session` 的异步回调可改缓存/发事件；旧会话回调丢弃。`quiesce` 期间入口对普通新命令返回 `FAILED/SESSION_INVALID` 或安全拒绝；只允许核对/收尾。
+
+**事务归属**：B 自有表只经 `persistence` 的项目读/写执行环境提交；生成外发是长事务外动作，不能包在 DB 事务里。`CandidateParticipantImpl` 的 `attach/lock/link/markCleaned` 仅由 app 在一个项目短事务内同步调用；参与方只能调用本模块 Repository、不调用事务、不等待未来。普通 `CandidateService.retain/adopt/clean` 是 app 提供的入口，由它协调 Core 与 B 的参与端口。
+
+### 2.3 需求追踪表
+
+| 需求 | 优先级 | 功能 | 设计小节/主要类 | 公共 PI | 对应测试 |
+| --- | --- | --- | --- | --- | --- |
+| B01 图像服务与密钥管理 | P0 | F06 | §3.1.8 `ServiceSettingsService`、`EndpointCapabilityCache`、`CredentialGuard` | PI-22 | B-DD-T01、T02 |
+| B02 连接检查与上下文选取 | P0 | F06 | §3.1.8 `ConnectionService`、`ContextDraftService`、`PromptComposer` | PI-22、04、23 | B-DD-T02、T03 |
+| B03 单分镜文生图 | P0 | F06 | §3.1.8 `SubmissionService`、`GenerationPreview`、`TaskCoordinator` | PI-23、04、21 | B-DD-T03、T04 |
+| B04 生成队列与进度 | P0 | F06 | §3.1.8 `GenerationService`、`TaskCoordinator`、`TaskExecutor`、`TaskViewMapper` | PI-24、25、33 | B-DD-T05、T06、T10 |
+| B05 取消生成任务（P1） | P1 | F06 | §3.1.8 `CancellationCoordinator` | PI-24（P1 分支） | B-DD-T07、T08 |
+| B06 失败核对与手动重试（P1） | P1 | F06 | §3.1.8 `ReconcileService`、`RetryService` | PI-24（P1 分支） | B-DD-T06、T09、T10 |
+| B07 候选图预览与来源核对 | P0 | F06 | §3.1.8 `CandidateWorkflow.retain`、`CandidateViewAssembler`、`ImageVerifier` | PI-05、25、04 | B-DD-T05、T11 |
+| B08 确认采用与归档 | P0 | F06 | §3.1.8 `CandidateWorkflow.adopt`、`AdoptionEvidenceBuilder`、`CandidateParticipantImpl` | PI-26、06、09、21 | B-DD-T11、T12、T13 |
+| B09 页面编排与保存 | P0 | F07 | §3.2.8 `PageEditService`、`PageDraftCoordinator`、`PageRenderer` | PI-04、13、14、28、32 | B-DD-T15、T16 |
+| B10 页序调整与逐格换图 | P0 | F07 | §3.2.8 `PageOrderService`、`ReplacementService`、`IssueHintAssembler` | PI-29、30、19、04、09 | B-DD-T17、T18 |
+| B11 漫画图片与文档导出 | P0 | F07 | §3.2.8 `ExportService`、`ExportPreflight`、`PngExporter`、`PdfExporter` | PI-31、05、33、35 | B-DD-T19、T20、T21 |
+| B12 调用与实际用量记录 | P0 | F06 | §3.1.8 `CallLedger`、`UsageViewMapper`、`CostFormatter` | PI-24、25（内部记账） | B-DD-T06、T22 |
+| B13 候选图保留与清理 | P0 | F06 | §3.1.8 `CandidateWorkflow.clean`、`CandidateParticipantImpl.markCleaned` | PI-27、05、25 | B-DD-T14、T11 |
+| B14 任务历史查询与恢复 | P0 | F06 | §3.1.8 `TaskHistoryQuery`、`RecoveryCoordinator`、`GenerationService.reconcile/quiesce/resume` | PI-24、02、09、34 | B-DD-T06、T13、T22、T23 |
+
+全部 14 条主责需求覆盖；B05/B06 分支为 P1，其取消未知/禁止自动重发/迟到隔离等保护仍为 P0 必需行为。无 P2 进入本次实现。
+
+## 3　功能模块设计说明
+
+### 3.1　F06 AI 创作与生成任务管理
+
+#### 3.1.1 模块编号
+
+`generation` / F06；主责 B01～B08、B12～B14；`org.panelweft.generation`，公开 `GenerationPort`。
+
+#### 3.1.2 功能描述（范围与优先级）
+
+用户先配置真实或离线模拟图像服务并看能力，再选一个已保存分镜及可选的角色、场景**文字**具体版本，检查服务、最终提示词、参数和费用风险后确认。确认后由 B 持久化任务并只外发批准文字和必要参数。每次执行是尝试；每次实际外推是调用；返回图经原图准备和候选登记后才能审核。用户可把候选提交给 Core 归档为正式画格，也可在安全条件下清理。**P0**：B01～B04、B07、B08、B12～B14。**P1**：B05 主动取消、B06 手动重试；其相关的不确定核对、防重复、迟到结果隔离和既有成果保护属于 P0。首期只做**单分镜**一次生成（一次可返回多张），不做批量或无依据扩图、不把参考图自动外发、不做计费代理。
+
+#### 3.1.3 与本模块相关的代码表和表
+
+**所有表是 B 自有数据，只在 `generation` 迁移与 Repository 中写入。** 跨模块的 Asset/Version/Resource/Receipt 身份只以值列关联，**不建跨业务表外键、不直接读 Core 表**；项目由打开项目的独占数据库界定。下表列首期模式，UUID 用标准文本/`BLOB` 实现由 `GenerationSchema` 固定；时间用 UTC `Instant` 文本，金额用十进制定点数字符串，不允许浮点累计。
+
+| 名称（所有者 B） | 主要字段/键/约束 | 本模块操作 | 生命周期/说明 |
+| --- | --- | --- | --- |
+| `gen_task` | `task_id` PK；`project_id` NOT NULL；`submit_operation_id`；`state` CHECK `QUEUED/RUNNING/CANCELLING/CANCELLED/SUCCEEDED/FAILED/UNCERTAIN`；`shot_asset_id,shot_version_id`；`original_frame_asset_id,original_frame_version_id` 可空；`endpoint_id,endpoint_mode,endpoint_address,endpoint_model`；`config_revision`；`prompt`；`params_count,width,height,aspect`（未发送为 NULL）；`requested_count` 可空；`available_count`；`percent` 可空；`can_query,can_cancel` (`YES/NO/UNKNOWN`)；`current_attempt_no`；`created_at,confirmed_at,updated_at`；`message`。UNIQUE(`project_id`,`submit_operation_id`)；索引(`project_id`,`updated_at`)、(`project_id`,`state`,`updated_at`)、(`shot_asset_id`,`shot_version_id`)、(`original_frame_asset_id`,`original_frame_version_id`) | 插入任务/更新状态/读历史 | 确认后立即插入；任务、尝试、调用和正式结果长期保留。`prompt/endpoint/params` 是确认时不可变快照，不从当前配置回填。`submit_operation_id` 是 B 自有外发确认号，不是 Core `Action` |
+| `gen_task_input` | `task_id`→`gen_task` FK，`ordinal`，`asset_id,version_id,use_kind` (`SOURCE/CHARACTER/SCENE`),`position`,`note`；PK(`task_id`,`ordinal`)，UNIQUE(`task_id`,`position`) | 插入/按任务读，重放 `GenerationSource.inputs` | 确认时完整复制设计选择；首项恒为分镜 `Use.SOURCE`, `position="shot"`；角色/场景仅选中的文字版，`Use.CHARACTER`/`USE.SCENE`,`position="character:<n>"`/`"scene:<n>"`；不存未选设定、不存参考图字节 |
+| `gen_attempt` | `task_id`→`gen_task` FK，`attempt_no`>0，`state`（内部 `PREPARED/DISPATCHING/RUNNING/FETCHING/RESULT_READY/SUCCEEDED/PARTIAL/FAILED/CANCELLING/CANCELLED/UNCERTAIN`），`operation_id`（本次尝试确认号），`confirmed_at`,`started_at`,`finished_at`，`external_job_id` 可空，`retry_of` 可空，`error_code`,`message`,`fetch_failures`；PK(`task_id`,`attempt_no`)，UNIQUE(`task_id`,`operation_id`) | 插入/原子领取/更新状态/恢复 | 一次尝试代表同一原快照下的一次外发意图；`DISPATCHING` 前已落盘，未终态遇重开按证据决定；不删失败/取消尝试，方便计费和审计 |
+| `gen_call` | `call_id` PK；`task_id,attempt_no`→`gen_attempt`；`call_no`>0；`mode,endpoint_id,model` 确认时快照；`started_at,remote_ack_at,ended_at`；`outcome` (`ACCEPTED/RUNNING/SUCCEEDED/FAILED/CANCELLED/UNCERTAIN`)；`provider_request_id` 可空；`http_status` 可空；`error_code`；`input_tokens,output_tokens,total_tokens` 可空；`reported_image_count` 可空；`cost_amount`（十进制文本）可空；`currency` 可空；`usage_source`；`unknown_reason`；UNIQUE(`task_id`,`attempt_no`,`call_no`)；索引(`task_id`,`started_at`) | 插入/更新有证据的结果/只读账本 | 每个**实际推理**请求一条，零调用不得伪造；重取同一结果图片不增 call。`0` 只有“服务报告为零”才显示；未报告的 token/费用/币种为 NULL→“未知”，不填 0。失败/取消保留已有用量；`MODE`/模型取不可变快照 |
+| `gen_candidate` | `candidate_id` PK；`task_id,attempt_no`→`gen_attempt`；`ordinal`≥1；`resource_id` 可空至 prepare；`preparation_id` 可空；`media,width,height,access`；`state`（`PREPARED/RETAIN_PENDING/AVAILABLE/UNREADABLE/ADOPTING/ADOPTED/CLEANING/CLEANED/REJECTED/RETAIN_FAILED`）；`revision` long；`retain_operation_id`；`adopt_operation_id`；`adopted_asset_id,adopted_version_id` 可空；`cleanup_operation_id`；`created_at,retained_at,adopted_at,cleaned_at`；`message`；UNIQUE(`task_id`,`attempt_no`,`ordinal`)；索引(`task_id`,`attempt_no`)、(`resource_id`)、(`state`)；同一 `CandidateId` 与 `TaskId/attempt` 绑定 | 插入准备行/更新审核与采纳状态/读 | 只经资源服务拥有原图；每张一个稳定 CandidateId，`ordinal` 在同尝试内从 1 递增。清理后保留行和来源，不删除任务/尝试/调用/正式资产。`revision` 每次候选状态/关联变化递增，用于 `CandidateView`、`Cleanup` 与乐观复验 |
+
+不建立 `page`/`page_version`/`draft` 表：页面、页序、页面草稿均由 Core 持有（§3.2）。导出选择与临时输出不是资产，不写回上述业务表；如需可见进度用内存 `ExportJob`＋`TaskManager`。`gen_task_input/attempt/call/candidate` 的删除仅随项目数据生命周期，没有因取消/清理而删除的业务路径。
+
+#### 3.1.4 输入信息
+
+| 输入 | 来源与类型 | 约束/时点 |
+| --- | --- | --- |
+| 定位与上下文 | `Workbench.open(Location(View.GENERATE, session, exact=shotRef, ...))`；`Location.exact` 必为已保存分镜的 `Ref`；`ASSET`/session 必须同项目 | B 重新用 `AssetQueryService.detail(Query, exact)` 取 `Detail`，验证 `kind==SHOT`、可读、非草稿；不接受仅 `AssetId` 或“当前分镜”偷换 |
+| 可选文字上下文 | 由 `AssetQueryService.search(Window, new Filter(Kind.CHARACTER/SCENE, fragment, Purpose.GENERATE, false))` 选资产，再用 `versions(Window,asset,Purpose.GENERATE)` 与 `detail(Query,Ref)` 取明确版本 | 只读选中的角色/场景 `TextContent.text`；不自动附带参考图、其它资产或当前版；不可读/停用/不是文本时不能选 |
+| 提示词草稿 | B `PromptComposer` 从未改动的 `Detail.content` 组成带出处的片段；用户可调整最终文本 | 最终 `prompt` 非空，不静默截断；超已知模型限制⇒定位超限字段并阻止确认，要求减少内容；未核实限制标未知，不编造 |
+| 服务/模型/参数 | `PlatformService.settings()` 的 `ServiceSetting`（`Endpoint(id,mode,address,model)`、enabled、revision）；`PlatformService.capabilities()`；B 的连接测试结论 | 仅 enabled 且能力已核实的服务可确认；`Parameters(count,width,height,aspect)` 为 null 表示未发送；数量/尺寸必须为正，宽高成对，画幅仅取已核实 `YES`；`count` 非空必须正整数；实际请求不能超过服务确认限制 |
+| 凭据状态 | `CredentialStore.status(endpoint)`；真实调用只在 `CredentialStore.use(endpoint, Consumer<char[]>)` 内借数组 | 模拟无需密钥且不访问网络；真实缺密钥/不可读 `CREDENTIAL_UNAVAILABLE`，不提供明文替代；借用数组不保存、不拼地址、不写日志、用后清零 |
+| 重绘原稿 | 已保存 `Kind.FRAME` 的 `Ref`，存为 `GenerationSource.originalFrame` | 新画格为 null；重绘原稿只记独立字段，不自动成为 `inputs` 制作引用；原稿版本在任务确认时冻结，之后不换当前版 |
+| 确认身份与结果 | `Session`、`TaskId`（B 随机）、`OperationId`（首次确认 B 随机）、`Instant confirmedAt`；生成结果 `PreparedImage` 和 `CandidateId` | 每次首次确认新号，双击/重复提交用同一号；传入对象立即防御性复制；旧 Session 或 CHANGED/FAILED 不得写入新项目 |
+
+#### 3.1.5 输出信息
+
+- **对工作台**：`GenerationPort.status/reconcile` 返回 `Result<TaskView>`。`TaskView` 字段严格使用冻结契约：`task, shot, mode, attempt, state, requested, available, percent, canQuery, canCancel, message`；`available` 为已保留且可读、未清理候选数，`requested` 未请求为 null，`percent` 仅服务报告进度时填 0～100，否则 null；无能力证据的 `canQuery/canCancel` 为 `UNKNOWN`。`status` 只读，不用它触发新推理。
+- **对审核/UI**：任务历史列表、逐尝试调用/用量视图、`CandidateView(source, image, revision)`、候选多图预览（按尝试/序号）、来源、实际尺寸、可访问性、归档结果与清理状态。正式归档成功由 `Receipt.versions` 的第一个正式画格 `Binding.versionNumber` 与 `objects` 定位，不在 B 另算版本号。
+- **对 Core**：`ResourceService.prepare` 的 `PreparedImage`；`CandidateService.retain` 的 `Result<Receipt>`；`CandidateService.adopt` 的 `Result<Receipt>`；`CandidateService.clean` 的 `Result<Receipt>`。`Receipt.key`、`versions`、`objects`（RETAIN=候选等身份；ADOPT 返回正式档案关联）保持原样；B 的候选关联在同一事务写。
+- **对事件**：仅在 B 自有写入成功提交后 `EventBus.publish` `TASK_CHANGED`（task 必填、candidate 空）与 `CANDIDATE_CHANGED`（task、candidate 必填、采用可附 version）；`cause` 对独立 B 操作可空，不得带正文/原图/密钥/原报文。发布失败不可回滚已提交结果。
+
+#### 3.1.6 算法与关键机制
+
+**（1）上下文冻结与确认指纹（内容/身份均比对）**。`GenerationPreview` 是尚未写入任务的不可变值：`Session, shotRef, selectedLinks, originalFrame?, prompt, Endpoint, Parameters, settingRevision, testedCapabilityRevision, costNotice`。构建时对每个所选 `Ref` 调 `detail` 保存其 `linkRevision`；用户改提示词/选版/服务/模型/任一参数→新预览使旧确认失效。确认时 B 从最新读结果再核 session、项目、所选 version 的 `Access/ability`、enabled、setting revision 未变，然后在一个短事务中以 `submit_operation_id` 唯一插入 `gen_task`、`gen_task_input` 和 attempt 1；事务成功后才允许调度。相同确认号、同内容原样重放返回原任务和其 `TaskView`；同号异内容 `OPERATION_MISMATCH`；查不到提交结果保持 UNKNOWN，不新建号，不用内存中的 TaskView 充当成功。`GenerationSource.endpoint` 取确认时不可变 Endpoint 快照（`Mode.MOCK` 地址可空）；`prompt` 为最终文本；`sent` 是当时实际选值，未发送的字段 null。
+
+**（2）状态机（任务/尝试/调用分层）**。
+
+```text
+Task:      QUEUED ──(领取/外发)──> RUNNING ──有至少一张可读保留候选──> SUCCEEDED
+             │                     ├──明确失败且无成功候选──> FAILED
+             ├──(未发送取消 P1)──> CANCELLED
+             ├──(运行中请求取消，服务明确支持)──> CANCELLING ─(确认取消且无成功候选)──> CANCELLED
+             └──(无终态证据/受理不明/失联)──> UNCERTAIN
+Attempt:   PREPARED → DISPATCHING → RUNNING → FETCHING → RESULT_READY → SUCCEEDED|PARTIAL
+           PREPARED→FAILED(未外发失败)   RUNNING→FAILED|CANCELLING→CANCELLED
+           任意 DISPATCHING 后无终态证据→UNCERTAIN；有任意成功保留候选→SUCCEEDED（其它图失败另列）
+Call:      新 INSERT 为 RUNNING；收到服务受理号→ACCEPTED/RUNNING；返图→SUCCEEDED；
+           明确拒绝/超时确定未发送→FAILED；用户取消且服务确认→CANCELLED；证据不足→UNCERTAIN
+```
+
+`TaskState` 只使用冻结枚举，不在公开接口增设状态。`JobState` 仅由 `TaskManager` 管理，B 可在界面以任务名启动本地取图/导出 Job，但不会用 `JobState.COMPLETED` 推出 `TaskState.SUCCEEDED`。任务有成功候选才可 SUCCEEDED；部分图失败在尝试/候选记录，不把整个任务失败也不把坏图算成功。**先持久，再外发**：调度领取时事务把 attempt `PREPARED→DISPATCHING`，插入 `gen_call`（先记 `RUNNING`，不先记用量）；随后才在 `CredentialStore.use` 回调内发 HTTP。收到响应立即持久 `provider_request_id`、HTTP 状态、可用用量/费用和图片引用；崩溃/网络失联使 `DISPATCHING` 或 `RUNNING` 无回执→`UNCERTAIN`，不标失败、不自动重试。
+
+**（3）取图、候选登记与逐张复核**。服务成功可能返回多张：B 从响应逐项取得临时文件/字节→验证非空、真实 PNG/JPEG、完整解码、宽高、图像读取→为每张取得稳定 `CandidateId`（任务内序号 1..n，重复判断用同一序号）并把它持久记到 `gen_candidate` 准备态。每次 `ResourceService.prepare(session, authorizedFile)` 得到新的 `PreparedImage(preparation,image,extensionMismatch)`；即使同图也独立准备，用 `image.id` 和 `preparation` 调 `CandidateService.retain(new Write(session,retainOpId,null,null,null), new Incoming(task,attempt,ordinal,candidate,image.id,prepared.preparation))`。`CandidateParticipant.attach` 仅在 app 同一事务中核对 task/attempt/ordinal/candidate 与来源、确认该准备未重复；`CoreParticipant.occupy` 负责转为候选资源占用。retain 的 `Result` 按四态处理，未知时以原 `Write.Incoming` 查原回执，不得重新 prepare 同一个候选，不能将已释放/已消费的 PreparationId 当作新占用。准备成功但未 retain/CHECK/确定失败才由 B 对**自己未消费的准备**调用 `release(session,preparation)`；UNKNOWN 或正在提交不释放。取图失败是取图阶段的明确失败，保留同尝试结果路径只重新取原结果，不发新推理请求；若最终无一张可读候选则按证据为 FAILED/PARTIAL（部分成功按契约“至少一张可读成功”；全部不可读失败）。已取消、已 NOT 原任务的迟到响应拒绝登记候选并保留拒绝原因。
+
+**（4）取消（P1）与手动重试（P1）**。队列未派发取消：事务把 QUEUED→CANCELLED，调用数为 0，不调用 adapter。运行中：先看任务快照 `canCancel`，只有 `YES` 才进入 CANCELLING 并发协作取消；服务确认且无成功候选后 CANCELLED；取消未确认保持 CANCELLING 或按证据 UNCERTAIN，不承诺停止计费；先完成且已有成功图时保留结果。任何取消后迟到结果不得变成可用候选（可按原回执查证，但不新登记）。重试只在当前尝试为 FAILED 或 CANCELLED 且此前无任何成功候选时提供；先显示该任务已记录费用/未知费用，用户再次确认后用**同一 TaskId、原 task_inputs、原 prompt、Endpoint、Parameters、originalFrame** 和**新 OperationId** 插入 attempt=原最大+1，不新建任务、不改快照。`retry_of` 指向被替代尝试；同一确认重复点击只增一次；若原输入版本已不可读，只能回选预览，不可换当前版；若改变输入/模型/参数/接收端则新任务重新确认。重试不等于重新发送旧尝试：旧尝试原永久保留。
+
+**（5）核对（reconcile）与四态**。`GenerationPort.reconcile(session,task,attempt)` 先核 session/project/task/attempt，只有证据允许才按 `provider_request_id`（或明确支持查询的 provider 接口）查询；若服务声明 `canQuery==NO/UNKNOWN`→不猜，返回当前 UNCERTAIN。查到成功但图未取回→只取该原请求对应结果并逐图保留（同 request/attempt/ordinal 去重），不再次发起推理；查到失败→FAILED；查到仍在处理→RUNNING/保持 UNCERTAIN 不伪装完成。服务查无记录且不能证明未发送时仍 UNCERTAIN（查不到≠失败）。`Result` 映射：始终有可信本地结果→OK；`SESSION_INVALID/STALE_QUERY` 为 FAILED 并丢旧响应；外部无法核对不能写为 FAILED。`status` 只读；`quiesce(session,detachConfirmed)` 先关普通新提交，等关键事务/图片/发布收尾；若仍有可跨重启核对的外发，只有 `detachConfirmed=true` 且原任务/尝试/外部号已持久、用户知情的情况下才停本地等待并允许交接；否则返回 FAILED/STATE_CONFLICT（不成功交接）；`resume(session)` 重新绑定新 Session、重建不重发，支持恢复发现。重开不自动创建新任务/尝试，不自动对 UNCERTAIN 重发。
+
+**（6）采纳、清理与恢复**。`CandidateWorkflow.adopt` 只针对当前 `CandidateView`（从 Repository 当前 revision 重新构造，不信 UI 自报来源）：先展示 `GenerationSource` 原快照，用 `AssetQueryService.summary` 读每项 `inputs` 的当前 Ref 得有序 `observedInputs`，重绘读 target frame 当前版为 `expectedFrame`（新画格 null）。用户确认后构造 `Adoption(view,name,expectedFrame,observedInputs,sourceNote,changeNote)`，随机生成新 `Write.id`，调 `CandidateService.adopt(write,adoption)`。`OK`→Receipt 的正式版定位和候选关联；`CHECK`→显示 `Problem.differences`（逐项旧/新 Ref）、`matches` 和 `Evidence`，保留原输入，不调保存；用户再次确认，用**新 Write.id + `confirmed=Evidence(problem.evidence.prior, problem.evidence.token)`** 并把 expected/observed 更新到用户刚看过版本，原 `GenerationSource` 不变；再次变化再 CHECK。`FAILED` 按 Code 分：可读性问题禁归档，候选仍保留；`UNKNOWN` 找 `ProjectService.pending` 原操作和 `AssetCommandService.receipt(Query, new OpKey(project,ADOPT,oldWrite.id))`，不重提。`CandidateParticipant.lock` 仅在 app 的同一事务中接受 Adoption 时锁定并核对 candidate/revision/image/source；`link` 仅写本模块候选 `ADOPTED` 与正式 Ref 关联；任一侧失败全回滚，候选回到可用；成功不自动换页面，页由 `replaceSlots` 单独确认。`clean`：仅用户对每个 `Cleanup(candidate,image,revision)` 明确确认后调用 `CandidateService.clean`；候选若 ADOPTED/ADOPTING/CLEANING/UNKNOWN/引用占用/其他占用被 Core 或 B 拒绝，仍保留。`CandidateParticipant.lock` 复验非已归档、非在途，`markCleaned` 仅在 Core `isolate` 后确认隔离的短事务登记 `CLEANED` 和回执。清理失败/不确定恢复原件并保持保护，重开由 app/Core 恢复并重查；B 不直接删文件、不删任务/调用历史，清理不改变外部服务留存。
+
+#### 3.1.7 处理流程（正常与失败、恢复分支）
+
+**主流程（模拟服务，T04/T16）**：工作台定位 `View.GENERATE` 且 `Location.exact=shotRef`→B `detail` 读分镜并验证可读、取可选角色/场景的明确版本→`PromptComposer` 呈现有出处的草稿→用户核对选择、最终文本、模型、参数与风险→B 生成 `GenerationPreview`（未写正式）→确认号 `OperationId` 唯一插入任务/输入/尝试 1（QUEUED）→调度领取写 DISPATCHING、写入调用→模拟 adapter（无网络无凭据）返回 2 张→写调用结果、尝试 FETCHING→逐张验证、保存临时文件、`prepare`→`retain`→`CandidateView` 可用→任务 SUCCEEDED→`TASK_CHANGED/CANDIDATE_CHANGED` 通知→UI 可逐张放大与核对来源。正式画格只有用户确认 `adopt` 且有 `Receipt` 后才出现；页面不变。
+
+**异常/恢复表**：
+
+| 情况 | 处理与可观察结果 | 禁止 |
+| --- | --- | --- |
+| 空/超长/受限文本、参数非法、地址含凭据 | 在预览/确认前 `FAILED/INVALID_ARGUMENT` 或语义校验，定位字段并保留其它输入；超已知限制要求调整，未知不承诺支持 | 自动截断、自动加参考图、把空文本发送 |
+| 配置/凭据改变、服务禁停 | `ServiceSetting.revision`、能力结论/Probe revision、`CredentialStore.status` 复验失败；旧预览作废，不发请求，重新配置、测试与确认 | 沿用旧结论、回显或保存密钥、跨 endpoint 复用凭据 |
+| 网络前失败 | 未外发：尝试 FAILED（零调用或调用记录明确 FAILED），允许用户重新确认重试；没有成功候选 | 将“连接被拒”记成未知推理已受理 |
+| 已外发但超时/回执丢失/重启 | 持久 `DISPATCHING/RUNNING`、原 provider 请求号/序号；状态 UNCERTAIN；只能 `reconcile` 原任务/尝试或查原读请求 | 自动重发、自动新建尝试、以查无记录判 FAILED、把本地回错误当远端未执行 |
+| 取图/解码失败 | 记录 `fetch_failures` 和候选不可读原因；仍可读的其它图可 SUCCEEDED，一张都无则确定失败；取图重试用同一外部结果，不新增推理 call | 用缓存/缩略图顶替原件、坏图进入可采纳、用另一结果冒充原结果 |
+| `CandidateService.retain` 为 CHECK/FAILED/UNKNOWN | CHECK 显示差异后按原告知；FAILED 只按可重试动作且判断 preparation 状态；UNKNOWN 以原 Write 查回执；占用未明绝不重复消费 | 重 prepare 同候选、创建另一个 CandidateId、释放可能仍受保护的准备 |
+| P1 排队/运行中取消、迟到响应 | 见 §3.1.6(4)：零调用取消；明确能力才 CANCELLING，确认后才 CANCELLED；迟到结果隔离，不入候选 | 用本地 TaskManager.cancel 宣称远端取消；确认取消后接受迟到成功 |
+| 采纳期间上游或原稿变 | CHECK 带两类 `differences`；保留候选、不自动采用；重确认用新 Write.id+Evidence | 以当前版重建 GenerationSource、强制覆盖 Core 冲突、自动把结果换进页面 |
+| 采纳/清理中断、回执丢失 | 只按原 OpKey 查询 pending/receipt；联合事务要么全部生效要么全滚回；清理隔离由 app 重开核对恢复；原候选/资源保护继续 | B 直接改 Core 表、重试另开新号、清理已归档或在途资源 |
+| 切换项目/关闭 | `quiesce` 保存原任务并阻断新提交；`detachConfirmed=true` 且可恢复才停本地等待；成功切换后旧 Session 回调整体丢弃，回原项目由 `resume/reconcile` 核对，不重发 | 用旧 TaskId/Query.request 写新项目、新项目自动继续旧任务、持旧项目轮询 |
+
+#### 3.1.8 类设计
+
+**3.1.8.1 类图**
+
+```mermaid
+classDiagram
+    class GenerationPort { <<interface>> +status(Query,TaskId) +reconcile(Session,TaskId,int) +quiesce(Session,boolean) +resume(Session) }
+    class GenerationService { -GenerationRuntime runtime -TaskCoordinator coordinator +status(...) +reconcile(...) +quiesce(...) +resume(...) }
+    class GenerationRuntime { -Session session -TaskCoordinator coordinator -ProviderRegistry providers +begin() +quiesce(boolean) +close() }
+    class TaskCoordinator { -TaskRepository tasks -AttemptRepository attempts -CallRepository calls -TaskExecutor executor +submit(GenerationPreview,OperationId) +dispatch(TaskId) +onWorker(WorkerEvent) +cancel(TaskId,OperationId) +retry(TaskId,OperationId) }
+    class TaskExecutor { -ImageProviderAdapter providers +run(AttemptLease) +fetchOriginal(AttemptLease) }
+    class SubmissionService { -PromptComposer prompt -ContextDraftService context -TaskCoordinator coordinator +preview(Location) +confirm(preview,OperationId) }
+    class CancellationCoordinator { +cancel(OperationId,TaskId) }
+    class ReconcileService { +reconcile(Session,TaskId,int) }
+    class RetryService { +retry(TaskId,OperationId) }
+    class CandidateWorkflow { -ResourceService resources -CandidateService candidates -CandidateRepository repo +retain(task,attempt,ordinal,candidate,prepared,Write) +adopt(view,AdoptionForm,Write) +clean(Cleanup,Write) +observe(view) }
+    class CandidateParticipantImpl { <<implements CandidateParticipant>> +attach(Write,Incoming) +lock(Write,CandidateCommand) +link(Write,CandidateId,Ref) +markCleaned(Write,Cleanup) }
+    class ProviderRegistry { -List~ImageProviderAdapter~ adapters +select(Mode,Endpoint) }
+    class ImageProviderAdapter { <<interface>> +probe(Endpoint) +submit(AttemptLease, BilledCall) +query(AttemptLease) +cancel(AttemptLease) +fetch(AttemptLease) }
+    class TaskRepository { +insertTask(...) +find(TaskId) +list(Session,Filter) +updateState(...) }
+    class AttemptRepository { +insert(...) +claim(...) +update(...) +current(task) }
+    class CallRepository { +insert(...) +finish(...) +listByTask(...) }
+    class CandidateRepository { +insertOrGet(...) +lockForAdoption(...) +markAvailable(...) +link(...) +markCleaned(...) +list(...) }
+    GenerationService --> GenerationRuntime
+    GenerationRuntime --> TaskCoordinator
+    TaskCoordinator --> TaskRepository
+    TaskCoordinator --> AttemptRepository
+    TaskCoordinator --> CallRepository
+    TaskCoordinator --> TaskExecutor
+    TaskExecutor --> ImageProviderAdapter
+    SubmissionService --> TaskCoordinator
+    ReconcileService --> TaskCoordinator
+    CandidateWorkflow --> CandidateService
+    CandidateWorkflow --> ResourceService
+    CandidateWorkflow --> CandidateRepository
+    CandidateWorkflow --> CandidateParticipantImpl
+    CandidateParticipantImpl --> CandidateRepository
+    ProviderRegistry --> ImageProviderAdapter
+```
+
+**3.1.8.2 类说明与关键方法**
+
+| 类/包 | 职责和主要字段 | 关键方法、输入/返回、异常与协作 |
+| --- | --- | --- |
+| `GenerationService`（task） | 实现 `GenerationPort`；持有 Runtime，无 UI 可调用的推测式 getter | `status(Query,TaskId) : CompletionStage<Result<TaskView>>`：session 核验后只读仓库；`reconcile(Session,TaskId,int)` 查原尝试；`quiesce(Session,boolean)` 只有在安全停稳时 `OK(Unit.DONE)`，否则 `FAILED(STATE_CONFLICT/SESSION_INVALID)`；`resume(Session)` 建新 runtime，幂等/不接受旧 session。所有异步完成回到调用时不能假设 FX；只暴露不在旧会话上的结果 |
+| `SubmissionService`/`GenerationPreview`（task） | `preview` 冻结正式 ref、输入链接、prompt、Endpoint、Parameters、setting revision、能力版本和费用风险；`confirm` 在一个事务插入 task+inputs+attempt | `confirm(Preview,OperationId) : CompletionStage<Result<TaskView>>`：同号同内容幂等；session/project/版本/配置再检；成功提交后才入队（QUEUED）。没有外发直接返回成功；CHECK 只用于需用户重看的状态，参数错误为 FAILED/INVALID_ARGUMENT。调用 `AssetQueryService.detail/summary`、`PlatformService.settings`、`CredentialStore.status`，写 B 表，事务成功后才可 publish TASK_CHANGED |
+| `TaskCoordinator`（task） | 单一命令串行器，管理内存队列与 worker；持久状态是唯一事实。字段：repository、`Map<TaskId, AttemptLease>`、关闭标志、Clock | `submit(preview,opId)` 调 SubmissionService；`dispatch(taskId)` 领取 QUEUED attempt（持久 CAS）并提交 executor；`onWorker(WorkerEvent)` 先验 task/attempt/session 代次和 `runToken`，旧迟到事件丢弃，再事务更新 attempt/call/candidate 状态及任务摘要，成功提交后发事件；仅控制线程改内存 map。`cancel/retry` 经 Cancellation/Retry；`quiesce` 阻新受理并等关键写入、返回安全状态。异常转 `FAILED/INTERNAL`，只有造成副作用的未知转 `UNKNOWN` |
+| `TaskExecutor`/`ProviderRegistry`（provider） | adapter 按 `Endpoints` id+Mode+address+model 查表，不按地址字符串猜；`ImageProviderAdapter` 只在授权凭据回调中使用 char[] | `submit(AttemptLease,BilledCall)` 产生 `RawResponse`（图像字节流/临时路径、外部 request/job id、能力声明、报告用量、明确拒绝）；`fetchOriginal` 只按已存结果号取图；`query` 无能力返回 `Support.UNKNOWN` 而非伪造；`cancel` 同。超时、鉴权、限流、拒绝、取回失败区分 `ProviderErrorKind`，不能把所有错误吞成“失败”。Mock 零网络零凭据；真实 HTTP 由 JDK `HttpClient` 经注入 `Clock`/sleeper 以便测试 |
+| `ReconcileService`/`RetryService` | 只核对原 `TaskId/attempt` 的 provider 证据；Retry 仅对确定的 FAILED/CANCELLED 且无成功候选创建同任务 attempt+1 | `reconcile` 返回 Result<TaskView>；无证据保持 UNCERTAIN；处理返回同重放；`retry(taskId,newOpId)` 重验状态/输入可用/费用提示确认，写 `operation_id` UNIQUE 的 attempt。错误 `STATE_CONFLICT`（不允许重试）、`SESSION_INVALID`、`INVALID_ARGUMENT` |
+| `CandidateWorkflow`（candidate） | 方法参数全部使用契约 DTO：`CandidateView(GenerationSource,ResourceId,long)`、`Incoming`、`Adoption`、`Cleanup`；缓存只是视图，不用它批准 | `retain(...): CompletionStage<Result<Receipt>>`、`adopt(...)`、`clean(...)` 只转调 `CandidateService`；先验 revision/source 可用；retail 发生 UNKNOWN 后以原 `Write`/`Incoming` 核对；adopt CHECK 构造差异视图并保 `Evidence`。写临时读取用 `ImageHandle` try-with-resources；任何阶段不跨线程等待事务 |
+| `CandidateParticipantImpl`（candidate） | 仅通过组装注入，不暴露到工作台服务表；实现冻结 `CandidateParticipant`。字段：`CandidateRepository`，不持 `Session` 全局 | `attach(Write,Incoming): Result<Unit>` 验 task/attempt/ordinal/candidate/image/preparation 与本模块现有记录，不新建独立写事务；`lock(Write,CandidateCommand): Result<Unit>` 仅接受 Adoption/Cleanup，比对 revision、image、source，拒绝取消/清理冲突；`link(Write,CandidateId,Ref): Result<Unit>` 写采纳关联；`markCleaned(Write,Cleanup): Result<Unit>` 只更新已隔离的候选。任一失败返回 Result，由 app 回滚应回滚的一切；方法内不得抛泄漏底层异常 |
+| `TaskRepository`/`AttemptRepository`/`CallRepository`/`CandidateRepository`/`GenerationSchema`（store） | 以 `persistence` 的项目授权连接和短事务访问 B 表；映射不可变 domain 快照（不放 FX/HTTP 对象），查询按 project/session 范围 | `insert/claim/find/list/updateState` 均带 expected state/revision 条件；`claim` 用事务/CAS 防双 worker；after transaction returns `Receipt`/row；Schema 迁移按 `generation` 模块版本、备份先于迁移，新版本不识别时拒绝；不在 Repository 做网络/解码 |
+| `ConnectionService`、`EndpointCapabilityCache`（task/provider） | `ServiceSetting.revision` + endpoint 身份 -> 最近测试时间/已核实能力/Support；变更设置/凭据即作废旧项；失活/切换清会话缓存 | `probe(setting): CompletionStage<Result<ProbeView>>` 只用不带创作内容的安全请求；成功显示测试时间与能力，未核实为 UNKNOWN；结果缺失或失效不自动默认支持；不可用给出 `PROVIDER_UNAVAILABLE`/`CREDENTIAL_UNAVAILABLE` 及重配入口；模拟永远可用但显示模拟 |
+| `TaskHistoryQuery`/`UsageViewMapper`/`CostFormatter`（history） | 按 task 取尝试序列 1..n、逐调用用量/费用/候选/归档（只读本模块，必要时从 Core 回读正式回执关联）；分页稳定按 task.createdAt/ID | 返回不可变 `TaskHistoryView`/`UsageLine`：调用次数、实际输入数、可用数、逐调用状态/错误、用量 missing→unknown；金额按币种分列保留原始精度，不汇总异币种、不把 MOCK 计真实。历史缺失/读失败明确 `Result.FAILED` 保留旧列表，不拿事件当数据源 |
+
+#### 3.1.9 应说明的问题与限制
+
+1. **不能承诺外部“恰好一次”**：网络发送后结果不明只能保存任务/尝试/调用并核对，无法证明供应商是否执行；首期对不支持查询也不保存可重取凭据的真实供应商，保持 UNCERTAIN 不自动重试，无法自动结束的任务须向用户说明并允许保留原任务导出。准确恢复能力列入 T16 真实验证。
+2. 真实图像服务的端点路径、模型名、能力、费用返回以及取消/查询支持须按授权实测；本设计只规定适配器边界，**不虚构供应商状态、价格和进度**。未核实能力按 UNKNOWN，不能因测试未报错就声称支持。
+3. 工具生成的候选只允许文本到图（prompt+参数），不携带角色参考图或任何项目路径；如果真实服务必须多模态输入，本版不支持，另立需求，不能偷偷发送。
+4. 异常重试仅 P1，当前尝试 FAILED/CANCELLED 且无成功候选才可；若服务不支持取消，则只能提示原任务继续，不能本地伪取消。清理只影响本地资源，不保证供应商侧留存删除。
+5. 没有账户、多人并发或通用工作流；不执行 P2 批量生成/自动分镜稿。任务列表展示不影响复用同一原快照重试；历史任务只读且不能恢复为新的生成意图。
+
+#### 3.1.10 界面设计与说明
+
+以下为逻辑线框，实际由 `ui-common` 的 `WorkspaceTab` 装配在统一工作台内；不建主窗口、菜单或全局状态：
+
+```text
+[生成] 主标签：标题 分镜「甲」 V2        [服务: 模拟(离线) v] [服务设置]
+左：保存的已选对象                         右：生成预览（未外发）
+分镜 03  甲 2 [已定位]                   最终提示词（可编辑，可展开出处）
+☑ 角色 林夏 V3（文字）   [改选版本]       模型: mock-v1  参数: 2张 1024×1024
+☑ 场景 旧站台 V1（文字）                 目标: [新画格 ☐ 重绘→画格乙(当前版查看)]
+☐ 参考图（不发送，仅列出）               ☑ 已核对内容/目标/参数    [确认生成]
+                                             费用：未知（服务未报）    [取消]
+底部：状态 / 已排队 / 正在生成（不显示假%） / “结果待核对” / [历史任务]
+```
+
+- **服务设置**（`NavigationContribution` key `generation.settings`、`SETTINGS` tab）：模型/地址表单与“测试连接”按钮；显示真实/模拟、已核实能力（文本/数量/宽高/画幅/查询/取消）、最后测试时间与 revision；凭据仅显示“已设置/未设置/不可读”，提供设置、换钥、删除；保存调用 `PlatformService.configure` 和 `CredentialStore.set/remove`，失败保留旧状态，成功刷新使旧测试/草稿失效；绝不回显密钥。服务停用后选材处显示原因，不可误用。
+- **生成预览/任务页**（`GENERATE/TASK`）：上下文筛选按 `Purpose.GENERATE`、可读、非停用；显示每项具体版和来源字段；输入变化后预览标“已失效”，旧确认按钮禁用；确认期间显示忙碌和重复点击只一任务。任务列表按当前 Session/项目，显示 TaskState 中英文、attempt、requested/available、百分比仅真值、可采取动作；空/读失败/未知分列，读失败保留旧列表与重试。`QUIESCING` 或切换中禁新增；历史按任务展开尝试、调用、用量、候选、归档回执。
+- **候选审核**（`CANDIDATE/FRAME`）：按尝试分组缩略图、放大（等比例、实际尺寸）；每张显示序号、模型/模拟、提示词、实际输入版本、原稿/目标、时间、revision、坏图原因；仅可读且有完整来源才启用“采用”。逐张“采用为新画格/重绘已有画格”表单：name、expectedFrame 的当前版、输入当前版确认、备注；CHECK 弹差异表“任务用版｜当前版”并可取消/重新确认；UNKNOWN 显示“结果待核对”且给查询入口，不给“再次提交”。清理逐张勾选并明示不可恢复、只清本地副本不影响外部留存；禁止项说明原因。
+- **键盘/可访问性**：全部关键控件文字标签、焦点顺序、Esc 取消仅撤未提交草稿（确认后不取消远程）；失败不隐藏原因，颜色不是唯一信息。离开脏生成输入/页面草稿遵循 `WorkspaceTab.requestLeave`：保存草稿、放弃（`discardConfirmed` 对应 DraftMark）或取消；未知/失败不能删除草稿。关闭仅释放订阅和图片句柄，不完成归档。
+
+### 3.2　F07 漫画排版与成品输出
+
+#### 3.2.1 模块编号
+
+`generation` / F07；主责 B09～B11；`org.panelweft.generation` 的 `page/`、`export/` 包；对外经 `WorkspaceTab/TabProvider` 和冻结 Core 接口协作，**不另设公开服务**。
+
+#### 3.2.2 功能描述（范围与优先级）
+
+排版者从**已保存画格的具体版本**组建单格（`SINGLE`，仅 `FULL`）或上下双格（`STACKED`，`TOP`、`BOTTOM`）页面，按非空页名保存。页序是项目唯一有序列表，调序只改顺序，不增页面版本。逐格换图由 Core 的影响/问题结果定位，用户确认哪些位置换、哪些未换原因由本次另行核准；不能因同一张图重复出现就替另一个槽做决定。导出先冻结页面范围、顺序、页版、版式和逐格用版，全部预检再生成带页码 PNG 或合成 PDF，临时文件安全发布。**B09、B10、B11 均为 P0**；无新 P1 功能，不做自动排版、AI 扩图、复杂网格或长期成品库。
+
+#### 3.2.3 与本模块相关的代码表和表
+
+**F07 的正式数据都属于 Core。B 不建立页面、页面版本、页序或草稿表**；只在内存/UI 编辑状态保存未提交视图，成功后按 Core 回执刷新。与 B 相关的现有契约数据结构：
+
+| 名称 | 所有者及用途 | 主要字段/键/约束 | B 的操作 |
+| --- | --- | --- | --- |
+| 正式页面 `Asset(Kind.PAGE)` / `AssetVersion` / `Detail.content: PageLayout` | Core。页面身份、版本、当前版、版本号与总数；每版 `PageLayout(layout,slots)`，`Slot(position,frame:Ref)`；`Detail.linkRevision` | 正式 `SINGLE` 一个 `FULL`、`STACKED` 依序 `TOP,BOTTOM`；版本由 Core 分配/唯一；旧版和原稿不删 | 经 `AssetQueryService.detail(Query,Ref)` 读；经 `AssetCommandService.savePage(Write,PageEdit)` 写；不自己写 PageLayout 表、不算版本号 |
+| 页面独立顺序 `Order(OrderKind.PAGES)` | Core `StructureService.order/reorderPages`；项目页序修订。`Order(kind,revision,List<AssetId>)`、`PageOrder(revision,members)` | 成员集合唯一、无缺员/跨项目；新页末尾登记与 `savePage` 同事务；纯调序不建页版；修订保护整份顺序 | `order(Query,OrderKind.PAGES)` 读；`reorderPages(Write,PageOrder)` 提交完整列表；冲突不自行合并 |
+| 页面草稿 `Draft`/`DraftHead` | Core `DraftService`。`DraftMark(DraftId,sequence)`、`PageEdit`、`Swap`、`PageOrder`（均实现冻结 `Edit`） | DraftId 稳定，sequence 单调增加；按 base/起始版和 kind 保存；`put/read/list/discard`；保存号与草稿改绑由 Core 原子推进，迟到的旧序列不能复活 | B 只维护编辑态 `DraftId`/sequence 并调 `put/read/list/discard`；正式保存发 `Write.submitted`；不建 `gen_*` 草稿副本 |
+| 替换证据 `Impact/Issue/Decision` 与可用版本 `VersionInfo` | Core `DependencyService.impacts`、`AssetQueryService.versions/detail`；实际用版、问题的 `positions/history/revision` 和可选版本 | `Issue` 有 `id,revision,kind,state,output,actual,target,resource,positions,history`；只有 Core 给的影响可显示；`Decision` 必须带完整原依据和用户理由 | 只读组装换图提示；在 `Swap.selected/otherDecisions` 中提交经用户确认的结果；不判影响、不抹掉历史问题 |
+| `ExportSnapshot`/`ExportPage` 与 `OutputTarget` | Core `AssetQueryService.freezeExport` 返回的本次进入内存的只读冻结投影（`UUID lease,session,orderRevision,pages,sampleRequired`）；`PlatformService.inspectOutput` 的 `path,exists,stamp,temporary` | `ExportPage(number,page,layout,originals,unresolved)`，`originals` 与 slots 逐项对应；snapshot 不升格为资产/可复用版本集；lease 是整组保护而非资源 ID | 读预检、逐页 `acquire(ReadImage(...,EXPORT,lease))`，结束 `releaseExport(session,lease)`；不改正式表；不保存 snapshot 为金标准 |
+| 导出运行 `ExportRun`（B 内存瞬态） | B `ExportService` 的本地 UI 状态：`runId, generatedAt, phase, progress, published list, failed list, message`；可交 `TaskManager` 显示 | 不写业务表；每次开始重新读取/冻结，不因重开自动重新导出；发布结果只陈述本次实际文件 | 用 `TaskManager.submit(Session,label,true,work)` 管理本地作业；中断后无自动继续；不把文件入正式资产库 |
+
+#### 3.2.4 输入信息
+
+- **定位**：`Location(View.PAGE, session, exact=pageRef, position=可选)`（编辑已有页面）或 `Location(View.PAGE, session, draft=draftId)`（恢复新稿）；`Location(View.EXPORT, session, ...)` 进入导出；`FRAME` 查看用 `asset/exact`。B 根 `Location` 的 session 和 object 所属验证，旧会话拒绝，不自动换当前版。
+- **页面编辑**：已有页先 `AssetQueryService.detail(query,pageRef)` 读 `Detail.content`（`PageLayout`）与 `linkRevision`；用户可改页名、`Layout`、每槽 `Ref frame`。新页需要一个稳定 `DraftId`、`PageEdit.base=null` 及读取时 `StructureService.order(Query,OrderKind.PAGES).revision`（`PageEdit.orderRevision`）；已有页用 `PageEdit.base=pageRef` 和 `linkRevision`，`orderRevision=null`。页名去首尾空白后非空；页面顺序的 `Order.members` 为完整当前列表。
+- **可选画格**：通过 `AssetQueryService.search(Window, Filter(Kind.FRAME, fragment, Purpose.LAYOUT,false))` 与 `versions(Window,asset,Purpose.LAYOUT)` 返回的可选版配对；点选具体版本，不默认以 `Summary.current` 覆盖历史版。选择不存在的版本/无权内容在保存前定位说明。
+- **版式切换确认**：`PageEdit.keepFrom: Position` 用于**双格改单格**，必须由用户明确选 TOP 或 BOTTOM（保留实际版本）；单格改双格时必须明确原图保留到 TOP 或 BOTTOM、另一个槽选新画格；不得默认删掉。若用户取消，不调用写。
+- **换图**：读取 `DependencyService.impacts(Window, pageRef)` 的每项 `Impact(output,causes)`、每项 `Issue` 的 `positions` 与实际/目标，配合 `AssetQueryService.versions(...)=可用版本`；`Swap(page:pageRef,linkRevision:detail.linkRevision, selected:List<SlotChange(position,original,replacement)>, otherDecisions:List<Decision>,sourceNote,changeNote)`。`selected` 至少一处，位置唯一；`original` 为该位置实际版。`otherDecisions` 只能填用户另行明确确认的原因（从原 `Issue` 复制 `issue, revision, output, actual, target`，`choice` 与 `reason` 由用户提供且理由非空）；未选位置不自动当作复核，不能凭图号相同消去另一位置的原因。
+- **页序**：读 `StructureService.order(Query,OrderKind.PAGES)` 得 `revision,members`；用户拖动后生成完整 `PageOrder(revision,members)`。只读顺序不写；新页由 `savePage` 自动末尾登记，不另外 `reorderPages`。
+- **导出**：`PageRange(first,last)` 两者同空=全部，否则 1..总页数内连续闭区间；`PageRange` 无效由 Core 返回定位。当前项目用户授权导出目录用 `PlatformService.exportDirectory(session)`；每次具体目标先 `inspectOutput(session, Path)` 得 `OutputTarget`。用户还要分别给出允许的格式 PNG/多页 PDF、是否仅样稿确认（若 `snapshot.sampleRequired`）、遇到已存在文件的覆盖确认（只有已确认才可把 `overwrite` 设 true）。模板以 `PageRange` 和已冻结 snapshot 作为唯一位置来源，不从 UI 当前选择另行拷图。
+
+#### 3.2.5 输出信息
+
+| 动作 | 对外结果（冻结类型） | 关键语义 |
+| --- | --- | --- |
+| 暂存/恢复页面草稿 | `DraftService.put(Session,DraftMark,Edit): Result<DraftHead>`；`read(Query,DraftId): Result<Optional<Draft>>`；`list(Window,AssetId): Result<Batch<DraftHead>>` | DraftHead 的 sequence/kind/base 由 Core 保存；B 在成功返回后再更新 UI 的已存 sequence；读空值 ≠ 读失败；读失败保留当前编辑区；恢复后标未保存 |
+| 保存新页/编辑已有页 | `AssetCommandService.savePage(Write,PageEdit): Result<Receipt>` | 成功新页有正式 `Ref`/绑定；新页与页序同事务，已有页不增页序；`Binding.versionNumber` 由 Core 给；CHECK/FAILED/UNKNOWN 不擅自改基准 |
+| 逐格换图 | `AssetCommandService.replaceSlots(Write,Swap): Result<Receipt>` | 仅所选位置换；有效替换才增页版；其他决定/问题原子提交；旧页/同图未选位置继续用旧 Ref |
+| 调整页序 | `StructureService.reorderPages(Write,PageOrder): Result<Receipt>` | 成功 `structureRevision` 为新修订，`changed=false` 时不增版；`STRUCTURE_CONFLICT` 保留本地列表 |
+| 冻结/导出 | `AssetQueryService.freezeExport(Query,PageRange): Result<ExportSnapshot>`；发布结果逐项报告：已发布路径、失败/未发布路径及安全原因；`TaskManager` 的 `JobView`/`Progress` 显示阶段 | 输出带页码 PNG（一页一文件）或一份多页 PDF；样稿/正式成品在文件名/界面明确标识，**不强制水印**；不把产物加入库里或更改复核状态 |
+
+#### 3.2.6 算法与关键机制
+
+**（1）页面模型和等比适配（`PageRenderer` 共用）**。`PageLayoutModel.normalize` 校验：`SINGLE` 恰一个 `FULL`；`STACKED` 按顺序两个槽 `TOP`、`BOTTOM`；正式保存不允许缺槽/空 Ref；草稿允许空的草稿槽用 B 侧编辑态占位，但 `PageLayout` 送到正式保存前必须完整。`PageRenderProfile` 是 B 内部输出/预览参数（画布宽 `W`、高 `H`、边距 `m`、上下间距 `g`、页码带高 `hF`、背景色、字号与 DPI；初始值由原型实测后固定在模块配置中，**不属于 Core `PageLayout`，不新建页面版本字段**）。以左上角原点，内容区 `contentX=m, contentY=m, contentW=W-2m, contentH=H-2m-hF`：
+
+```text
+SINGLE : box(FULL)   = (contentX, contentY, contentW, contentH)
+STACKED: box(TOP)    = (contentX, contentY, contentW, (contentH-g)/2)
+         box(BOTTOM) = (contentX, contentY+(contentH-g)/2+g, contentW, (contentH-g)/2)
+对每张实际画格 i，读 ImageInfo(w_i,h_i)；s = min(boxW/w_i, boxH/h_i)
+drawW = max(1, round(w_i*s)); drawH = max(1, round(h_i*s))
+drawX = box.x + (boxW-drawW)/2; drawY = box.y + (boxH-drawH)/2
+```
+
+先按比图像素缩放（降采样用高质量插值；放大避免拉伸失真），完整绘制到 `drawX,drawY,drawW,drawH`；**不裁剪、不拉伸、不补齐为错误比例**。页码画在底部页码带居中，来自 `ExportPage.number`（1 起）而不是循环下标。预览、PNG、PDF 调用同一个布局计算/字号/背景/页码函数；预览可更小渲染尺寸，但 `W:H`、位置比例、文字基准一致；PDF 用同一页尺寸比例和图片嵌入框，输出单页高度一致。若图与页比例不同则留白，不允许裁掉内容。
+
+**（2）页面编辑、草稿与正式保存（B09，PI-28/13/14）**。状态：`Editing(draftId,sequence,base?,currentPage?) → Saving(seq,opId) → Saved(newBinding) | Conflict | Unknown`。
+
+1. 新页/已有页加载后生成稳定 `DraftId`（已有页恢复可用最新草稿）；`sequence` 从 1 起。每次用户可恢复的修改/撤销/重做递增 `sequence`，用完整编辑快照调用 `DraftService.put(session,new DraftMark(draftId,seq),edit)`。同次同内容重复返回已存结果；晚到的旧 sequence 响应不得覆盖 UI，下一次 put 前只接受最新保存结果。正式保存 `Write.submitted=new DraftMark(draftId,submitSeq)`，生成新 `OperationId`；保存第 8 次时若已有第 9 次输入，`Receipt.Binding.local` 指回同一草稿，B 以返回的 saved/新基准绑定编辑器，保留更高 sequence 的未保存内容，等回执返回后重新暂存；不因为成功就清空本地新输入。成功后 `sequence` 下界由 Core 的 draft 状态保护，旧 put 不会复活。
+2. `PageEdit` 新页：`base=null,orderRevision=读到的重修订,name,layout,slots,keepFrom(如需),linkRevision=null,sourceNote,changeNote`；已有页：`base=pageRef,orderRevision=null,linkRevision=Detail.linkRevision,...`。保存前 B 本地只做可读性/完整性提示，权威验证交 `savePage`。成功 `Receipt.versions` 首项是正式结果，不能仅据回执旧号冒充当前指向；需当前版号/总版数时另 `summary` 读取；新页绑定映射由 `Binding.local` 定位。
+3. 四态：`OK` 保留回执并按 Binding 更新；`CHECK` 显示 `Problem.differences/matches`（如页序/原稿/重名）并保留完整输入；按契约若需新的有效基准，用户查看差异后使用新 `OperationId` 重新提交（普通版本/结构冲突不能凭 Evidence 强压）；`FAILED` 按 code 保留草稿/重试可修复动作，`STRUCTURE_CONFLICT` 先重读顺序；`UNKNOWN` 用 `AssetCommandService.receipt(Query,new OpKey(project,SAVE_PAGE,oldId))`/`ProjectService.pending` 找原结果，不保存第二份。对 `savePage` 注入 `ROLLBACK` 时无孤立页，重读 `order(PAGES)` 确认。
+4. 关闭/离开：`WorkspaceTab.requestLeave`→若 dirty，提供正式保存、明确放弃或取消。`DISCARD` 仅用户明确同意后 `DraftService.discard(session,DraftMark(draftId,lastConfirmedSeq))`，已保存旧回复/更新时间不能误删新稿；`SAVE` 成功后再看 `dirty`，若回执期间又有新输入，再问一次。失活保持草稿责任；恢复时若基准已变，显示“本地依据 vs 最新版”并提供保留为草稿/继续核对，不默默丢弃。
+
+**（3）整序提交（B10，PI-29）**。`PageOrderService.reorder(localList,expectedRevision)` 先在内存重排展示，只保留一个pending编辑版本；确认时完整提交 `new PageOrder(expectedRevision,orderedMembers)`，不得只交差异、漏员或重复。`Result.OK` 以 `Receipt.structureRevision`（或收到 `ORDER_CHANGED` 后 `order` 重读）刷新修订；`STRUCTURE_CONFLICT` 显示顺序/成员已变化，保存用户本地目标次序，重读后由用户确认再一次提交，不自动合并，不把草稿或调序误当新页面版本。新页先 `savePage` 在末尾登记；若期间页序修订变化而返回冲突，旧页仍未写/无孤立项（以 Core 原子事务为准），刷新重试由用户确认。仅页序变更不调用 `savePage`、不改页面 Ref。
+
+**（4）逐格换图（B10，PI-30）**。进入页面即 `detail(currentPageRef)` 取实际 `PageLayout` 及 `linkRevision`，再用 `DependencyService.impacts(... )` 获取问题/建议；每个 `Issue.positions` 只映射到 Core 声明的位置，不用资源号/图号猜位置。UI 每次只勾选 `SlotChange` 的 position；预览由 B 内存换图版（可 `DraftService.put(Swap)`）完成，不写正式。确认后调用 `replaceSlots(write,new Swap(...))`；`selected` 的 `original` 必是当前实际版，`replacement` 必须是 `AssetQueryService.versions(...,Purpose.LAYOUT)`/`detail` 验证的已保存具体版本；`otherDecisions` 只在用户逐个对原 `Issue` 做明确选择并填写理由后提交，否则留原问题未解。`CHECK` 时显示 `differences`（原页/位置/版本）且不修改原页历史；用户确认新版本后以新 `OperationId`、新修订重试，不能仅凭相同图号清另一位置的 `Issue`；无效替换/未选新图不增页版。成功后旧页仍按 `Ref` 保留旧图；其他未选原因继续显示，B 不删除任何旧引用。
+
+**（5）固定输入导出（B11，PI-31/05）**。所有导出入口只调用 `freezeExport` 获得 `ExportSnapshot`，用 `snapshot.lease` 保护整组原件；其 `pages` 已按启动时原页码排列，包含每页 `number,page,layout,originals,unresolved`，`originals` 与 layout slots 等长对应。流程：
+
+1. `preview`：取 snapshot 后逐页 `ResourceService.acquire(Query,new ReadImage(resource,ReadUse.EXPORT,null,null,lease))`，必须用返回的 `ImageHandle.info()`、流解码实际尺寸；只作只读预览，**finally** 关闭全部单图句柄并 `releaseExport(session,snapshot.lease)`；保留摘要指纹（范围、orderRevision、每页 Ref/版本/layout/逐格 resource、`unresolved` 的 issue/revision/state）仅供比较。读失败 `RESOURCE_UNREADABLE`，不替代缓存；预检缺图/空格位定位页码/位置并阻止整次（即使样稿也阻止）。
+2. 用户确认启动：重新 `freezeExport(new Query,同一范围)`，逐项比对**第 1 次预览摘要**（页序、页版、每格实际用版、问题集合、sampleRequired、范围）；任何变化→释放本次 lease、重新展示变化和要求重新预览确认，不能沿用旧确认。若 `sampleRequired`，必须单独确认“这是样稿”；若目标文件已存在必须单独确认覆盖。未确认则 `releaseExport`，零输出。
+3. 预检所有入选页可读：按 snapshot pages 逐页处理，每张原件 `acquire` 用 `ReadUse.EXPORT` 和当前 lease；每个流/句柄 try-with-resources 关闭；若任一页 `RESOURCE_UNREADABLE`/空格/损坏，关闭全部已取句柄+`releaseExport` 并阻止**整个**批次，不发布任何已写临时 PNG。导出期间其他操作换图/调序不改本次 snapshot；新页面只会在下次新快照可见。
+4. 渲染与发布：按 `ExportPage.number` 顺序逐页完整渲染，用同 `PageRenderer`/profile。先对每个最终路径 `inspectOutput(session,target)` 得本次 `OutputTarget(path,exists,stamp,temporary)`；禁止直接写用户路径/项目原件。渲染写 `temporary`（同文件系统专用暂存）并回读/校验全部页；PNG 为每页独立最终文件、PDF 为单个多页文件；全部成功后才 `publish(session,temp,seen,overwrite)`。`seen.stamp`/temporary 不匹配、目标变化/其他错误→该文件 `STATE_CONFLICT/FAILED`，重新检查并确认，不可绕过。逐文件记录成功/失败/未发布和原因；**部分 PNG 发布失败不能报“全部成功”**，PDF 失败不把半页文件当成品。取消/明确失败对未发布临时调用 `abandon(session,seen)`，已发布文件按实际保留；重试不得用旧 `seen` 覆盖。finally：关闭已开单图句柄，再 `releaseExport(session,lease)`（重复释放幂等），异常路径也执行。`TaskManager` 仅报告本地阶段和可协作取消；取消请求在发布前检查，关键 `publish` 完成或失败再停，不强行中断。
+5. 成品文件名、JPEG/PDF 参数、画布像素 `RenderProfile`、保存的导出偏好仅留 B；不写回项目页面/问题/待办，不把 `ExportSnapshot` 写入资产。样稿/正式成品在 UI 与文件名明确区别（不加硬性水印）。
+
+#### 3.2.7 处理流程与异常分支
+
+**主流程：新建页面（B09）**
+
+```mermaid
+sequenceDiagram
+    actor U as 排版者
+    participant B as B PageEditService
+    participant D as DraftService
+    participant C as Core AssetCommandService
+    U->>B: 选单格/双格、每格具体 FRAME Ref、页名
+    B->>B: 读 detail/versions，验证每槽已选，生成 PageEdit
+    B->>D: put(DraftMark(draftId,seq), PageEdit)
+    D-->>B: DraftHead(seq)
+    U->>B: 确认正式保存（同确认号）
+    B->>C: savePage(Write(submitted=DraftMark,...), PageEdit)
+    alt OK
+        C-->>B: Receipt(Binding,versionNumber)
+        B->>B: 绑定正式 Ref；保留较新草稿/再次暂存
+        B-->>U: 页面已保存；页序末尾出现
+    else CHECK/FAILED/UNKNOWN
+        C-->>B: Problem/待核对
+        B->>B: 保留完整输入；按四态展示/查原回执
+    end
+```
+
+**主流程：逐格换图和固定导出（B10/B11）**
+
+```mermaid
+sequenceDiagram
+    actor U as 排版者
+    participant B as B Page/Export
+    participant C as Core
+    participant P as PlatformService
+    B->>C: detail(页版) + impacts(页版)
+    C-->>B: PageLayout、linkRevision、逐位置问题/目标版
+    U->>B: 只勾选上格换甲2（下格明确沿用丁1）
+    B->>C: replaceSlots(Swap(selected=[TOP], otherDecisions=...))
+    C-->>B: 新页版/冲突
+    U->>B: 导出范围与格式
+    B->>C: freezeExport(Query,PageRange)
+    C-->>B: ExportSnapshot(lease,pages,sampleRequired)
+    B->>B: 逐页 acquire/解码/预览；随后关闭句柄并 releaseExport
+    U->>B: 确认正式导出/样稿/覆盖（分开）
+    B->>C: 重新 freezeExport 并比对预览指纹
+    alt 缺图/变化/未确认
+        B->>C: releaseExport；阻止整次输出
+    else 一致
+        B->>P: exportDirectory + inspectOutput(每个目标)
+        B->>B: 按冻结页渲染到 temporary 并全部回读
+        B->>P: publish(temp, seen, overwriteConfirmed)（逐文件）
+        B->>C: finally 关闭句柄 + releaseExport
+    end
+```
+
+**异常/边界**：任意 Core 读取为 `FAILED`（无权/会话失效/读失败）时显示位置和安全原因，保留当前编辑内容且不发起写；`STALE_QUERY` 丢弃旧响应并从首批重读；`CHECK` 必须展示差异/冲突对象并可取消；`UNKNOWN` 只返原 `OpKey` 查回执；`DependencyService.impacts` 读取失败不能当“没有未决问题”，因此不得自动允许正式导出（缺证据时阻止未决样稿绕过）。`AssetQueryService.freezeExport` 返回 `RESOURCE_UNREADABLE` 要定位页/槽并释放已有占用；`PageEdit` 的 keepFrom 缺失时在保存前阻止并请求确认；页面草稿读失败保留 UI 内容不覆盖；同页多格用同一画格时只按 `SlotChange` 指定位置处理。导出恢复：重开不自动重新发布；上次未结束的 `ExportRun` 仅报告未知/未完成，需要用户重新冻结确认。
+
+#### 3.2.8 类设计
+
+**3.2.8.1 类图**
+
+```mermaid
+classDiagram
+    class PageEditService { -AssetQueryService queries -AssetCommandService commands -StructureService structures -DraftService drafts +load(Location) +edit(PageDraft) +save(PageDraft,OperationId) +restore(DraftId) }
+    class PageDraftCoordinator { -DraftId draftId -long sequence -AtomicLong editSeq +schedulePut(Edit) +readLatest() +discard(through) }
+    class PageLayoutModel { +validateDraft(Layout,List~Slot~) +toFormal(Layout,List~Slot~,keepFrom) +availableFrames(Query,Kind.FRAME) }
+    class PageOrderService { -StructureService orders +reorder(Order,List~AssetId~) +submit(OperationId,Order,List) }
+    class ReplacementService { -AssetQueryService queries -DependencyService deps -AssetCommandService commands -DraftService drafts +loadHints(Ref) +preview(Swap) +commit(Swap,OperationId) }
+    class IssueHintAssembler { +assemble(Detail,List~Impact~,List~VersionInfo~) +decisionFrom(Form,Issue) }
+    class ExportService { -AssetQueryService queries -ResourceService resources -PlatformService platform -TaskManager tasks +preview(Query,PageRange) +start(FrozenPlan) +publishFiles(...) }
+    class ExportPreflight { +readSnapshot(Query,PageRange) +verifyPages(ExportSnapshot) }
+    class ExportSnapshotComparator { +fingerprint(ExportSnapshot) +samePreview(ExportSnapshot,ExportSnapshot) }
+    class PageRenderer { -PageRenderProfile profile +plan(PageLayout) +renderToPng(ExportPage,PageTarget) +renderPdfPage(ExportPage,PdfContext) }
+    class PngExporter { +export(ExportSnapshot,List~Path~) }
+    class PdfExporter { +export(ExportSnapshot,Path) }
+    class TaskManager { <<interface>> +submit(...) +cancel(...) }
+    PageEditService --> PageDraftCoordinator
+    PageEditService --> PageLayoutModel
+    PageEditService --> ReplacementService
+    PageOrderService --> StructureService
+    ReplacementService --> IssueHintAssembler
+    ReplacementService --> AssetCommandService
+    ExportService --> ExportPreflight
+    ExportService --> ExportSnapshotComparator
+    ExportService --> PageRenderer
+    ExportService --> PngExporter
+    ExportService --> PdfExporter
+    ExportService --> TaskManager
+```
+
+**3.2.8.2 类说明与关键方法**
+
+| 类/包 | 职责、主要字段 | 关键方法、输入/返回、异常与协作 |
+| --- | --- | --- |
+| `PageEditService`（page） | 页面编辑入口，持有 `PageDraftCoordinator`、`PageLayoutModel`、`ReplacementService`；无页面正式库 | `load(Location): CompletionStage<Result<PageForm>>` 只读 detail/summary/版本；`save(PageDraft,OperationId): CompletionStage<Result<Receipt>>` 调 `AssetCommandService.savePage`；成功/冲突/未知按 §3.2.6 处理，session 失效/旧回调丢弃；`LoadFailed` 保留旧选择，不换当前版 |
+| `PageDraftCoordinator`（page） | 仅编辑态：`DraftId,long sequence`、最近已成功 DraftHead、在途序号、`dirty`；每次改动完整生成 `PageEdit/Swap/PageOrder` | `schedulePut(Edit)` 以新 `DraftMark` 调 `DraftService.put`，同次同内容合并/重放，旧响应被 sequence 比较丢弃；`readLatest(Query)` 调 list/read，返回无稿/读失败/可恢复；`discard(through)` 只用于用户明确放弃且回执匹配。正式保存不自行清理新稿 |
+| `PageLayoutModel`（page） | 纯计算/校验：`SINGLE/STACKED`、槽位顺序、空槽、keepFrom、源尺寸等比框 | `toFormal` 返回完整 PageLayout 或带字段定位的 `FORM_INVALID`；`boxFor(PageRenderProfile,PageLayout,size)` 供渲染；不读数据库、不写 Core；对未知/不可读继续求助于 `AssetQueryService.detail` |
+| `ReplacementService`/`IssueHintAssembler`（page） | 按页面实际 `Detail` + `impacts` + `versions` 呈现逐格旧/新/原因，不推影响；用户确认构造 `SlotChange/Decision/Swap` | `loadHints(Ref)` 返回 Result；读失败不得显示空清单；`preview` 只写 DraftService 或内存；`commit` 调 `replaceSlots(Write,Swap)`，`CHECK` 保差异，`UNKNOWN` 查 receipt；旧页仍引用旧 Ref。`otherDecisions` 仅用户明确对原 Issue 选择/理由；文字输入验证非空 |
+| `PageOrderService`（page） | 持有最新 Order revision 与本地列表；只做整序提交 | `reorder(Order,List<AssetId>)` 返回编辑态；`submit(new Write,PageOrder)` 调 `StructureService.reorderPages`；`OK` 后读新 revision；`STRUCTURE_CONFLICT` 保留本地并标记待重读；不创建页版 |
+| `ExportPreflight`/`ExportSnapshotComparator`（export） | 获取 `freezeExport` 的 snapshot，验证 `pages/originals` 与槽位对应、问题存在即 `sampleRequired`；抽取不可变指纹 | `readSnapshot(Query,PageRange): CompletionStage<Result<ExportSnapshot>>`；`fingerprint` 包含 `orderRevision`、每页 `number,page,layout,originals,unresolved`；`samePreview(previous,fresh)` 为纯方法，有差异列出项；不重读其它接口当快照 |
+| `ExportService`（export） | 编排预览/确认/提交/发布；不直接画图；持有 `TaskManager`、`PlatformService` | `preview(Query,range)` 冻结→逐页 acquire 验证→finally 关句柄/`releaseExport`；`start(FrozenPlan)` submitted 确认后重新 freeze+compare；返回 `Result<ExportRun>`；不通过 `PlatformService.publish` 就写目标；确认覆盖只对已检查目标；失败/取消释放 `abandon` 与 lease |
+| `PageRenderer`/`PngExporter`/`PdfExporter`（page、export） | 纯渲染：按 `ExportPage/snapshot.layout` 和 `PageRenderProfile` 算框，资源流只读本次 snapshot 给出的资源；PNG 每页一张带页码，PDF 按页序多页；共用同一个几何函数 | `plan(layout)`、`renderPage(Handle)`；`ImageHandle.info()` 与 decoded 实际尺寸不符/错误→`RESOURCE_UNREADABLE` 或安全 internal 错误；每个 handle try-with-resources，关闭后不可复用；不缓存原件替代读取；输出只写传入的 `temporary`，不发布 |
+| `ExportRun`（export，瞬态） | `runId, session, fingerprint, phase(PREFLIGHT/RENDERING/PUBLISHING), Progress, publishedPaths, failedPaths, cancelled`；不持有密钥/原图 | 任何更新先查 session/generation 和 run token；终态逐项结果；`TaskManager` 只看到 JobView.label/progress；关页/关闭时取消本地等待不宣称文件已删/已发布；下次重新冻结 |
+
+#### 3.2.9 应说明的问题与限制
+
+- `PageLayout` 冻结结构只含布局类型与位置到画格版本的引用；**画布像素、边距、字体字号、DPI 不写入 Core 页面版**，归 B `PageRenderProfile`。首期没有自定义网格/拖拽自由坐标；若将来支持，需组长评审是否扩展契约，不在本稿暗加字段。
+- 排版仅允许选择已保存的正式画格版本；未确认候选、坏图、空格、草稿画格不能成为正式页面用版。草稿可暂缺槽，`savePage` 时 B 先阻止，Core 为权威复验。
+- 受控源图可能很大：逐页 acquire/解码/渲染并及时关流；不同时把全项目原图加载到内存。`ExportSnapshot` 只是本次保护，不用它替代持久化依赖查询。不能承诺 `PDFBox` 字体/中文字形在授权与打包后的可用性，T12 真实验证。
+- 平台文件系统、符号链接/权限/同名覆盖、跨磁盘临时文件等由 `PlatformService` 核对；B 不自行 `Files.move` 覆盖目标。用户授权位置变化、未知发布结果不得自动重试覆盖；部分 PNG 已成功时只报告该部分，不作为整批成功。
+- 清除/恢复资源、依赖传播、解除问题仍是 Core 能力；B 只调用、展示它们的结果。样稿/正式成品规则未证实前不得改成自动水印；新建页跨项目、重复名等冲突不在 UI 硬绕过。
+
+#### 3.2.10 界面设计与说明
+
+**页面排版/换图标签（`View.PAGE`）**
+
+```text
+[页面] 乙「车站夜色」 V2   [另存/草稿保存中…] [恢复草稿] [关闭]
+页名 [车站夜色           ]  版式 ( )单格 (•)上下双格
+┌──────────── 等比例整页预览 ───────────┐  每格信息 / 实际用版
+│ ┌ 上格：甲 2  [换图] [放大] ┐          │  上格：甲 2（当前版，来源✓）
+│ │ 保持原图 1024×1536      │          │  候选新版：甲3 [看差异/替换]
+│ └ 下格：丁 1  [换图]       ┘          │  下格：丁 1（原版保留）
+│           — 第 2 页 —                  │  未决原因：[hint from Core]
+└────────────────────────────────────────┘  ☑ 本次仅换上格   [预览换图]
+[保存页面] [只调页序…]                    [确认换图…]
+```
+
+- 布局切换：双→单弹出“保留上格/下格/取消”，必须选实际位置才填 `PageEdit.keepFrom`；单→双显示原图放在上/下的选择和新槽选择；没有完整槽位时 `保存` 禁用并显示逐槽原因。缺图/不可读用文字警告而非隐藏。换图界面只把 Core 返回的 Impacts/VersionInfo 列入，不自行生成“推荐”；未勾选的位置仍显示其原问题，用户可在原件上逐因选择并填说明。
+- **草稿和离开**：顶部持续显示草稿状态（保存中/已暂存/保存失败可重试/已恢复未保存），版本基准变化时出现“本地编辑基于乙 V1，当前为乙 V2，查看差异”；不要自动重载覆盖。关闭脏稿的保存/放弃/取消依次走 `requestLeave/discardConfirmed`，未成功前保留标签。读失败保留编辑区。
+- **页序**：侧边/独立页序区按 `Order.members` 显示页名、当前版号、缩略图；拖动只改预览，明确确认后整表提交；冲突时保留新顺序并提示重读，不简单弹“失败了”后丢弃。
+- **导出标签（`View.EXPORT`）**：范围“全部 / 起始页—结束页”，格式 PNG/PDF；预览区展示按范围冻结的页码、页名、每格用版/问题及“样稿需确认”提示；确认区分正式导出、样稿、覆盖已有文件三个独立勾选/确认；结果区逐文件 `已发布/失败/未发布`，明确“部分成功不撤销已发布”。只通过 `PlatformService.exportDirectory/reveal` 打开已授权位置；没有发布时不得显示“导出成功”。作业放底部 `TaskManager`，取消只停本地未发布工作。
+
+## 4　共享机制与跨模块交互
+
+### 4.1 结果四态、幂等和回执核对
+
+所有公共调用统一经 `ResultCodesAdapter` 映射，不重新定义状态。`OK` 才能更新正式界面和清除提交意图；`CHECK` 保留输入、展示 `Problem.differences/matches`，需重新确认时用新 `Write.id`+`Evidence(prior,token)`，普通冲突不能靠确认令牌绕过；`FAILED` 仅在可修正后重试，不自动重提；`UNKNOWN` 留原 `OperationId`，经 `ProjectService.pending`→`AssetCommandService.receipt` 或原 `GenerationService.reconcile` 核对。每次用户确认生成**新的** `OperationId`；双击、超时重试、网络回调重放复用原号。B 为外部生成和 B 自有写入保存原 `submit_operation_id/retain_operation_id/adopt_operation_id/cleanup_operation_id`，不与 Core `OpKey` 混成一个事实。`CandidateParticipant` 方法内按 `Write` 查重；同一 `CandidateId` 只能一次采用/清理。`Do not` 从本地回执推断远端恰好执行一次，不对 UNKNOWN 发起新推理或新候选。
+
+### 4.2 Session、项目切换与旧响应
+
+B 的 `GenerationRuntime` 与 UI `WorkspaceTab` 都绑定 `Session(project,id)`；每个 `Query` 的 `request` 是本次调用随机 UUID，用于取消旧 UI 结果而非业务幂等。所有异步回调在应用结果前比较 session 与 request；会话切换/关闭后旧结果丢弃，回到相同项目但新 session 仍不认旧回调。`quiesce(session,detachConfirmed)`：先关闭普通新提交，等 B 的关键事务和图片句柄结束；对可跨重启核对的真实请求只在用户知情、原任务/尝试/外部号已持久时允许停本地等待并进入 UNCERTAIN（不宣称远端取消）。停稳前拒绝 `OK`。`resume(session)` 清空旧内存 runtime，重建当前会话的订阅与恢复扫描；**不重发**。切换失败由 app resume 原会话，B 释放新目标 runtime；成功才释放旧页/资源。旧项目后台轮询必须停止。
+
+### 4.3 资源与草稿保护
+
+1. **候选原图**：`ResourceService.prepare`→`CandidateService.retain` 消耗本次准备并建立候选占用，B 不直接搬/删原件；`ResourceService.release(session,preparation)` 只放弃自己未被消费的本次准备。`ImageHandle` 永远 try-with-resources，关闭后不可读；错误也关闭。
+2. **导出**：`freezeExport` 的 lease 覆盖整组；单图句柄全部关闭后 finally `releaseExport(session,lease)`；`PlatformService.publish/abandon` 只用 `inspectOutput` 给的同文件系统 `temporary/seen`，不绕过覆盖确认。先预检全页，任何缺图阻止整批，不拿缓存顶替。
+3. **页面草稿**：每次暂停、周期、撤销/重做后按 DraftMark 暂存，保存成功不改写更高编辑序号；离开/Tab 关闭先 `requestLeave`，显式放弃才 `discard`；关闭只释放订阅和句柄，不触发保存；草稿服务是 Core，B 失活后重新进入可读取。
+4. **事件**：只订阅 `TASK_CHANGED/CANDIDATE_CHANGED` 本模块以及 `VERSION_CREATED/CURRENT_CHANGED/ASSET_STATE_CHANGED/LINKS_CHANGED/ISSUES_CHANGED/ORDER_CHANGED`（只读刷新选择/页面提示）；项目打开/关闭由 app 生命周期控制。事件只是失效提示，不因事件重复保存/生成/采纳；按 `id` 去重，旧 session 拒绝，缺事件时重新激活/手动查询。B 提交成功后 `EventBus.publish(TASK_CHANGED/CANDIDATE_CHANGED)`，事件发布失败不回滚事务。订阅只在 runtime/标签存活时有效，关闭时幂等 `Subscription.close`。
+
+### 4.4 并发、线程与内存
+
+JavaFX 线程只负责视图绑定和轻量计算；所有查询、图像取流/解码、网络、PDF/PNG 编码走 I/O/计算池，DB 写只经 persistence 的项目写入执行器。TaskCoordinator 是每 runtime 一个命令串行器，worker 完成事件回到同一串行路径再校验 task/attempt/run token；不能让 UI 线程阻塞 `CompletionStage`。按运行时限制同时外发数、图解码数和导出页缓存（单页处理，最多保留当前页原图/位图；立即 close 句柄）。晚到响应必须复核会话、request、草稿sequence、task attempt/revision；已取消/已清理候选的旧结果不可复活。关闭 runtime 时先 quiesce 再中断本地等待并释放线程池；不关闭共享平台凭据/TaskManager。
+
+### 4.5 自动暂存/恢复与 UI 生命周期
+
+`PageDraftCoordinator` 只负责调度 `DraftService.put`，不建独立表；`DraftId` 新建/恢复后稳定。防抖与周期初值需实测（建议编辑停顿时约 1.5 s、持续编辑约 10 s，写成本测试后定，不写入公共契约）。页面载入失败保留旧标签；有未保存更改 `dirty` 时关页必须取消/保存/放弃；保存后新输入仍 dirty。生成输入未确认的预览不必存任务，若关闭仅提示必要字段，正式任务不因关页丢失。`GenerationRuntime` 在项目切换成功前不释放旧项目数据直到 quiesce 完成，成功后释放资源、订阅和引用；新会话必须 `resume` 才能恢复 UI。
+
+### 4.6 UI 扩展点汇总
+
+| 注册项 | B 提供 | 约束 |
+| --- | --- | --- |
+| `TabProvider.views()` | `GENERATE, TASK, CANDIDATE, FRAME, PAGE, EXPORT, SETTINGS`；`create(Location)` 返回对应 `WorkspaceTab` | 构造在 FX 线程；同一 session/对象/目的复用；不在后台线程建 Node；不建 NAV 窗口/菜单；KEY 用 `generation.` 前缀 |
+| `NavigationContribution` | `generation.generate`（可见仅已打开项目，目的 `View.GENERATE`）、`generation.tasks`（`TASK`）、`generation.pages`（`PAGE`）及设置入口 | `visible(Optional<Session>)` 只读；`destination` 不触发生成/写；同 key 不重复 |
+| `ToolPaneProvider` | `generation.context`（生成上下文/来源核对）、`generation.page-hints`（页问题/版本） | `supports(Location)` 只匹配本模块； `PaneHandle.close` 释放图片节点/监听；缓存不得跨 session |
+| `WorkspaceTab` | `PageTab` 的 `dirty/enabled/execute` 接 `PageDraftCoordinator`；其余基本只读或 `enabled=∅` | `execute` 运行于异步但不阻塞 FX；所有全局通知经 `Workbench.notifyUser`，确认用 `confirm` 后仍带所见依据；Job 用 `showJob`；关闭不做保存 |
+
+## 5　待确认事项与设计变更记录
+
+### 5.1 待组长确认（不阻塞按照本稿开始公共骨架/模块内部编码）
+
+1. **Q-B-01 渲染/导出默认像素与字体**：`PageRenderProfile` 的 W/H、边距/字号、PNG DPI、PDF 页尺寸、PDFBox 字体授权与打包，需组长确认后再固定默认值；当前不写进 Core `PageLayout`，用原型/不同 DPI 验证。
+2. **Q-B-02 真实供应商选型**：至少一个真实图像服务/模型的接口、鉴权、是否支持查询/取消、费用/用量返回字段、超限参数；未授权前不执行真实外发，只设计适配器和记录未知。若服务不提供查询，本稿保留 UNCERTAIN 不自动重试。
+3. **Q-B-03 取消语义文案**：P1 运行取消仅在服务明确申报支持时启用；“停止本地等待”不等于取消远端，需统一文案。`retry` 的费用确认措辞和未知费用入口由产品统一。
+4. **Q-B-04 界面参数**：自动暂存防抖/周期、缩略图尺寸/内存上限、并发数，统一由公共 ui-common/app 与压测确定；本稿只是建议初始策略，不是冻结契约字段。
+5. **Q-B-05 页面草稿序列接口语义**：页面编辑以 `PageEdit(SINGLE/STACKED)` 的 keepFrom 和 `Swap.otherDecisions` 的用户确认交互如何统一呈现，请组长在公共 UI review 时确认；不影响冻结 DTO。
+6. **Q-B-06 外部用量字段格式**：真实 provider 返回图像数量/token/费用为“未报告”时的表示；本稿按字段 NULL→未知、币种分列。若供应商返回估算值应按来源标注，不能当实际已计费。
+
+### 5.2 设计变更记录
+
+| 日期 | 版本 | 变更/依据 |
+| --- | --- | --- |
+| 2026-12-24 | v1.0 | 按任务书与 main `5226065` 重新编写 F06/F07 详设：全部公共调用改用 `core-api` 冻结类型（`Result/Write/Receipt/CandidateService/ResourceService/DraftService` 等）；删除旧草稿的自造跨模块端口/QR/P等非正式设计；新增本模块任务/尝试/调用/候选表、候选参与端口、草稿用 Core `DraftService`、固定导出流程。旧 docs 设计草案不进入本次提交。 |
+
+**本稿仅提交 Markdown 分册与附件（无需 Word/PDF）。** 所有测试、真实服务/跨平台事项均属待验证；本稿不声明实现已运行或已通过。
