@@ -1,0 +1,68 @@
+package org.panelweft.app;
+
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.panelweft.ui.Location;
+import org.panelweft.ui.NavigationContribution;
+import org.panelweft.ui.TabProvider;
+import org.panelweft.ui.ToolPaneProvider;
+import org.panelweft.ui.View;
+
+/** Validates the complete contribution set before installing any of its routes. */
+final class ViewRegistry {
+    private List<NavigationContribution> entries;
+    private List<ToolPaneProvider> panes;
+    private Map<View, TabProvider> routes;
+
+    void register(List<NavigationContribution> navigation, List<ToolPaneProvider> tools,
+                  List<TabProvider> tabs) {
+        if (routes != null) {
+            throw new IllegalStateException("工作台已注册");
+        }
+        var keys = new HashSet<String>();
+        var providers = new EnumMap<View, TabProvider>(View.class);
+        var newEntries = List.copyOf(navigation);
+        var newPanes = List.copyOf(tools);
+        newEntries.forEach(e -> checkKey(keys, e.key()));
+        newPanes.forEach(p -> checkKey(keys, p.key()));
+        for (var provider : tabs) {
+            for (var view : provider.views()) {
+                if (providers.putIfAbsent(view, provider) != null) {
+                    throw new IllegalArgumentException("重复的工作区视图 " + view);
+                }
+            }
+        }
+        entries = newEntries;
+        panes = newPanes;
+        routes = Map.copyOf(providers);
+    }
+
+    private static void checkKey(Set<String> keys, String key) {
+        if (key == null || key.isBlank() || !keys.add(key)) {
+            throw new IllegalArgumentException("工作台扩展标识为空或重复");
+        }
+    }
+
+    List<NavigationContribution> entries() {
+        return entries;
+    }
+
+    List<ToolPaneProvider> panes() {
+        return panes;
+    }
+
+    TabProvider provider(View view) {
+        return routes.get(view);
+    }
+
+    // A second slot or reference on the same version only moves focus.
+    static Location identity(Location target) {
+        var asset = target.exact() == null ? target.asset() : target.exact().asset();
+        return new Location(target.view(), target.session(), asset, target.exact(),
+                target.compareWith(), target.draft(), null, null, target.task(),
+                target.candidate(), target.plan(), target.step());
+    }
+}

@@ -1,0 +1,9 @@
+<configuration>
+    <!-- 不输出上下文、异常栈或调用参数。业务消息只能含脱敏诊断号。 -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss} %-5level %logger{24} - %msg%n%nopex</pattern>
+        </encoder>
+    </appender>
+    <root level="WARN"><appender-ref ref="CONSOLE"/></root>
+</configuration>

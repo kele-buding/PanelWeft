@@ -1,0 +1,44 @@
+name: PanelWeft build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Verify modules
+        if: runner.os != 'Windows'
+        run: ./mvnw -B -ntp clean verify
+      - name: Verify modules on Windows
+        if: runner.os == 'Windows'
+        run: .\mvnw.cmd -B -ntp clean verify
+      - name: Check runtime classpath and core dependencies
+        shell: bash
+        run: |
+          test -f app/target/panelweft.jar
+          if ls app/target/lib | grep -E 'test-support|junit|surefire'; then
+            echo 'Unexpected test dependency in app runtime'
+            exit 1
+          fi
+          test "$(jdeps --print-module-deps core-api/target/core-api-*.jar | tr -d '\r')" = java.base
+      - name: Launch workbench with virtual display
+        if: runner.os == 'Linux'
+        run: xvfb-run -a java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar --smoke
