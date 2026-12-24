@@ -1,6 +1,6 @@
 # PanelWeft 核心模块测试与实现计划
 
-**组长分册　v0.2 · 评审稿**　配套[详细设计说明书](detailed-design.md)，工程对照 [PR #3 快照 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。首轮编排由组长负责，尚无本轮业务测试通过结论。
+**组长分册　v1.0 · 2026-12-24 定稿**　配套[详细设计说明书](detailed-design.md)，工程对照 [PR #3 快照 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。组长编制。v1.0 沿用 v0.2 的 100 条用例，联测与交付节点见[全组计划](../README.md)。业务验证尚待执行。
 
 [目标与范围](#objectives) · [环境](#environment) · [单元](#unit) · [契约](#contract) · [集成](#integration) · [系统](#system) · [非功能](#quality) · [缺陷与通过标准](#exit) · [11 天任务](#days) · [风险](#risk)
 
