@@ -12,6 +12,8 @@ import static org.panelweft.testing.FixtureState.*;
 
 /** Serial event dispatch and cooperative jobs. A test can hold work with its own future. */
 final class FixtureRuntime implements EventBus, TaskManager {
+    private static final System.Logger LOG = System.getLogger(FixtureRuntime.class.getName());
+
     private final FixtureState state;
     private final Map<UUID, Event> events = new LinkedHashMap<>();
     private final Map<UUID, Consumer<Event>> listeners = new LinkedHashMap<>();
@@ -51,9 +53,22 @@ final class FixtureRuntime implements EventBus, TaskManager {
     @Override
     public void publish(Event fact) {
         if (!state.session.equals(fact.session()) || events.putIfAbsent(fact.id(), fact) != null) return;
-        for (var listener : List.copyOf(listeners.values())) {
-            listener.accept(fact);
+        AssertionError assertion = null;
+        for (UUID id : List.copyOf(listeners.keySet())) {
+            Consumer<Event> listener = listeners.get(id);
+            if (listener == null) continue; // An earlier callback closed this subscription.
+            try {
+                listener.accept(fact);
+            } catch (RuntimeException failure) {
+                // Callback messages and stacks may contain private data.
+                LOG.log(System.Logger.Level.WARNING, "Subscriber {0} failed for event {1}", id, fact.id());
+            } catch (AssertionError failure) {
+                // Finish delivering this event, then fail the test.
+                if (assertion == null) assertion = failure;
+                else if (assertion != failure) assertion.addSuppressed(failure);
+            }
         }
+        if (assertion != null) throw assertion;
     }
 
     @Override

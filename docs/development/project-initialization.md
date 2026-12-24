@@ -98,10 +98,14 @@ CandidateService candidates = fixture.candidates();
 | --- | --- | --- |
 | projects | recent、current、会话内 pending 和 acknowledge | 用 reopen 模拟重启。无真实开关项目、创建及无会话索引 |
 | queries | search、summary、detail、versions，含分页过期和历史编号 | 初态资产均启用，无完整用途权限、历史在用图或导出冻结 |
-| commands、drafts | 角色、场景、道具、脚本、已有分镜文本保存，重名、版本冲突、回执重放，文本 AssetEdit 的暂存、恢复及放弃 | 不支持原文章节组合、结构变更、手修、排版及换图 |
+| commands、drafts | 角色、场景、道具、脚本、已有分镜文本保存，草稿身份与次序、基本引用、重名、版本冲突、回执重放，文本 AssetEdit 的暂存、恢复及放弃 | 不支持原文章节组合与出处核实、结构变更、手修、排版及换图 |
 | resources、commands.importImage | 真实 PNG/JPEG 解码，SHA-256 复用，独立准备与释放，图片逐项登记，原图和预览读取，模拟缺失与恢复 | 使用小型临时文件，不测试目录越界、缩略图、导出占用、物理回收或首次登记 BROKEN |
 | candidates | 同一模拟任务第 1 次尝试的第 1、2 张候选，登记、采纳为新画格与原键核对 | 仅支持原分镜未变化的样例。无真实供应商、重绘、过期确认或清理 |
-| events、tasks | 订阅、关闭、按事件 ID 去重、按会话隔离、作业名与进度、协作取消 | 无真实线程池、网络时序和远程取消保证 |
+| events、tasks | 订阅、关闭、按事件 ID 去重、按会话隔离、订阅者异常隔离、作业名与进度、协作取消 | 无真实线程池、网络时序和远程取消保证 |
+
+编辑器调用 `commands().save` 须传 `Write.submitted`，首次次序可为 0，无需先暂存。原键同请求重放原回执。图片导入、候选登记与采纳不要求草稿标记。设定可引用可读图片，已有分镜可引用至多一个脚本版，以及角色、场景、道具和图片素材。按准确的资产和版本核对用途，保留合法历史版。夹具不执行完整图检查、环路检测或影响分析。
+
+订阅者抛出 `RuntimeException` 时，夹具仅记录订阅与事件的 UUID，继续投递。测试断言失败会在该事件投递结束后重新抛出。
 
 `structures`、`versions`、`dependencies`、`plans`、`credentials`、`platform` 六个访问器可注入，但尚未实现相应服务方法。未支持的入口、参数场景或故障组合显式抛出 `UnsupportedOperationException`。版本列表使用 `queries().versions(...)`。测试中可从具体夹具的 `candidateView(id)` 获取已接收的样例候选，再将 CandidateView 传给采纳用例，生产代码不依赖此辅助方法。
 
@@ -125,8 +129,8 @@ CandidateService candidates = fixture.candidates();
 
 | 验证项 | 本地结果 |
 | --- | --- |
-| 根目录 `./mvnw clean verify` | 八模块全部通过，共 35 项测试，失败、错误和跳过均为 0 |
-| 分模块测试数 | core-api 9、persistence 1、core 1、ui-common 1、asset-editor 1、generation 3、app 6、test-support 13 |
+| 根目录 `./mvnw clean verify` | 八模块全部通过，原有 35 项及 I01～I04 新增 15 项共 50 项测试，失败、错误和跳过均为 0 |
+| 分模块测试数 | core-api 12、persistence 1、core 1、ui-common 1、asset-editor 1、generation 3、app 6、test-support 25 |
 | 编译边界与生产依赖 | 158 项声明逐一比对通过。Maven 运行依赖树无环，A/B 互不依赖且不依赖 core，jdeps 核实 core-api 只依赖 java.base。app 运行目录无测试构件 |
 | JavaFX 实机自检 | 窗口显示、导航与面板注册、标签切换与复用、退出释放通过。直接用 classpath 启动有 JavaFX 配置警告，第 1 节推荐命令实测无警告 |
 | 远程和发布验收 | 本机未验证 Windows、Linux、GitLab 实际同步或 jpackage 分发。CI 在三平台执行构建，并在 Linux 虚拟桌面运行启动自检。结果以对应提交的 Actions 记录为准 |

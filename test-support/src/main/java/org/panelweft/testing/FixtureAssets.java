@@ -108,13 +108,16 @@ final class FixtureAssets implements AssetQueryService, AssetCommandService, Dra
                 && text.dialogue().isBlank()) return fail(Code.INVALID_ARGUMENT);
         Ref base = edit.base();
         DraftMark submitted = write.submitted();
-        if (submitted != null) {
-            Draft pending = state.drafts.get(submitted.draft());
-            if (submitted.sequence() <= state.retired.getOrDefault(submitted.draft(), -1L)
-                    || pending != null && (pending.head().kind() != edit.kind()
-                    || !Objects.equals(pending.head().base(), base))) {
-                return fail(Code.STATE_CONFLICT);
-            }
+        if (submitted == null) return fail(Code.INVALID_ARGUMENT);
+        if (submitted.sequence() <= state.retired.getOrDefault(submitted.draft(), -1L)) {
+            return fail(Code.STATE_CONFLICT);
+        }
+        Draft pending = state.drafts.get(submitted.draft());
+        // A later autosave may already exist. Only the same sequence freezes the same content.
+        if (pending != null && (pending.head().kind() != edit.kind()
+                || !Objects.equals(pending.head().base(), base)
+                || pending.head().sequence() == submitted.sequence() && !pending.edit().equals(edit))) {
+            return fail(Code.STATE_CONFLICT);
         }
         AssetId asset = base == null ? null : base.asset();
         Detail original = state.versions.get(base);
@@ -129,9 +132,19 @@ final class FixtureAssets implements AssetQueryService, AssetCommandService, Dra
                         List.of(new Change(base, current)), List.of(), List.of(), null));
             }
         }
+        boolean hasScript = false;
         for (Link link : edit.inputs()) {
-            if (!state.versions.containsKey(link.input()) || link.input().asset().equals(asset)) {
+            Detail input = state.versions.get(link.input());
+            if (input == null || link.input().asset().equals(asset)
+                    || !accepts(edit.kind(), link, input.kind())) {
                 return fail(Code.ILLEGAL_REFERENCE);
+            }
+            if (link.use() == Use.SCRIPT) {
+                if (hasScript) return fail(Code.ILLEGAL_REFERENCE);
+                hasScript = true;
+            }
+            if (input.content() instanceof ImageContent image && images.missing(image.resource())) {
+                return fail(Code.RESOURCE_UNREADABLE);
             }
         }
         var conflict = state.checkName(write, Action.SAVE_ASSET, edit, edit.kind(), asset, edit.name());
@@ -142,6 +155,24 @@ final class FixtureAssets implements AssetQueryService, AssetCommandService, Dra
         }
         return ok(state.register(write, Action.SAVE_ASSET, asset, edit.kind(), edit.name(), text,
                 edit.inputs(), Origin.MANUAL, edit.sourceNote(), edit.changeNote(), null, List.of()));
+    }
+
+    private static boolean accepts(Kind owner, Link link, Kind input) {
+        if ((link.sourceNovel() != null) != (input == Kind.CHAPTER)) return false;
+        return switch (link.use()) {
+            case REFERENCE_IMAGE -> input == Kind.IMAGE
+                    && (owner == Kind.CHARACTER || owner == Kind.SCENE || owner == Kind.PROP);
+            case SCRIPT -> owner == Kind.SHOT && input == Kind.SCRIPT;
+            case CHARACTER -> owner == Kind.SHOT && input == Kind.CHARACTER;
+            case SCENE -> owner == Kind.SHOT && input == Kind.SCENE;
+            case PROP -> owner == Kind.SHOT && input == Kind.PROP;
+            case MATERIAL -> owner == Kind.SHOT && input == Kind.IMAGE;
+            case PANEL -> false;
+            case SOURCE -> {
+                if (owner != Kind.SCRIPT || input != Kind.NOVEL && input != Kind.CHAPTER) yield false;
+                throw unsupported("AssetCommandService.save novel and chapter sources");
+            }
+        };
     }
 
     @Override
