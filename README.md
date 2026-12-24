@@ -4,9 +4,22 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 例如，角色的袖章从圆形改成菱形后，创作者可以查出哪些画格沿用了旧设定，再逐一决定保留、修改或重新生成。
 
-## 需求分析
+## 工程启动
 
-项目目前处于需求分析阶段，首项交付物是《软件需求规格说明书》。
+使用 JDK 21，在根目录运行 `./mvnw clean verify`，再运行 `java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar`。Windows 使用 `.\mvnw.cmd clean verify`。
+
+当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
+
+## 软件设计
+
+当前需求以 [SRS v1.1](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.0](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。
+
+- [概要设计 Word 版](./02-小组文档资料/02%20详细设计/PanelWeft_软件概要设计说明书.docx) 按课程模板排版。
+- [公共接口契约说明书 v1.0](./docs/design/public-interface-contract-v1.0.md) 给出 Java 签名、数据约束、联合时序和验收场景，可[按 PI 编号查方法](./docs/design/public-interface-contract-v1.0.md#12-需求追踪)。
+- [公共接口需求清单确认版](./docs/design-preparation/public-interface-requirements.md) 记录 35 项能力、原报告来源、R1～R9 决议和待验证事项。
+- [设计准备任务书](./docs/design-preparation/design-preparation-taskbook.md) 说明两位模块负责人的交付要求。
+
+## 需求分析与项目资料
 
 - [项目简介](./docs/PanelWeft_项目简介.md) 介绍功能范围、使用场景和待验证的设想。
 - [前期调研与立项依据](./docs/PanelWeft_前期调研与立项依据.md) 提供调研结论，也可下载 [Word 版](./docs/PanelWeft_前期调研与立项依据.docx)。

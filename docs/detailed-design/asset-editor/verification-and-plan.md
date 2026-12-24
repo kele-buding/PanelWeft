@@ -2,11 +2,18 @@
 
 **模块**：Maven `asset-editor`（`org.panelweft.editor`）　**负责人**：模块 A 负责人（杨允喆）
 
-**版本**：v1.0（详细设计配套，初稿）　**日期**：2026-12-24
+**版本**：v1.1（按 PR #8 评审 A-D01～A-D09 修订）　**日期**：2026-12-24
 
-**基线**：SRS v1.1；概要设计 v1.0；公共接口契约 v1.0；《PanelWeft 详细设计阶段任务书》v1.0；`docs/detailed-design/asset-editor/detailed-design.md` v1.0。
+**基线**：SRS v1.1；概要设计 v1.0；公共接口契约 v1.0；《PanelWeft 详细设计阶段任务书》v1.0；组长详细设计/测试计划 v0.2（`docs/detailed-design/core/`）；`docs/detailed-design/asset-editor/detailed-design.md` v1.1。
 
-> 本文所有测试均为**设计与计划**，尚未编写测试代码、未执行、未取得运行结果。文中“预期结果”是准备实现的断言，不是已通过的测试证据；真实 Core、真实 JavaFX 与双平台结果均标“待验证”。A 不测试模块 B 的生成/排版/导出，也不把 B 的测试替身当作真实服务证据。
+**版本历史**
+
+| 日期 | 版本 | 说明 | 作者 |
+| --- | --- | --- | --- |
+| 2026-12-24 | v1.0 | 初稿：测试分层、用例与开发任务。 | 模块 A 负责人 |
+| 2026-12-24 | v1.1 | 按 PR #8 评审 A-D01～A-D09 修订：按真实夹具能力拆分可执行与待联测；补 A-D02/A-D03/A-D04 对应用例；统一 JDK 21/JavaFX 21/Maven Wrapper；对齐 DecodeBudget/J23/J24；重算工时与 D1～D11 排期；已确定语义移出待确认清单。 | 模块 A 负责人 |
+
+> 本文所有测试均为**设计与计划**，尚未编写测试代码、未执行、未取得运行结果。文中“预期结果”是准备实现的断言，不是已通过的测试证据；真实 Core、真实 JavaFX、真实进程恢复、事务/验环/影响传播及双平台结果均标“待验证/待联测”。A 不测试模块 B 的生成/排版/导出，不调用真实外部服务或真实凭据。
 
 ---
 
@@ -16,129 +23,154 @@
 
 | 层 | 范围 | 被测对象/替身 | 目的 |
 | --- | --- | --- | --- |
-| 单元测试（纯 Java，无 JavaFX） | F05-A1 严格 UTF-8 读取、F05-A2 分章规则/区间、F05-A3 槽位置换、`ShotOrderPlanner`、`ChapterSplitPlanner` 边界调整、`ShotCopyRemoveController` 纯逻辑、`DraftState` 序号/状态机、`UndoStack` | 输入为 `String`/`InputStream`/临时文件/不可变状态模型；不依赖 Core 实现 | 验证算法正确性、边界、异常输入、不丢原文、不切代理对/CRLF |
-| 控制器/流程测试（无 JavaFX 或可手动推进 `UiScheduler`） | 项目入口、资产查询分页、设定/参考图、批量导入、手修稿、原文/章节、脚本/分镜、草稿/保存、pending 恢复、事件刷新、离开保护、撤销重做 | 生产公共接口 + 测试替身；`InMemoryContractFixture` 或模块测试源集自有契约测试替身；`Workbench`/`UiScheduler` 可控替身 | 验证四态分支、失败注入、迟到响应、会话/请求隔离、调用次数/准备释放/回执/事件/草稿断言 |
-| JavaFX UI 测试 | 贡献注册、`Location` 路由、标签激活/失活/关闭、线框关键状态、离开三选一、撤销快捷键、滚动/按需缩略图 | 真实 JavaFX 21 + 测试用服务替身 + 工作台注册；本地显示环境；CI 无显示时按环境能力单独标注 | 验证控件行为、FX 线程规则、状态文字、无自建主窗口 |
-| 真实 Core/应用联调（后续） | F04/F05 全链路接真实 Core、SQLite、资源目录、工作台协调器；T01/T02/T06/T12/T15/T17/T18 相关部分 | 组长提供的真实 Core + app 夹具（不可用测试替身替代的真实语义） | 验证草稿/回执/待交付/版本/资源/项目切换真实行为；记录实测环境与结果 |
-| 真实服务/跨平台（不在 A 主责） | T16 真实图像服务、真实凭据、PNG/PDF 输出 | 由 B/组长牵头；A 只确认编辑端离线可用且不泄露密钥 | A 不调用真实外发，不伪造 T16 结果 |
+| 单元测试（纯 Java，无 JavaFX） | F05-A1 严格 UTF-8 受控读取/限额、F05-A2 分章规则/区间、F05-A3 槽位置换、`ShotOrderPlanner`、`ChapterSplitPlanner` 边界调整、`saveNovelDecision` N/M/B/C 判定、`DraftState` 序号/冲突/交付状态、`UndoStack` | 输入为 `String`/`InputStream`/临时文件/不可变状态模型；不依赖 Core 实现 | 验证算法正确性、边界、异常输入、不丢原文、不切代理对/CRLF、超限不截断 |
+| 控制器/流程测试（无 JavaFX 或可手动推进 `UiScheduler`） | 项目入口、资产查询分页、设定/参考图、批量导入、手修稿、原文/章节、脚本/分镜、草稿/保存、pending 恢复、计划步骤交接、事件刷新、离开保护、撤销重做 | 生产公共接口 + 现有 `InMemoryContractFixture`（真实能力范围内）或模块测试源集契约替身（与生产同签名/参数校验/Result）；`Workbench`/`UiScheduler` 可控替身 | 验证四态分支、失败/延时注入、迟到响应、会话/请求隔离、调用次数/准备释放/回执/事件/草稿断言 |
+| JavaFX UI 测试 | 贡献注册、`Location` 路由、标签激活/失活/关闭、线框关键状态、离开三选一、计划上下文阻断、撤销快捷键、按需缩略图与 FX 心跳 | 真实 JavaFX 21 + 测试用服务替身 + 工作台注册；本地显示环境；CI 无显示时按环境能力单独标注 | 验证控件行为、FX 线程规则、状态文字、无自建主窗口、保存/撤销菜单状态 |
+| 真实 Core/app 联调（后续，分批接入） | 真实 SQLite/资源目录/独占恢复/事务/草稿下界与改绑/候选/计划；J19～J24、T01/T02/T06/T12/T15/T17/T18 的 A 部分 | 组长提供的真实 Core + app 装配/临时项目库；不可用替身替代真实进程恢复、事务、验环、影响传播、DecodeBudget 证据 | 验证契约真实语义与跨模块集成；记录环境、输入、步骤、结果、失败处置 |
+| 真实服务/跨平台（不在 A 主责） | T16 真实图像服务/凭据；PNG/PDF 输出 | 由 B/组长牵头；A 只确认编辑端离线可用、无密钥、无外发 | A 不调用真实外发，不伪造 T16 结果；平台打包验证按组长安排配合 |
 
-### 1.2 现有测试支撑事实（截至本设计基线）
+### 1.2 现有测试支撑事实（按真实夹具能力分层）
 
-仓库 `test-support` 的 `InMemoryContractFixture` 已提供公共接口替身，但并非全部 A 所需方法已实现，测试计划必须如实分层，不得把未实现的方法当作默认成功：
+仓库 `test-support` 的 `InMemoryContractFixture` 只支持**文本资产子集**与部分平台能力；未实现/未支持的方法或注入组合必须显式报告测试配置错误，不得默认成功，也不得把模块自建替身或模拟 `reopen` 当作真实 Core/真实进程证据：
 
-| 接口/方法 | 现状 | A 测试使用方式 |
+| 接口/方法 | 真实夹具现状（核对自当前 `test-support`） | A 测试使用方式与边界 |
 | --- | --- | --- |
-| `ProjectService.recent/current/pending/acknowledge` | 已实现（`pending` 需非空会话，`acknowledge` 校验会话/项目） | 可直接使用 |
-| `ProjectService.create/open/creation/close` | 当前抛 `UnsupportedOperationException`（`open` 在 fixture 中以 `reopen` 模拟） | 项目创建/切换流程先用模块测试源集 `ProjectFlowDouble`（实现 `ProjectService` 全接口、故障可控，验证 A 逻辑）；真实 `ProjectService` 语义待组长扩展 fixture 或真实 Core 联测 |
-| `AssetQueryService.search/summary/detail/versions` | `search/summary/detail` 已实现；`versions` 已实现（需注意后续真实 Core 分页/排序） | 可用 `search` 的 `EMPTY/READ_FAILURE/HOLD` 注入；`versions` 按 fixture 行为准备标准数据 |
-| `AssetCommandService.save/importImage/receipt` | 已实现写入/回执/重放/重名/版本冲突与 `ROLLBACK/LOST_REPLY/HOLD/CRASH_BEFORE_COMMIT` 注入（`save`、`importImage` 支持）；`receipt` 支持 `NO_RECORD/READ_FAILURE` | 主流程/失败/未知测试直接使用；`Write.step` 当前 fixture 抛 unsupported，计划步骤测试用本地 `PlanFlowDouble` 或待扩展 |
-| `DraftService.list/read/put/discard` | 已实现；`DraftService.put` 支持 `HOLD` 注入 | 用于 T17 暂存顺序/恢复/迟到测试；`list(null asset)` 需以真实 Core/组长确认语义验证（见 §5 C-A01） |
-| `ResourceService.prepare/inspect/acquire/release` | 已实现；`acquire` 支持 `MISSING_FILE/RESTORED_FILE` 注入；`prepare` 按真实内容解码 PNG/JPEG，可用标准图片/坏图样例 | 用于批量导入/手修/预览/句柄释放/缺失图测试 |
-| `StructureService.chapters/saveNovel/order/saveShots/reorderPages` | **当前不可用**（`Unavailable fake` 抛 unsupported） | A 测试源集提供 `StructureFlowDouble`（实现接口、按契约语义保存/返回 Result，支持 `NEW_ORDER`/冲突/回滚/事件记录），仅用于 A 控制器逻辑测试；真实 `StructureService` 在联调阶段替换并重跑；不将其冒充真实 Core 通过 |
-| `VersionService`、`DependencyService`、`UpdatePlanService` | **当前不可用** | A 只使用 `DependencyService.usage`（A14）和可选 `UpdatePlanService.get/feedback`；用模块测试源集 `DependencyFlowDouble`/`PlanFlowDouble` 验证调用和失败分支；真实语义联调待组长 |
-| `TaskManager`、`EventBus` | fixture 已实现内存版（串行事件、作业取消/状态；支持事件去重/按会话过滤） | 用于作业取消/事件订阅注销/自身操作不重复触发测试 |
-| `CredentialStore`/`PlatformService`/`CandidateService`/其他 | A 不注入/不调用；不为其编写 A 测试 | — |
-| `FixtureState.next` 已支持注入 | `AssetQueryService.search`: `EMPTY/READ_FAILURE/HOLD`；`AssetCommandService.receipt`: `NO_RECORD/READ_FAILURE`；`AssetCommandService.save/importImage`: `ROLLBACK/LOST_REPLY/HOLD/CRASH_BEFORE_COMMIT`（`importImage` 支持 `CRASH_BEFORE_COMMIT`）；`DraftService.put`: `HOLD`；`ResourceService.acquire`: `MISSING_FILE/RESTORED_FILE`；`ProjectService.open`: `UNTRUSTED` | 按每个测试指定一次消费；未定义组合是测试配置错误，不默认成功；需要更多注入（如 `DraftService.put` 失败/读失败、`StructureService` 冲突）时在模块测试源集自己的替身中实现 |
-| 事件/计数断言 | `fixture.events(session)` 返回该会话事件；`inspect(project)` 返回 `versions/issues/adopted/holds/calls/candidates/successReceipts`；当前 `issues` 恒 0（未实现依赖问题） | 断言版本数/成功回执数/资源占用（holds）/事件数；问题/计划相关断言只在真实 Core 或标明的模块替身集成测试中做，不在 fixture 上伪造 0 为通过 |
+| `ProjectService.recent/current/pending/acknowledge` | 已实现；`pending` 需非空会话，`acknowledge` 校验会话/项目 | 可直接验证资产类 pending 的查询/确认；创建作用域 `pending(Optional.empty())` 不支持 → 项目替身/真实 Core |
+| `ProjectService.create/open/creation/close` | 当前抛 `UnsupportedOperationException`（`open` 用 `reopen` 模拟；`open` 仅支持 `UNTRUSTED` 注入） | 项目创建/交接/creation 用模块测试源集 `ProjectFlowDouble`（实现完整 `ProjectService`、可控 UNKNOWN/失败）；真实交接/恢复/事务必须真实 Core/app 联测；`reopen` 只模拟换会话，不证明真实进程恢复 |
+| `AssetQueryService.search/summary/detail/versions` | `search/summary/detail/versions` 已实现；`search` 支持 `EMPTY/READ_FAILURE/HOLD`；`versions` 按 fixture 行为 | 检索/分页/详情/版本读取可直接使用；真实 Core 验证完整引用/历史/问题数据 |
+| `AssetCommandService.save` | **仅文本资产** `CHARACTER/SCENE/PROP/SCRIPT/SHOT`（`TEXT_KINDS`），不支持 FRAME 手修、SOURCE 引用（抛 unsupported）、NOVEL/章节、页面/换图；支持注入 `ROLLBACK/LOST_REPLY/HOLD/CRASH_BEFORE_COMMIT`；**不支持** `DUPLICATE`/`NEW_BASE` 注入（重名需已有同名数据触发，版本冲突需另一次保存推进当前版；`HOLD` 只挂通知发布，**不延迟 `save` 响应**） | 设定/脚本纯文本保存、重名 CHECK、回滚/丢回执/提交前崩溃可用 fixture；手修/整书/分镜编排/需要延迟保存响应/真实冲突改绑 → 模块 `ImageSaveFlowDouble`/`StructureFlowDouble`/`DelayedSaveDouble` 或真实 Core；不以 fixture 第窄范围限制正式业务 |
+| `AssetCommandService.importImage/receipt` | `importImage` 已实现（PNG/JPEG，支持 `ROLLBACK/LOST_REPLY/HOLD/CRASH_BEFORE_COMMIT`），支持 `NO_RECORD/READ_FAILURE` 的 `receipt` 注入口 | 批量导入/回执核对/未知可用 fixture（不含 DraftMark，`Write.submitted=null`，夹具不校验 `submitted` 可另用捕获线程替身断言参数）；真实事务/恢复需真实 Core |
+| `DraftService.list/read/put/discard` | `list` 支持 `asset==null` 过滤（含未建稿）；`read/discard` 已实现；`put` **仅文本 `AssetEdit`**，支持 `HOLD` 注入（HOLD 延迟 put 完成）；**不支持** `NovelEdit`/`ShotOrder`/`FRAME` 草稿（抛 unsupported） | 文本设定/脚本草稿与 T17 交错/恢复/迟到测试用 fixture；整书/分镜两类草稿/手修草稿用模块 `StructuredDraftDouble` 或真实 Core；`list(null)` 语义已由评审确认，真实 Core 仍需回归 |
+| `ResourceService.prepare/inspect/acquire/release` | 已实现；`acquire` 支持 `MISSING_FILE/RESTORED_FILE` 注入；`prepare` 按真实 PNG/JPEG 解码并校验坏图/伪装/格式差异；无 `DecodeBudget`/并发额度/J23/J24 行为 | 批量导入/手修准备/预览/缺失图/释放/同图准备用 fixture + 模块资源计数替身；`DecodeBudget`/大图超限/并发 `RESOURCE_BUSY` 必须真实 Core 联调（J23/J24）并用资源替身测 A 的失败呈现/句柄释放 |
+| `StructureService.chapters/saveNovel/order/saveShots/reorderPages` | **当前不可用**（`Unavailable fake` 抛 unsupported） | A 测试源集 `StructureFlowDouble` 实现完整接口/参数校验/Result、支持 N/M/B/C/冲突/回滚/新成员移除/事件记录，仅用于控制器逻辑与 A 侧断言；真实 Core 联调必须替换并重跑，不能用替身证明事务/验环/影响传播 |
+| `VersionService`、`DependencyService`、`UpdatePlanService` | **当前不可用** | `DependencyFlowDouble` 验证 A14 `usage` 查询/失败/修订冲突；`PlanFlowDouble` 验证 A-D02 `get/feedback` 失效阻断/STARTED/READY_TO_ACCEPT/未知核对；真实计划状态机/版本切换/恢复联调由组长/真实 Core 验证 |
+| `TaskManager`、`EventBus` | 已实现内存版（Job 状态/取消/协作取消检查；EventBus 串行回调/去重/会话过滤/异常隔离） | 作业取消/事件订阅注销/自身操作不重复触发；真实线程竞争、迟到 FX 更新、事件漏发重读用真实 app/UI 测试 |
+| `CredentialStore`/`PlatformService`/`CandidateService`/其他 | A 不注入/不调用；不编写 A 测试 | — |
+| `FixtureState.next` 支持注入 | `AssetQueryService.search`: `EMPTY/READ_FAILURE/HOLD`；`AssetCommandService.receipt`: `NO_RECORD/READ_FAILURE`；`AssetCommandService.save/importImage`: `ROLLBACK/LOST_REPLY/HOLD/CRASH_BEFORE_COMMIT`；`DraftService.put`: `HOLD`；`ResourceService.acquire`: `MISSING_FILE/RESTORED_FILE`；`ProjectService.open`: `UNTRUSTED` | 每个测试明示注入方法/组合；**未列出的组合（如 `save/NEW_BASE`、`save/DUPLICATE`、`save/HOLD` 延迟响应、结构/计划注入）不得写成 fixture 可执行**；未定义组合是测试配置错误；需额外注入时在模块测试源集自己的替身实现 |
+| 计数/事件断言 | `fixture.events(session)`；`inspect(project)` 返回 `versions/issues/adopted/holds/calls/candidates/successReceipts`；当前 `issues` 恒 0（未实现依赖问题） | 断言版本/成功回执/资源占用/事件数；问题/计划/章版/影响相关断言只在真实 Core 或标明替身的集成测试做，不在 fixture 上把恒 0 当通过 |
 
-> `test-support` 由组长维护；A **不修改公共 `test-support` 代码**。模块 A 测试源集的替身实现与生产相同的公共接口/参数校验/Result，放在 `asset-editor/src/test/java/org/panelweft/editor/support/`；真实 Core 可用后，用同一测试用例参数化到真实 Core（`ContractFixture` 扩展或 app 集成装配），迁移记录在测试报告中。
+> `test-support` 由组长维护；A **不修改公共 `test-support`**。模块 A 测试源集替身放在 `asset-editor/src/test/java/org/panelweft/editor/support/`，实现与生产相同的公共接口/参数校验/Result；其名字带 `Double`/`Fake` 仅用于测试。真实 Core 可用后同一用例参数化/替换到真实 Core，迁移与结果记入测试报告。**模拟 `reopen` 与自建替身不能证明真实进程恢复、事务、验环或影响传播正确。**
 
 ### 1.3 测试环境与工具
 
-- 构建：仓库 Maven 多模块父工程；本机 JAVA_HOME=`D:\Develop Kit\Java\jdk-25.0.4.1`，Maven=`D:\Develop Kit\IntelliJ IDEA 2026.2.2\plugins\maven-plugin\lib\maven3\bin\mvn.cmd`（详细设计阶段未运行构建/测试，待编码阶段按组长确认的 JavaFX 依赖配置执行）。
-- 测试框架：JUnit Jupiter（`org.junit.jupiter:junit-jupiter`）；JavaFX 21（UI 测试使用真实 JavaFX，控制器测试尽量不依赖显示环境）。
+- 构建：使用仓库统一 JDK 21、JavaFX 21 与 Maven Wrapper（`.\mvnw.cmd`），按组长确认的工程配置执行；不在文档中固化个人 JDK、IDE 或本机特定 Maven 路径。当前未运行构建/测试，环境可用性待验证。
+- 测试框架：JUnit Jupiter（父 POM 管理）；控制器测试尽量不依赖显示环境；JavaFX UI 测试使用真实 JavaFX 21（无头/虚拟显示条件待确认，失败按 V-A06 记录，不虚报）。
 - 夹具数据：
-  - 文本：合法 UTF-8（多段、CRLF/LF/单独 CR、BOM、首标题前序言、尾部未归属、八类标题、句内“第三章”、空行、超长行、代理对字符如 emoji、中文/空格路径）；
+  - 文本：合法 UTF-8（多段、CRLF/LF/单独 CR、BOM、首标题前序言、尾部未归属、八类标题、句内“第三章”、空行、超长行、代理对如 emoji、中文/空格路径）；超配置限额大文件；
   - 非法文本：非法 UTF-8 字节 `0xFF`、GBK 编码中文、空文件、仅空白/BOM 文件、截断多字节序列；
-  - 图片：合法 PNG、合法 JPEG、合法 PNG 改名 `.jpg`、文本改名 `.png`、截断 PNG、空文件、大尺寸图片（用于容量/按需加载）；同内容不同文件名/两次准备；同项目同类同名项；
-  - 项目/资产：两个同名项目、各含同名角色不同外貌；标准项目（角色 V1/V2、画格甲/丁、页面乙/丙等）使用组长最终标准夹具数据；A 的原文/章节/脚本/分镜测试用本地夹具构造对应 `NovelContent/TextContent/Link` 数据。
-- 所有测试零外部网络/零真实凭据/零真实付费调用；不把消息正文或原图写入日志断言输出。
+  - 图片：合法 PNG、合法 JPEG、合法 PNG 改名 `.jpg`、文本改名 `.png`、截断 PNG、空文件、大尺寸/超限图片（J23 样例：零宽、超长边、像素越界、乘加溢出、截断头、单图估算超过总额、恰好达标边界）；同内容不同文件名/两次准备；同项目同类同名项；
+  - 项目/资产：两个同名项目、各含同名角色不同外貌；标准项目使用组长最终标准夹具数据；A 的原文/章节（含书 1 [上 1,下 1]、书 2 [上 1,下 2]、独立切章/恢复等 J19/J20 初态）/脚本/分镜测试用本地夹具构造对应 `NovelContent/TextContent/Link` 数据；
+  - 计划：`READY/RUNNING/AWAITING_ACCEPTANCE/BLOCKED/DONE/WAITING` 步骤、不同计划修订、目标失效、前置不满足、开始/保存/反馈未知等可控状态。
+- 所有测试零外部网络/零真实凭据/零真实付费调用；不把完整正文、原图、凭据或未脱敏堆栈写入断言/日志。
 
 ---
 
 ## 2. 测试用例表及 SRS/PI/T 追踪
 
-> **通用规则**：每个用例在新 `ContractFixture`/新会话重置后独立运行；涉及 UI 的用例注入可控 `UiScheduler`（测试可同步或队列执行）；“事件数”为 `fixture.events(session)` 按会话/主题/操作计数；正式记录断言优先看 `Receipt`/`Binding`、`detail/summary`、`inspect` 和 `DraftService.read`，不只断言提示文字。表中“状态”均为**预期设计**，不是已执行结果。
+> **通用规则**：每个用例在新 `ContractFixture`/新会话重置后独立运行；涉及 UI 的用例注入可控 `UiScheduler`；“事件数”按 `fixture.events(session)` 或模块事件记录按会话/主题/操作计数；正式记录断言优先看 `Receipt/Binding`、`detail/summary`、`inspect`、`DraftService.read`、资源打开/释放计数，不只断言提示文字。表中“预期结果”均为**设计断言**，未执行；层级列为“可直接用公共夹具 / A 控制器替身 / 真实 Core 集成 / 系统或平台验收”的具体边界。
 
 ### 2.1 F04 创作资产管理用例
 
-| 编号 | 关联需求及 T/PI | 前置数据 | 步骤或故障注入 | 预期结果及可断言状态 | 测试层级/替身 | 优先级 |
+| 编号 | 关联需求及 T/PI | 前置数据 | 步骤或故障注入 | 预期结果及可断言状态 | 测试层级/替身与执行边界 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A-DD-T01 | A01；T18、N02；PI-01、02、03、04、32、34 | 两个同名项目（不同 ProjectId）、各有一个同名角色但描述不同；可控 `ProjectFlowDouble`/真实 `ProjectService` | 创建/打开项目 A，切到 B，修改 B 角色，切回 A；打开 A 期间另发一次 A 的延迟列表查询；再使 B 打开失败（模拟目标载入/迁移失败） | 每次工作区/列表只显示当前项目；同名项目以完整 ProjectId 区分；A、B 角色描述互不影响；B 打开失败时停在 A（上下文/选择/未保存内容保留）并可重试；A 的旧列表迟到回调不覆盖 B/A 新列表；旧会话事件不应用；注册/导航可见性正确 | 控制器 + 项目/查询替身；UI 冒烟可加 | P0 |
-| A-DD-T02 | A01；T18、N01、N03；PI-01、09 | 可控创建流程替身：`ProjectService.create` 支持 HOLD/UNKNOWN，`creation`/`pending(Optional.empty())` 返回 OK/UNKNOWN/FAILED；新目录 | 填写合法名称/目录点“创建并打开”；双击创建按钮；注入一次未知结果；重开/重试“核对”；再测名称空白、目录无权限失败 | 空白名称本地定位名称栏无调用；双击只发一次 `create`（同 `ProjectId`/`OperationId`）；UNKNOWN 时表单与项目 ID 保留，不重新创建；`creation` 返回 OK 后只对外列出一个项目并可打开；`pending(Optional.empty())` 可见原目录/键；查询无记录/失败保持待核对；名称/目录错误保留输入无残缺项目；完成后 `acknowledge` 仅在交付后 | 控制器 + 项目替身 | P0 |
-| A-DD-T03 | A01、A11；T18、T17；PI-02、32、13、14 | 项目 A 有未保存编辑（草稿 seq 已暂存/未暂存各一），项目 B 可打开；`Workbench.confirm` 可控 | 在 A 请求切到 B：依次选取消、保存失败、保存成功、放弃确认、目标 B 打开失败；观察 `prepareLeave`/`requestLeave` 与草稿 | 取消保持 A 内容与选择；保存失败留在 A 且输入/草稿仍在；保存成功后仍有新输入时再次询问；放弃需二次确认且只按同意序号 `discard`；目标失败保留 A 全部状态/未放弃内容；成功切换后旧标签/订阅/预览释放，A 数据不写入 B；旧迟到响应丢弃 | 控制器 + 项目/草稿替身 + Workbench 假 | P0 |
-| A-DD-T04 | A10；PI-03、04；T18、N08、N09 | 当前项目有超过 `limit` 的资产摘要，名称排序稳定；fixture 支持 `HOLD/READ_FAILURE/EMPTY` | 首次检索/翻页；注入 `EMPTY` 得空页；注入 `READ_FAILURE`；注入 `HOLD` 挂起第 1 页后改变条件/发新请求再 `deliver` 旧请求；翻页中改变数据使 revision 过期（`STALE_QUERY`） | 首批 `offset=0, revision=null`，后页沿用同一 `Query.request`、条件、`revision` 与 `nextOffset`；末页 `nextOffset=null`；EMPTY=OK 空列表与 FAILED 不同；失败保留旧页并显失败条；迟到旧结果不覆盖新条件/新页；STALE_QUERY 丢弃旧页从头读；同名项按 AssetId 分行不合并；无重排/重复项 | 控制器 + fixture `search` | P0 |
-| A-DD-T05 | A10、A08 准备；PI-03、04；T18、N02 | 当前项目同名同类型资产、不同大小写名称、停用/失效项、多版本资产 | 按类型/名称片段检索（含空白片段/清空）；切换 `includeDisabled`；查版本列表（`Purpose.MANAGE/SELECT`）；读取摘要/详情；切换项目后旧查询迟到 | 名称比较大小写不敏感（Core 返回顺序保持），空白片段取消名称过滤，非正则；默认隐藏停用，显式显示停用；摘要当前版号/版本总数独立于筛选分页；详情按确切 Ref 显示，不用当前版冒充历史；版本列表中 `inUse/Ability/Access/Origin/备注` 原样展示；空/失败/迟到按 T04；不修改正式数据 | 控制器 + fixture | P0 |
-| A-DD-T06 | A04；T18、N07；PI-04、06、08、13、14 | 已有角色“小安”v1（外貌圆形）；准备同名新角色数据；fixture `save` 支持 `DUPLICATE`/`ROLLBACK`/`NEW_BASE` 注入 | 新建角色填同名点保存；注入 `DUPLICATE` 得 CHECK；取消一次再确认；修改同名角色描述保存；注入 `ROLLBACK`；名称空白/类型非法尝试 | 空名称本地定位不调用；同名返回 `CHECK/DUPLICATE_NAME` 展示 matches（ID/当前版），取消保留输入无新版本；确认用新 `OperationId`+`Evidence` 只增一版且原角色不受影响；`ROLLBACK` 确定失败保留输入/无新版本；类型创建后不可改，改类型入口不存在或须新建；保存成功 `Binding` 与 `summary` 版本号/总数一致；`detail` 描述正确 | 控制器 + fixture | P0 |
-| A-DD-T07 | A05、A08；T18、T02、N06/N07；PI-04、05、08、13、14 | 当前项目有图片素材 I1 v1/v2、I2 v1；已有设定 S1/S2；同一图片被两份设定关联；`ResourceService.acquire` 可返回句柄/缺失 | 为 S1、S2 选 I1 v1 并保存；再为 S1 选 I1 v2（改选）；解除 S1 关联先取消一次再确认保存；重开 S2 预览 I1 v1；素材出新版 v2 后重开旧设定 | 参考图显示名称/资源标识/具体版本/缩略图；v1/v2 可区分且不自动换用最新；解除待保存可取消，取消后保存引用仍在；确认解除保存后仅 S1 新版本去掉该引用，S2 仍关联 I1 v1，素材/资源仍在；`detail(S1)` 的 `effective` 仅显示所选 I1 版本；同名图片按 ID/版本区分；不删除共享资源/其他设定 | 控制器 + fixture + 预览替身 | P0 |
-| A-DD-T08 | A05；T12、T14、N06、N07；PI-05、19 | 设定 S 已关联图片 I v1；I v1 资源注入 `MISSING_FILE`/损坏；另有可用图片 I2 v1 | 标记 I v1 缺失后打开 S 详情，尝试查看/重试预览；尝试新增关联到缺失/不可读 I 版本；同时选择 I2 可用版本；再模拟流解码失败 | 缺失版本显示占位+原因（`RESOURCE_UNREADABLE`/`MISSING_FILE`）+重试；不显示正常图/不把缓存当原件；S 其他字段/已选其他图片保留；新增关联到不可用版本被阻止并说明；可改选/解除旧关联但不会自动清空；流解码失败调用 `inspect` 报告资源号（断言调用记录/参数），原正式引用/资源不变 | 控制器 + fixture `acquire` + 模块资源替身 | P0 |
-| A-DD-T09 | A09；T18、N01、N06、N08、N09；PI-05、06、07、08、09、33、34 | 当前项目可写；准备合法 PNG×2（其中同内容/同名）、合法 JPEG、合法 PNG 改名 `.jpg`（内容真 PNG）、文本改名 `.png`、截断 PNG、空文件；名称/备注可选为空 | 选方式 IMAGE 批量添加文件，填/不填名称，开始导入；对改名 PNG 等待“格式差异确认”再确认；观察逐项结果与背景浏览；模拟一项 `ROLLBACK` 或失败 | 合法文件各自 `prepare` 成功（每次唯一 PreparationId，同内容可共享 ResourceId），下载/登记：文本伪图/截断/空文件失败并列原因；改名文件不提交直到用户确认，确认后传 `formatSeen=true` 并成功，未确认不发出 `importImage`；逐项 `ImportImage` 独立 `Write`/`OperationId`/`DraftMark`/回执，成功项 `Binding`/名称/版本正确、`changed`/来源 `IMPORTED`；一个失败不回滚其他成功项；总数=未开始+成功+失败+未知；导入中浏览/查询仍响应；名称空只阻止该项不阻断其他项；`inspect.versions/successReceipts` 对应成功数；批次`batch`一致、kind一致 | 控制器 + fixture + `TaskManager` 作业 + 本地图片样例 | P0 |
-| A-DD-T10 | A09；T18、N08、N09；PI-05、33 | 批量 6 个合法图片，`prepare` 可用可控延迟替身（每项可暂停/取消）；某两项同名/需确认；fixture 可观察 holds | 开始批次，部分完成后点“取消剩余”；再测注入单项准备中失败、取消读取作业、关闭标签；检查已准备未提交项的准备释放 | 取消停止尚未开始/未提交项（标未开始/取消），不再调用其 `prepare`/`importImage`；已成功项保留不回滚；未提交成功准备调用 `release` 有效（重复释放 OK）；准备中取消不提交；关闭标签取消本地作业/释放未消费准备，不撤销成功项；界面更新仅在 FX 线程且标签存活；`holds` 不因成功项/已提交 UNKNOWN 被误释放（可断言计数变化） | 控制器 + 资源/任务成替身 + fixture | P0 |
-| A-DD-T11 | A09；T18、C01、N03；PI-09、14、33 | 批量 3 个有效图片；fixture `importImage` 支持 `LOST_REPLY`/`HOLD`/`CRASH_BEFORE_COMMIT`；`receipt` 支持 `NO_RECORD/READ_FAILURE` | 对第 2 项注入 `LOST_REPLY` 得 `UNKNOWN`；随后 `pending(Optional.of(session))`/`receipt`；先 `NO_RECORD` 再 `READ_FAILURE` 再让原操作完成；另一项注入 `CRASH_BEFORE_COMMIT` 后重开 | 第 2 项进入未知保留原 `OpKey`/准备，不再新号重提，其他项继续；`pending` 含批号/资源/草稿标记；`receipt` 外层 OK+内层 OK 后只应用一次（版本/回执数只增 1），交付后 `acknowledge`；`NO_RECORD/READ_FAILURE` 一律保留待核对不重提；`CRASH_BEFORE_COMMIT` 重开查出确定未提交/允许重试，最终成功不重复建版；无成功事件重复 | 控制器 + fixture | P0 |
-| A-DD-T12 | A09、A05；C04、T18、T01(资源保护)；PI-05、07、08 | 同一图片文件准备两次（两次 `PreparedImage` 得不同 PreparationId、相同 ResourceId）；另有一个已保存版本共享该资源 | 同一批/不同目的地各准备一次；取消并重复释放第一份准备；第二份成功登记（或手修保存）；观察第一次释放、第二次保存、重复释放；模拟第一份准备后崩溃/未决 | 两次准备号不同、共享 ResourceId；第一份 `release` 重复调用返回 DONE，不影响第二份/已保存版本/其他引用；第二份只消费自己的准备；任何保护（正式版/草稿/未决）存在时资源不被误删；`inspect.versions` 只增加一次对应成果；资源占用（holds）随准备/消费/释放正确变化；跨会话释放被拒（若可模拟） | 控制器 + fixture 资源/导入 | P0 |
-| A-DD-T13 | A09；T02、T06、C07、N04；PI-05、08、12 | 画格甲当前版 v1（`Detail.linkRevision=L1`，有原图资源）；用户选合法手修 PNG/JPEG；准备另一设定 V2 供可选引用 | 选目标甲/v1，选文件、填名称、留空备注和引用保存；再试填一项来源备注/变更说明并主动添加实际引用 V2 保存；核对旧版/旧引用/新版本 | 成功新增甲 v2（`Binding` 版本号递增），当前版 v2；v1 内容/原图/引用/其他成稿不变；`sourceNote/changeNote` 分别保存（留空为 null），来源 `Origin.IMPORTED`（手修自动来源）；主动引用 V2 写入新版本 `inputs/effective` 且原 v1 不自动变；未选引用时 `inputs` 为空不强制依据；v1 仍可读；`preview` 等预览不增版本；准备已消费（`release` 可重复成功） | 控制器 + fixture（`save`）+ 资源 | P0 |
-| A-DD-T14 | A09；C04、C07；PI-05、08、12 | 画格甲 v1 原图与其资源内容准备以“无有效变化”方式提交（同一资源进入 FRAME 手修，或替身使 Core 返回 `changed=false` 无新版本） | 选择同内容手修保存；观察回执/版本/准备；重复提交同一次确认 | Core OK 且 `changed=false`/无有效变化时不追加正式版本（`inspect.versions` 不变、当前版仍 v1、旧引用不变）；同回执结清 Preparation（release 幂等）；界面显示未新增版本并保持基准/可继续编辑；不误创建草稿/空版本；重复/重放不重复消费准备 | 控制器 + fixture 资源/保存 | P0 |
-| A-DD-T15 | A09；T02、T06、T12、N01、N06；PI-05、08、12 | 画格甲 v1；甲已被另一保存路径更新为 v2（fixture `NEW_BASE` 注入/`save` 前的并发保存）；准备合法手修图和损坏/截断伪图；另有引用修订变化 | 打开甲 v1 基准选图保存，注入 `NEW_BASE` 得版本冲突；查看差异/当前稿，保留本地文件与准备；选择“重定基准后继续”（确认）或取消；再试损坏图/不可读手修图 | 冲突返回 `CHECK/VERSION_CONFLICT`，`Problem.differences` 含 seen/current；本地文件/名称/备注/引用/准备完整保留，旧正式版/原图不变；明确取消不写；确认重定基准后新 `OperationId` 基于当前版保存成功且旧历史仍在（不覆盖旧版）；损坏/不可读图在 `prepare` 阶段失败，不进入保存、不破坏原图/共享资源；界面文字显示冲突/原因，不自动合并/覆盖 | 控制器 + fixture 截图/保存/资源 | P0 |
-| A-DD-T16 | A09；C01、T02、N01、N03；PI-05、09、12、14 | 画格甲 v1；手修文件准备成功；fixture `save` 支持 `LOST_REPLY`/`ROLLBACK`；`receipt` 支持 `NO_RECORD/READ_FAILURE` | 手修保存注入 `LOST_REPLY` 得 UNKNOWN；此时尝试取消/释放准备；调用 pending/receipt（先 NO_RECORD/READ_FAILURE 再原操作成功）；另一轮注入 `ROLLBACK` 得 FAILED 后用户取消释放准备 | UNKNOWN 期间不重提新号、不释放准备（`release` 若调用应保留/RESOURCE_BUSY 或测试替身记录未释放），编辑输入/草稿保留；重开经 `pending`（`submitted`/`asset` 定位）查 `receipt`，原操作已成功时只应用一次新版本 v2 并 `acknowledge`；`NO_RECORD/READ_FAILURE` 保持待核对；确定 `ROLLBACK` FAILED 无新版本、可保留/释放准备，问题消除后用新号重试成功；成功/失败事件不重复 | 控制器 + fixture | P0 |
-| A-DD-T17 | A05、A10；T18、N08、N09；PI-05、32 | 当前项目有图片资产；连续切换选中多个图片/版本；`acquire` 注入 `MISSING_FILE`/`RESTORED_FILE`；可控预览 loader | 快速连续选中不同图片触发预览；旧预览请求迟到；关闭标签/切换项目；打开/解码失败后重试（资源恢复）；检查句柄关闭与缓存上限 | 只有当前选中/当前代预览可更新界面，旧预览迟到不覆盖新图；不可读时显示占位/原因+重试，不显示缓存假图；`MISSING_FILE` 后恢复 `RESTORED_FILE` 重试可显示；切换/关闭时取消/关闭所有活动句柄（用替身打开计数断言）；预览只读不改资源/引用；大图/大量项按需加载不阻塞 FX；缓存不证明可用、不无限增长 | 控制器 + PreviewLoader + 资源替身 | P0 |
+| A-DD-T01 | A01；T18、N02；PI-01、02、03、04、32、34 | 两个同名项目（不同 ProjectId）、各有一个同名角色但描述不同；`ProjectFlowDouble`/真实 Core | 创建/打开 A，切到 B，修改 B 角色，切回 A；A 期间发延迟列表查询；B 打开失败（目标预检/载入失败） | 工作区/列表只显示当前项目；同名项目按完整 ProjectId 区分；A/B 描述互不影响；B 失败停在 A（上下文/选择/未保存内容保留）可重试；A 迟到列表不覆盖新页；旧会话事件不应用；A 不重复 `Workbench.open`、不递归打开 | 控制器+`ProjectFlowDouble`；真实 Core/app 联调交接/迁移失败（J01～J03/J22）；UI 冒烟 | P0 |
+| A-DD-T02 | A01；T18、N01、N03；PI-01、09 | 已有活动项目 A（可有未保存草稿）；新目录 B；`ProjectFlowDouble` 支持 `create` OK/UNKNOWN/FAILED、`creation` 返回 `Result<Lookup>`、`current`/`recent`；`Workbench.confirm` 可控 | 在 A 编辑时创建 B 并自动打开；双击创建按钮；注入一次 `create` UNKNOWN；重试核对（外层 OK 内层 OK/FAILED/UNKNOWN）；对 B `creation` 成功但目录/项目身份异常；名称空白/目录无权；取消交接/目标 B 失败 | 空白名称本地定位无调用；双击同 `ProjectId`/`OperationId` 只一次；UNKNOWN 保留表单/ID，不重新创建；`creation` 外层 OK 内层 Receipt 经 `recent/open` 取真实 ProjectInfo，再在**创建作用域 `Optional.empty()`** 交付确认；内层 FAILED/CHECK 按原状态确认并允许新号；内层 UNKNOWN/查无记录保持待核对；自动打开时 `previous` 用实际 A 活动 Session（仅无活动项目为空），app 协调离开/取消/失败保留 A 工作区；B 成功后列入可选且不重复 | 控制器+`ProjectFlowDouble`；真实 Core/app 创建索引/creation/交接失败（J01～J03/J19/J22）；UI 冒烟 | P0 |
+| A-DD-T03 | A01、A11；T18、T17；PI-02、32、13、14 | A 有未保存编辑（草稿已暂存/未暂存各一），B 可打开；`Workbench.confirm` 可控；`ProjectFlowDouble` 可控取消/失败/UNKNOWN | 在 A 切到 B：依次取消、保存失败、保存成功仍有新输入、放弃二次确认、B 打开失败、B 打开结果 UNKNOWN（检查 current/app 交接状态）；观察 `prepareLeave`/`requestLeave`/`discard` | 取消保持 A 内容/选择；保存失败/CHECK/UNKNOWN 留在 A 且输入/草稿仍在；保存成功仍有新输入再次询问；放弃只按同意序号 `discard`；B 失败/UNKNOWN 时 `current()` 未发布目标则保留 A、不自行建会话/不查 open 的 `pending/creation`；成功切换后旧标签/订阅/预览释放，A 数据不入 B | 控制器+`ProjectFlowDouble`+草稿/Workbench 假；真实 Core/app 交接/失败回滚（J18/J22）；UI 冒烟 | P0 |
+| A-DD-T04 | A10；PI-03、04；T18、N08、N09 | 当前项目有超过 `limit` 的资产摘要，名称排序稳定；fixture `search` 支持 `EMPTY/READ_FAILURE/HOLD` | 首次检索/翻页；`EMPTY`；`READ_FAILURE`；`HOLD` 挂起首/后页后改变条件/新请求再 `deliver`；翻页 revision 过期（`STALE_QUERY`） | 首批 `offset=0, revision=null`；后页沿用同 `Query.request`/条件/`revision`/`nextOffset`；末页 null；EMPTY=OK 空列表与 FAILED 不同；失败保留旧页+失败条；迟到旧结果不覆盖新条件/新页；STALE_QUERY 从头读；同名按 AssetId 分行；无重排/重复项 | 控制器+fixture `search`（真实支持）；真实 Core 验证大数据/排序/分页 | P0 |
+| A-DD-T05 | A10、A08 准备；PI-03、04；T18、N02 | 同名同类型/大小写不同/停用/失效/多版本资产；fixture 资产数据可准备 | 按类型/名称片段（含空白/清空）；切换 `includeDisabled`；查 `versions`（MANAGE/SELECT）；读摘要/详情；切换项目后旧查询迟到 | 名称比较大小写不敏感且非正则；空白片段取消过滤；默认隐藏停用、显式可查；摘要当前版号/版本总数独立于分页筛选；详情按确切 Ref，不用当前版冒充历史；版本 `inUse/Ability/Access/Origin/Note` 原样展示；空/失败/迟到同 T04 | 控制器+fixture（文本资产范围）；真实 Core 验证完整资产/问题/版本历史 | P0 |
+| A-DD-T06 | A04；T18、N07；PI-04、06、08、13、14 | 已有角色“小安”v1（外貌圆形）；再登记一个同项目同名角色数据；fixture 文本 save 可用并自动在同名时返回 CHECK；版本冲突用另一次成功保存推进基准；`ROLLBACK` 注入可用 | 新建同名角色保存（不用注入，靠同名数据触发 CHECK）；取消一次再确认；修改目标角色描述保存；另一次保存/替身推进基准后提交旧基准；名称空白/类型非法 | 空名称本地定位无调用；同名返回 CHECK 展示 matches，取消保留输入无新版本；确认用新 `OperationId`+`Evidence` 只增一版且原角色不变；`ROLLBACK` 确定失败保留输入/无新版本；类型创建后不可改；保存成功 `Binding`/`summary` 版本号/总数一致；`detail` 描述正确 | 夹具文本 save（同名/ROLLBACK/重放可直接）；`NEW_BASE` 版本冲突场景用**第二次保存**或模块 `SaveFlowDouble`（不声称 fixture 支持 `NEW_BASE` 注入）；真实 Core 验证 Evidence/版本冲突/绑定（J04/J05） | P0 |
+| A-DD-T07 | A05、A08；T18、T02、N06/N07；PI-04、05、08、13、14 | 当前项目图片素材 I1 v1/v2、I2 v1；设定 S1/S2；同一图片关联两份设定；fixture 资源/文本 save 可用 | 为 S1/S2 选 I1 v1 保存；S1 改选 I1 v2；解除 S1 先取消再确认；重开 S2 预览 I1 v1；素材出新 v2 后重开旧设定；验证通过所选 Ref `detail` 取 `ImageContent.resource()` | 显示名称/资源 ID/具体版本/缩略图；v1/v2 可区分不自动换最新；解除可取消，取消保存后引用仍在；确认解除后仅 S1 新版本去掉引用，S2/素材仍在；`effective` 仅显示所选版；资源号来自 `Detail.content()` 而非 `VersionInfo.content()`；不删共享资源 | 控制器+fixture（图片准备/详情/文本设定 save 范围内）；真实 Core 验证资源保护/引用影响 | P0 |
+| A-DD-T08 | A05；T12、T14、N06、N07；PI-05、19 | 设定 S 关联图片 I v1；I v1 注入 `MISSING_FILE`/损坏；另可用 I2 v1；`inspect` 记录可观测；资源预算失败用资源替身 | 打开 S 详情/重试预览；尝试新增关联缺失/不可读 I；选择 I2 可用版；模拟流解码失败调用 `inspect`；模拟 `prepare/acquire` 返回 `INVALID_ARGUMENT`/`RESOURCE_BUSY`（预算） | 缺失/损坏显示占位+原因+重试，不显示缓存假图；其他字段/图片保留；新增无效关联被阻止；旧关联可解除/改选不自动清空；流解码失败调用 `inspect(resourceId)`；预算/占用临时失败可重试，不改 Access、不登记问题/不视为损坏 | 控制器+fixture `acquire` 缺失/恢复注入+模块资源替身；真实 Core 验证资源失效问题/DecodeBudget（J12/J23/J24） | P0 |
+| A-DD-T09 | A09；T18、N01、N06、N08、N09；PI-05、06、07、08、09、33、34 | 合法 PNG×2（含同内容/同名）、合法 JPEG、合法 PNG 改名 `.jpg`、文本改名 `.png`、截断 PNG、空文件；fixture `prepare/importImage` 可用；资源替身可捕获请求 | 批量 IMAGE 多文件导入；改名 PNG 等待格式确认后再确认；空名称/备注留空；观察逐项结果与背景浏览；模拟文本伪图/截断/空失败 | 合法文件各自准备（唯一 PreparationId，同内容可共享 ResourceId）；伪图/截断/空失败并列原因；改名未确认不提交，确认后 `formatSeen=true` 成功、无差异可 false；逐项 `ImportImage` 独立 `Write(session, opId, confirmed, null, null)`/`OperationId`/回执（断言 `Write.submitted==null`，无 DraftMark）；一个失败不回滚其他；成功项 Binding/名称/版本/`IMPORTED` 正确；界面可浏览；分批独立判定 | 控制器+fixture `prepare/importImage`+任务替身；参数捕获用模块替身；真实 Core 验证事务/回执/事件 | P0 |
+| A-DD-T10 | A09；T18、N08、N09；PI-05、33 | 批量 6 合法图片；`prepare` 用可控延迟/暂停模块替身；某两项同名/需确认；资源/任务提供可观测 holds | 部分完成后取消剩余；单项准备失败/取消读取作业/关闭标签；检查未提交准备释放；再测预算 `RESOURCE_BUSY`/`INVALID_ARGUMENT` 项 | 取消停止未开始/未提交项，不再调用其 prepare/importImage；成功项保留不回滚；未提交成功准备 `release` 生效（重复 OK）；准备中取消不提交；关闭标签取消本地作业/释放未消费准备；预算失败不改资源状态/已成功项；界面仅 FX 更新 | 控制器+资源/任务替身+fixture holds；真实 Core 验证 J23/J24 并发预算/取消/句柄释放 | P0 |
+| A-DD-T11 | A09；T18、C01、N03；PI-09、14、33 | 批量 3 有效图片；fixture `importImage` 支持 `LOST_REPLY/CRASH_BEFORE_COMMIT`，`receipt` 支持 `NO_RECORD/READ_FAILURE`；真实进程恢复另列 | 第 2 项 `LOST_REPLY`→UNKNOWN；`pending(session)`/`receipt` 先 `NO_RECORD` 再 `READ_FAILURE` 再原操作成功；另一项 `CRASH_BEFORE_COMMIT` 后 `reopen` | 第 2 项保留原 `OpKey`/准备，不换号重提，其他项继续；`pending` 含批号/资源（不依赖 submitted.draft）；`receipt` 外层 OK+内层 OK 只应用一次（版本/回执数+1），交付后 `acknowledge`；`NO_RECORD/READ_FAILURE` 保留待核对；CRASH 重开查确定未提交可重试，不重复建版；真实进程/事务另用真实 Core 集成证据 | 控制器+fixture `importImage`/`receipt`/`pending`（模拟 reopen 仅换会话）；真实 Core 进程恢复/事务需单独联测，不以模拟 reopen 代替 | P0 |
+| A-DD-T12 | A09、A05；C04、T18；PI-05、07、08 | 同一图片准备两次（不同 PreparationId、同 ResourceId）；另有一已保存版本共享资源 | 两次准备；取消并重复释放第一份；第二份成功登记/保存；重复释放；模拟第一份准备后崩溃/未决 | 两次准备号不同、共享 ResourceId；第一份 release 重复 DONE，不影响第二份/已保存版本/其他引用；第二份只消费自己准备；任何保护存在不误删；`inspect.versions` 只增预期成果；holds 随准备/消费/释放变化；跨会话拒绝（可模拟） | 控制器+fixture 资源/导入；真实 Core 验证资源保护/回收/跨事务崩溃（J08～J12） | P0 |
+| A-DD-T13 | A09；T02、T06、C07、N04；PI-05、08、12 | 画格甲当前版 v1（`Detail.linkRevision=L1`，有原图资源）；合法手修 PNG/JPEG；另一设定 V2 供可选引用；FRAME save 用模块 `ImageSaveFlowDouble`/真实 Core（fixture 不支持 FRAME save） | 选目标甲/v1、文件、名称、空备注/引用保存；再填来源/变更说明并主动加引用 V2 保存；检查旧版/旧引用/新版本 | 成功甲 v2（Binding 递增），当前版 v2；v1 内容/原图/引用/其他成稿不变；两项备注分别保存（空为 null）；`Origin.IMPORTED`；主动引用 V2 入新版本 effective，v1 不变；不强制依据；准备消费（release 可重复成功）；格式差异保存前已确认 | 模块 `ImageSaveFlowDouble`（捕获 Write/AssetEdit，模拟 OK/无变化/冲突/未知）+fixture 资源；真实 Core 验证 FRAME 保存/IMPORTED/无变化回执/引用（J12/J19/J22）；系统 UI 验证提示 | P0 |
+| A-DD-T14 | A09；C04、C07；PI-05、08、12 | 画格甲 v1；同内容手修提交；模块替身可使 Core 返回 `changed=false`/无版本 | 同内容手修保存；观察回执/版本/准备；重复提交同一次确认 | 无有效变化不追加版本（版本数不变、当前 v1、旧引用不变）；同回执结清准备/release 幂等；界面显示未新增版本并保持基准；不误建草稿/空版本；重复/重放不重复消费 | 模块 `ImageSaveFlowDouble`/真实 Core（fixture 不支持 FRAME save）；真实 Core 验证 changed=false 等价分支 | P0 |
+| A-DD-T15 | A09；T02、T06、T12、N01、N06；PI-05、08、12 | 画格甲 v1；由另一次保存/模块替身推进为 v2（不使用 fixture `NEW_BASE` 注入）；合法手修图与损坏/截断伪图；引用修订变化场景 | 旧基准 v1 手修保存遇版本冲突；查看差异/当前稿/保留本地文件与准备；取消或明确重定基准；损坏图 prepare | 冲突 CHECK/VERSION_CONFLICT 附 seen/current；本地文件/名称/备注/引用/准备保留，旧版/原图不变；取消不写；确认重定基准后新 OpId 基于当前版保存且旧历史在；损坏/不可读图在 prepare 失败，不破坏原图/共享资源；界面显示差异不自动合并 | 模块 `ImageSaveFlowDouble`（冲突/重定基准）+fixture 资源坏图；真实 Core 验证 FRAME 版本冲突/重定基准/资源保护（T02/T06/T12 联测） | P0 |
+| A-DD-T16 | A09；C01、T02、N01、N03；PI-05、09、12、14 | 画格甲 v1；手修文件准备成功；模块 `ImageSaveFlowDouble` 支持 `LOST_REPLY`/`ROLLBACK` 等价响应（fixture `save` 仅文本，不能直接用于 FRAME） | 手修保存响应未知→待核对，尝试取消/释放准备；调用 pending/receipt（先 NO_RECORD/READ_FAILURE 再成功）；另一轮确定回滚 FAILED 后取消释放；重开恢复 | UNKNOWN 期间不换号重提、不释放仍受保护准备、输入/草稿保留；pending/receipt 按原键查回成功只应用一次 v2 并 acknowledge；NO_RECORD/READ_FAILURE 保持待核对；确定 FAILED 无新版本、可保留/释放准备、问题消除新号重试；真实进程恢复另用真实 Core 集成 | 模块 `ImageSaveFlowDouble`+fixture `receipt` 注入可测状态机；真实 Core 验证进程中断/事务恢复/准备锁定（J08～J12）；不能以替身证明真实恢复 | P0 |
+| A-DD-T17 | A05、A10；T18、N08、N09；PI-05、32 | 图片资产；连续切换选中多图/版本；fixture `acquire` 支持 `MISSING_FILE/RESTORED_FILE`；PreviewLoader 用资源/任务替身可延迟/计数 | 快速切图触发预览；旧请求迟到；关闭标签/切项目；解码失败重试（恢复）；预算 `RESOURCE_BUSY`/`INVALID_ARGUMENT` 与句柄释放 | 只当前选择/代可更新界面；旧预览不覆盖新图；不可读占位+重试，不显示缓存假图；恢复 `RESTORED_FILE` 可显示；切换/关闭取消/关闭所有活动句柄（计数）；后台解码，FX 无同步等待/解码；缓存按字节有界不遮蔽缺图；预算失败可重试不判定损坏 | 控制器+PreviewLoader+资源/任务替身；fixture 缺失/恢复注入；真实 Core 验证 DecodeBudget/并发/句柄额度归还（J23/J24） | P0 |
 
 ### 2.2 F05 小说改编编辑器用例
 
-| 编号 | 关联需求及 T/PI | 前置数据 | 步骤或故障注入 | 预期结果及可断言状态 | 测试层级/替身 | 优先级 |
+| 编号 | 关联需求及 T/PI | 前置数据 | 步骤或故障注入 | 预期结果及可断言状态 | 测试层级/替身与执行边界 | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A-DD-T18 | A02（P0/P1 共用）、N06、N08；PI-05、07、33 | 合法 UTF-8 TXT（多段、中文、CRLF/LF、中文空格路径）、带 BOM UTF-8 TXT、非法字节 `0xFF`、GBK 编码 TXT、空文件、仅 BOM/空白 TXT；可控 `JobControl` | 选择非法/空/GBK 文件读取；选择合法文件/带 BOM 文件读取并中途取消一次；再正常读取完成并预览 | 严格解码不接受非法/GBK/截断；空/空白拒绝；失败不调用保存、无资产/版本/引用/问题残留；BOM 只去首个，不入正文，其他正文段落/换行/空白保留；进度阶段/字节数正确、总量未知不虚报百分比；取消读取不保存/不残留；后台执行不阻塞 FX，读取完成才展示预览；中文空格路径正常 | 单元 `Utf8TxtReader` + 控制器 `TxtImportController` + TaskManager/项目/结构替身 | P0 |
-| A-DD-T19 | A02 P0、A03；T01、N01、N06；PI-07、10、06、09 | 合法 UTF-8 TXT 多段中文；名称/备注；可控 `StructureFlowDouble` 注入重名/回滚/`CRASH_BEFORE_COMMIT` | 整篇单章模式阅读预览，默认名“第一章”可改；取消一次；再确认导入（不填备注）；注入一次重名 CHECK/回滚；最后成功并读回 | 预览全文保留段落换行、只读、无 AI/外部调用；可改名单章；名称空白本地阻止；取消无 `saveNovel` 调用、无资产/章版/引用/待办增加；确认只调用一次 `saveNovel`，`NovelEdit(base=null, source=原文, chapters 至少1)`，首章 `original.span=[0,len)`、`ChapterEdit.local` 稳定；OK 回执含原文主绑定与章绑定，创建方式 `IMPORTED`、首版 v1；重名 CHECK 保留预览/输入，确认后新号+Evidence 成功；回滚/FAILED 整单无原文/章残留；`CRASH_BEFORE_COMMIT` 重开按 pending 查回且不重复导入；成功事件按会话一次 | 单元/控制器 + 结构替身 + 项目替身 | P0 |
-| A-DD-T20 | A02 P1；A02-P1-01；PI-07、10；§11.3 | 构造 UTF-8 BOM + 空行 + 八类独立标题（第一章/第十二章 初遇/第123章/第十二回/序章/楔子/尾声/Chapter 01）及各自正文的 TXT | 调 `ChapterSplitPlanner.plan(source)`；再在 `TxtImportController` 走预览；核对每章 title/body/span 与源 | BOM 不入正文；八类标题按原序识别；标题行保留在 `source`；候选标题/正文/边界正确；span 首尾相接覆盖 `[0,source.length())` 无重叠无遗漏；空行归属相邻章正文保留；确认前无 `saveNovel`/资产/版本/引用；无外部调用 | 单元 `ChapterSplitPlanner` + 控制器 | P1 |
-| A-DD-T21 | A02 P1；A02-P1-02；PI-07、10 | 含句内“他读到第三章才睡着”的段落、疑似独立标题行、需改名/调整边界的样本 | 运行分章；对疑似标题改名、取消为正文、把普通行设为标题、移动边界；再切回单章；确认保存最终结果 | 句内文字不触发拆分（保持原段落）；独立疑似标题可纠误/改名/合并/切分/调整边界；调整后仍连续覆盖、不切 CRLF/代理对、不丢原文；只保存用户最终核准内容；切回单章时 `chapters` 恰一章、`body=source`、span 全覆盖；确认前无正式写；取消无残留 | 单元 + 控制器 | P1 |
-| A-DD-T22 | A02 P1；A02-P1-03；PI-07、10；§11.3 | 首标题前有非空序言（多段/空行），最后一章后还有未归属结尾段的 TXT；可选单独序言模式 | 运行分章，预览默认首章包含序言与尾部结尾；切“单独序言章”；核对源区间、读回章节正文/标题；确认导入后 `chapters/detail` 回读 | 默认首标题前文字连同换行进入首章 `body`（不丢）；单独序言时生成 `序言` 章 span `[0,首标题起点)`，首章 span 从首标题行起；尾部文字归属最后章 span/body；每段保留且仅出现一次；所有 span 连续覆盖 `[0,len)`；保存后读回标题/正文/顺序一致；无 AI/外部调用 | 单元 + 控制器 + 结构替身 | P1 |
-| A-DD-T23 | A02 P1/P0；A02-P1-04；PI-07、10 | 无任何标题的 TXT；规则异常/识别失败样本（可用注入使 planner 抛内部异常）；非法 UTF-8 样本；标题但空正文样本 | 无标题运行分章；注入规则异常；非法 UTF-8 导入；标题后无正文导入 | 无标题/识别失败回退单章，默认名“第一章”可改，完整 `body=source` 无丢失；规则异常被捕获为单章回退而非崩溃/丢原文；非法 UTF-8 在读取阶段停止，不可提交、无正式残留；标题后无正文允许空 body 且 title 非空；预览可取消无写入 | 单元 + 控制器 | P1 |
-| A-DD-T24 | A02 P1；A02-P1-05/06；T01、N01、N03；PI-07、09、10 | 含两章及以上 TXT；可控结构替身支持失败回滚/重开 | 调整分章后取消；再确认保存成功；重开 `chapters/detail` 逐章核对；再改一章并调序保存新版，回读旧组合；注入“首章写失败”使整单失败 | 调整后取消：`saveNovel` 未调用，原文/章节/版本/引用/待复核数不变；成功保存后重开逐章标题/正文/顺序一致；后续改一章+调序形成新原文版，旧版仍保留原章组合（可回读旧顺序/旧正文）；首章失败时整单回滚无原文/章/绑定/成功回执/事件，本地完整调整保留；无恢复后重复创建 | 控制器 + 结构替身 | P1 |
-| A-DD-T25 | A03；T01、T06、T17；PI-08、10、13、14、32 | 已有原文 V1（上章/下章及正文），各章 `Ref`/`local`；结构替身支持 `NEW_ORDER`/版本冲突/未知；草稿服务 | 打开原文加载章节；改名/改正文/新增章/删除确认/取消/移动下章到首位；取消一次移动；自动暂存；保存注入版本冲突与 `NEW_ORDER`；重开恢复草稿；正常保存并重开 | 章节列表按本地顺序，移动保持选中/取消恢复；正文随章、旧版不改；空标题定位阻止；删除/移除先确认，取消不变；`NovelEdit(base=V1, chapters完整有序, removed 缺失旧成员, source=null)` 一次提交；版本冲突/NEW_ORDER 整单不写，保留本地完整调整/顺序/草稿并展示差异/当前稿，不自动合并；成功新原文版+变化章版，未变章复用原版，旧版仍可查；重开仅恢复最近成功暂存、标未保存、版本/待办不增加；保存期间新输入保留 | 控制器 + 结构替身 + DraftCoordinator | P0 |
-| A-DD-T26 | A06、A08；T01、T07；PI-04、06、08、13、14、17 | 已有原文 V1（两章）与 V2；两个同名角色 R1（2 版）/R2、场景/道具；脚本草稿；可控结构/命令替身 | 新建脚本选原文 V1 第二章作来源（先读取章列表校验存在）；修改原文到 V2 后重开脚本；再选无效章节/整部来源；填写剧情/动作/对白至少一项；添加 R1 历史版、R2 不用、改选引用/移除；保存注入重名 CHECK、环/非法引用 FAILED | 来源区显示 V1+第二章（`Link.input=章Ref, use=SOURCE, sourceNovel=V1, chapterIndex=正确0起序位`），原文升 V2 不改变旧来源；无效章节本地阻止保存并要求修正、保留脚本内容；名称空/剧情动作对白全空阻止定位；至少一项非空可保存；引用仅提交用户选的具体 Ref/用途（合法历史版允许），不按名称带入 R2、不改写旧引用；重名 CHECK 确认后仅增一版；跨项目/不存在/自引/环返回 FAILED 展示 `cycle`、无版本/引用写入、本地内容保留；不修改原文 | 控制器 + 替身/fixture | P0 |
-| A-DD-T27 | A07、A08；T15；PI-04、08、11、13、14 | 已有脚本具体版 S v1/v2；已有角色/场景/道具具体版；结构替身维护唯一 `SHOTS` 全序含三格 | 新建三格（不选脚本）填名称/描述/动作/对白（一格全空）；给一格加对白并选引用/脚本历史版；移动该格到首位并取消一次再确认；保存并重开 | 空白格显示“待补充”而非假内容；不关联脚本仍可保存；每分镜 `TextContent` 的 desc/action/dialogue 正确；脚本关联最多一条 `Use.SCRIPT` 指向所选具体版；其它引用具体版/位置/备注正确；移动保持选中、分镜身份/正文/引用不变，取消恢复原序；保存后显示连续编号 1..n，`ShotOrder` 完整成员+base 正确；成功后重开顺序/对白/引用一致；`Order` 全项目唯一、不另存脚本顺序表 | 控制器 + 结构替身 | P0 |
-| A-DD-T28 | A07；T15、C09；PI-11、18 | 全序 [甲,乙,丙,丁]（均当前版），仅甲、丙的当前版 `effective` 含 `Use.SCRIPT → 指定脚本版 S`，乙/丁无；`order.revision=R1`；结构替身支持 `NEW_ORDER`/`STRUCTURE_CONFLICT` 与并发 `correct` 推进 revision（不增版） | 加载顺序，按 S 筛选得命中槽位；交换甲/丙（或移动甲到命中末尾）；取消一次再重做；提交 `saveShots`；另一次提交前使乙的脚本归属经 `correct`/替身变化并推进 revision，再提交旧本地序 | 筛选命中槽位 `[0,2]`，置换后完整顺序为 `[丙,乙,甲,丁]`，乙/丁位置/内容/引用逐项不变，甲/丙只换位置；`ShotOrder(revision=R1, members完整, removed=[], filterScript=S)`，成员 base 为匹配时当前 Ref，已有项不夹带内容修改/新增/复制；OK 只更新顺序/revision，不新增内容版本；并发归属变化/`NEW_ORDER` 返回 `CHECK/STRUCTURE_CONFLICT`，整单不写，旧序不覆盖，本地新序+选中保留并可取消/重读重应用；不保存第二套脚本内顺序表；不增量的 `correct` 也推进 revision 并使旧匹配失效 | 单元 `ShotOrderPlanner` + 控制器 + 结构替身 | P0 |
-| A-DD-T29 | A07；T15、N02；PI-11、34 | 已筛选命中快照 `R1/S`；结构替身支持 `HOLD` 详情、读前后修订变化；事件总线可发布 `ORDER_CHANGED`/`CURRENT_CHANGED`/`LINKS_CHANGED` | 筛选读取分镜详情时注入第 2 次 `order` revision 变化；分别在详情读取期间发 `ORDER_CHANGED`/`CURRENT_CHANGED`/`LINKS_CHANGED`；使某详情读取 `FAILED`；再正常筛选 | 读取前后修订不一致/相关事件到达→丢弃旧匹配、generation 递增、提示重读，不用旧匹配提交；旧详情回调迟到不覆盖新结果；详情读取失败时筛选不可用显示原因/重试，不做部分命中置换；重读后重新计算命中槽位；事件订阅只刷新/不自动发写，注销后不再收到；旧会话事件丢弃 | 控制器 + `EditorEventRouter` + 结构/查询替身 + fixture EventBus | P0 |
-| A-DD-T30 | A14（P1）、A13；T15、N01；PI-04、08、09、11 | 已有分镜 P1（带正文/动作/对白/具体引用版本），被旧画格引用；`ShotEditorController` 打开全序 | 选中 P1 复制，改副本名称加在 P1 后；修改副本对白/引用（模拟）；不改原分镜；检查保存前身份/引用；保存注入 `ROLLBACK`/成功；成功后重开核对 | 副本本地仅 `DraftId local`、`base=null`、`copiedFrom=P1当前Ref`，不冒用正式 ID；正文/对白/动作/引用具体版本完整复制、复制来源不自动成为制作引用；改副本不联动 P1；保存失败保留原稿/本地副本/待处理修改；保存成功 Core 得新 `AssetId/Ref`、`Binding.local` 绑定副本并选中新副本；原 P1 内容/引用/其他旧引用不变；重开副本独立且引用原素材具体版；撤销/重做复制互不串稿 | 控制器 + 结构替身 + `EditUndoController` | P1 |
-| A-DD-T31 | A14（P1）；T15、T01、N07；PI-11、18、08、09 | 已有分镜 P1（被画格/旧版本引用）、P3（无引用）；全序含 P1/P2/P3；Dependency 替身可返回 Usage（含多位置/零引用）/FAILED/UNKNOWN；结构替身支持冲突 | 请求移除 P1：先注入 `usage` FAILED 一次，再 UNKNOWN 一次，再返回 `Usage(revision=u1, users)`；用户看引用方后取消一次，再确认；检查本地移除与保存；保存前使 usage revision 变化/注入结构冲突；再成功保存并重开 | 查询失败/UNKNOWN 停止移除，不改变编排/不删；成功展示引用方/位置，取消不改；确认后加入 `Removal(P1,u1)`，只从本地当前编排移除（顺序连续编号更新），原 P1 内容/历史/下方旧引用不变；保存 `ShotOrder` 的 removed/usageRevision 正确；保存前引用/修订变化→`CHECK/STRUCTURE_CONFLICT` 整单不写，本地保留，重新查询引用方并确认后再提交；保存成功旧画格仍可追溯 P1、只退出当前编排；无引用 P3 也可以查零引用于移除前展示；保存失败保留原稿/待处理修改 | 控制器 + 依赖/结构替身 | P1 |
-| A-DD-T32 | A13（P1）；T15、N07；PI-13、14、32 | 编辑会话含分镜 P1/P2/P3、脚本/设定引用、未提交新章/新分镜；`UndoStack`；正式保存替身可成功 | 在分镜/脚本/原文中执行文本字段改动、引用改选、章序/分镜序移动、未提交增删/复制；连续撤销/重做；撤销后改写/新编辑；正式保存成功后再撤销；切换对象/关闭标签/重开；无操作时调用 undo/redo | 可撤销操作按顺序逐步恢复文本/字段/顺序/引用/未提交增删复制；撤销后新编辑清空 redo；撤销/重做不调用正式写接口、不修改正式历史/版本；每次撤销/重做递增编辑序号并标未保存/安排草稿；正式保存后栈保留，再撤销只产生较新序号草稿/未保存，不回滚正式版；无可用操作时 `enabled` 不含 UNDO/REDO、execute 返回 STATE_CONFLICT；切换对象/项目/重开清空操作栈；TextArea 快捷键被路由到应用栈（UI 测试） | 单元 `UndoStack` + 控制器 + UI 冒烟 | P1 |
-| A-DD-T33 | A11、A12；T17、N03；PI-08、09、13、14、32 | 已有设定/脚本/分镜（及原文/章节）初始草稿；fixture `DraftService.put` 支持 `HOLD`；草稿读取可控失败/空 | 编辑到第 8 次并成功 `put`（seq8），再输入第 9 次但不暂存，模拟异常退出/`reopen`；打开对象恢复；另测丢弃草稿、恢复时基准已变为新版本、草稿读取失败；参数化原文/章节/设定/脚本/分镜 | `reopen` 后 `DraftService.read` 只恢复最近成功 seq8（不含未暂存 9），恢复后仍标未保存；版本数/引用/待复核数不变；确认保存才增版；丢弃草稿后正式版不变、不再提示该草稿；恢复时若当前正式版/引用基准变化先提示对照，不自动覆盖/改用当前版；草稿读取失败不阻塞打开当前正式版并可重试；手修草稿恢复无 preparation 时保存前先同草稿 `put` 保护资源（若覆盖手修）；迟到 `put` 不覆盖/复活 | 控制器 + fixture/草稿替身 | P0 |
-| A-DD-T34 | A12、A11；T17、T06；PI-08、09、13、14 | 已有设定/脚本保存基准 v1；fixture `save` 支持 `HOLD`；DraftService | 第 8 次编辑时点保存，`HOLD` 保存调用等待；等待期间输入第 9 次并快速重复点保存；`deliver` 保存 8 返回 OK；再保存第 9 次；另测保存 8 前已有在途 seq9 `put` | 保存点击冻结 seq8 快照；重复点击保存复用同一 `OperationId`/同一 future，不产生第二个提交；等待期间输入 9 保留在编辑区、仍标未保存；回执 8 OK 后只增一版 v2，基准/版本更新为 v2（含新 `linkRevision`/新身份），不清空 9；随后 `DraftService.put` 9 以新基准（或按 Core 已改绑回执核对）提交，不复活旧稿；保存期间暂停新 put 的策略生效（或已有 in-flight 9 冲突保留输入并重新安排），最终 9 不丢；成功事件只一条；`receipt` 重放同号同内容返回原 Binding 不增版 | 控制器 + fixture（`HOLD`/保存/草稿） | P0 |
-| A-DD-T35 | A12、A04/A06/A07；T06；PI-06、08、09 | 已有资产 v1；另路保存/更正引用使当前版变 v2 或 `linkRevision` 变化；fixture `save` 支持 `DUPLICATE`/`NEW_BASE`；`Workbench.confirm` 可控 | 旧基准提交设定/脚本/分镜保存；注入 `NEW_BASE` 得版本冲突；展示差异后取消；再试重定基准（确认）保存；注入 `DUPLICATE` 得 CHECK；用户改内容后确认；另测证据 token 再次变化；测试“重载并放弃本地修改”需确认 | 版本冲突 `CHECK` 保留本地输入/草稿，不覆盖 v2，显示 `differences`+当前稿入口；取消无写入；重定基准需用户确认，新 `OperationId`、base/baseLinkRevision 更新为当前，保留本地内容提交 v3，v2 历史仍在；重名 CHECK 展示 matches，取消保留输入，确认（内容未变）用新 `OperationId`+原 `Evidence` 只增一版；证据变化返回新的 CHECK，旧 token 不可绕过；普通版本/结构冲突不能靠重名 Evidence 跳过；重载当前稿前确认放弃本地，取消则本地保留；`CHECK` 不是 FAILED，不显示已保存 | 控制器 + fixture/fake | P0 |
-| A-DD-T36 | A12、A09；T06、C01、N03；PI-09、14 | 已有资产 v1；fixture `save` 支持 `LOST_REPLY`/`ROLLBACK`/`HOLD`；`receipt` 支持 `NO_RECORD/READ_FAILURE`；`pending`/`acknowledge` 可用 | 保存注入 `LOST_REPLY` 得 UNKNOWN；不重提；查 `receipt` 先 `NO_RECORD`、再 `READ_FAILURE`、再原操作成功；保存注入 `ROLLBACK` 得 FAILED；再注入提交后丢回执并重开/`reopen` 从 `pending` 找回 | `LOST_REPLY`→UNKNOWN/PENDING 保留原 `OpKey`/输入/草稿，不新号重提；`NO_RECORD`（外层 OK 内层 UNKNOWN）与 `READ_FAILURE` 均保持待核对；恢复查询 OK 后只应用一次原回执（版本+1、绑定正确、事件一次），交付后 `acknowledge` 成功且重复同值幂等；`ROLLBACK` 确定 FAILED 无新版本，原样同号重放/改内容异号按契约；重开后 `pending` 列出原键并按原号查回，不重复保存；外层查询失败不改变原结论/不触发重提 | 控制器 + fixture | P0 |
-| A-DD-T37 | A11、A12；T17；PI-13、14、32 | 已有资产/脚本/设定草稿；fixture `DraftService.put` 支持 `HOLD`；可控调度交错两个 put | 发 seq8 `put` 挂起；随后发 seq9、正式保存或明确放弃；先 `deliver` 晚的 seq8，再观察状态；关闭/切换后旧 put 回调迟到；另测已放弃草稿旧 put 迟到 | 晚到/较早序号 put 成功或失败均不覆盖较新草稿/不把 dirty 置 false、不复活已放弃草稿；界面状态只按最高成功序号更新；放弃后新编辑/新状态不被旧回答清除（旧 consent 不得丢弃新 seq）；跨会话/关闭后回调直接丢弃（可断言无 UI/无重写）；正式保存成功不被迟到 put 改回旧基准；同一草稿/序号同内容重放幂等；不出现重复版/重复成功事件 | 控制器 + `DraftCoordinator` + fixture `HOLD`/草稿 | P0 |
-| A-DD-T38 | A11、A12、A01；T17、T18；PI-32、02、09、14 | 编辑对象有未保存修改（草稿已暂存/新输入）；`Workbench.confirm` 可控；保存失败/UNKNOWN 可注入 | 关闭标签/切换项目触发 `requestLeave`：依次选取消；选保存（保存失败、保存成功且有新输入、保存成功无新输入）；选放弃（先取消二次确认、确认后新输入到达）；待核对 UNKNOWN 时尝试关闭；重开恢复草稿 | 取消不改内容仍打开；保存失败/CHECK/UNKNOWN 留在编辑并保留输入；保存成功若仍有新输入再次询问不静默关闭；放弃必须二次确认，`discardConfirmed` 按记录 `LeaveConsent` 次序调用 `discard`，同意后又有新编辑时拒绝丢弃并保留新内容/草稿；UNKNOWN/核对未完不关闭，显示核对入口；草稿恢复后仍标未保存；关闭幂等不触发保存；项目切换目标失败保留原状态 | 控制器 + 草稿/项目替身 + UI/Workbench 假 | P0 |
-| A-DD-T39 | A12、A11、A09；C01、T17、T03；PI-09、14、01 | 新稿/已有设定/原文/手修/分镜导入分别产生未交付 `PendingOperation`（保存后提交前崩溃/回执丢失/未 acknowledge）；`reopen` 后新 Session | 每类分别用 `pending(Optional.of(newSession))` 发现；按 `submitted.draft`/`asset`/`batch` 路由定位到对应编辑草稿/导入项；调用 `receipt` 原键；终态后 `acknowledge`；另测查询无记录/失败 | `pending` 记录动作/草稿次序/资产/批次/资源等定位信息足够路由；不另建 A 恢复清单；`receipt` 只查原键，成功/失败终态应用到对应对象一次后 `acknowledge`；查无记录/读失败保持待核对不重提；重复 `acknowledge` 同值幂等/不合法状态报 STATE_CONFLICT 且不改回执；重开不会新增版本/任务/草稿/重复事件；可打开 `Location(EDIT, session, draft=...)` 定位新稿草稿 | 控制器 + fixture/项目替身 | P0 |
-| A-DD-T40 | A01、A10、A11；T18、N02；PI-02、34、32 | 同一项目/跨项目两种会话；fixture EventBus 支持发布/去重；旧标签回调可控延迟 | 订阅当前会话主题后切换项目/重开同一项目（新 SessionId）发布旧会话事件；旧查询/保存/预览回调迟到；重放相同事件 id/收到自己操作事件；关闭标签再发事件 | 旧 `Session` 事件/回调被拒绝/丢弃，不改变新项目/新标签；旧会话即使项目 id 相同但 SessionId 不同也丢弃；同一事件 id 不重复业务动作/不触发写；自身操作事件只刷新展示，不重发命令；订阅关闭后无回调更新/幂等；事件订阅失败不阻塞打开/不自动重试写；查询/保存/导入结果均复核 `Query.request`/generation/存活 | 控制器 + `EditorEventRouter` + fixture EventBus/查询 | P0 |
-| A-DD-T41 | A01、A04～A10（UI 基础）；PI-32、N07、N08；任务书 §7.1 | JavaFX 21 显示环境；构造 `AssetEditorModule` + 测试 `Workbench`（真实 `FxWorkbench` 或记录型假） | 启动注册 `EditorContributions`：校验导航/工具面板/TabProvider key 唯一、views 恰为 PROJECTS/LIBRARY/EDIT；打开项目页/资料库/新建设定/原文预览等 `Location`；切换标签/工具面板；关闭标签/应用；测关键鼠标/键盘（保存、撤销快捷键、离开三选一） | 注册一次成功且重复 key 失败不部分安装；A 不创建独立 Stage/全局菜单；导航可见条件/目的地符合；标签激活/失活保留编辑内容与草稿状态，工具面板按 supports 创建/关闭；保存/撤销/重做菜单状态来自 `enabled()` 并在执行前复核；关闭幂等释放订阅/预览句柄/定时器，不触发保存；状态文字明确（未保存/暂存/失败/冲突/待核对/只读等），不依赖颜色；FX 线程无阻塞等待 | JavaFX UI 测试 + 真实工作台注册/冒烟 | P0 |
+| A-DD-T18 | A02（P0/P1 共用）、N06、N08；PI-05、07、33 | 合法 UTF-8（多段/中文/CRLF/LF/中文空格路径）、BOM、非法字节、GBK、空、仅 BOM/空白、超配置限额大文件；可控 `JobControl` | 非法/空/GBK 读取；合法/BOM 读并中途取消一次；正常读完；超限额文件读取 | 严格解码拒绝非法/GBK/截断；空/空白拒绝；失败不调用保存无残留；BOM 只去首个不入正文，其余段落/换行/空白保留；受控读取显式限额，超限 `FAILED/INVALID_ARGUMENT` 明确失败不截断；进度/取消正确；后台读取不阻塞 FX；中文空格路径正常 | 单元 `Utf8TxtReader` + 控制器 + TaskManager/项目/结构替身；真实 Core 验证导入（T01/J19）；大文件内存实测 V01 | P0 |
+| A-DD-T19 | A02 P0、A03；T01、N01、N06；PI-07、10、06、09 | 合法 UTF-8 多段中文；名称/备注；`StructureFlowDouble` 支持 saveNovel/新建绑定/重名/回滚/pending；`ProjectFlowDouble`（fixture 结构不可用） | 整篇单章预览，默认“第一章”可改；取消一次；确认导入（不填备注）；重名 CHECK；回滚；成功读回 | 预览保留段落换行只读、无 AI/外部调用；可改名；名称空本地阻止；取消无 saveNovel/无资产/章版/引用/待办；确认一次 `saveNovel`：`NovelEdit(base=null, source, chapters≥1)`，首章 `original.span=[0,len)`、local 稳定；OK Binding 原文+章绑定、`IMPORTED`、v1；CHECK 保留输入确认后新号+Evidence 成功；回滚无残留；`acknowledge` 终态落实后调用 | 单元/控制器+`StructureFlowDouble`/`ProjectFlowDouble`；真实 Core 验证整书原子事务/绑定/重名/回滚/pending（J19/J20/S06/T01） | P0 |
+| A-DD-T20 | A02 P1；A02-P1-01；PI-07、10 | UTF-8 BOM+空行+八类独立标题（第一章/第十二章 初遇/第123章/第十二回/序章/楔子/尾声/Chapter 01）及正文 | `ChapterSplitPlanner.plan`；控制器预览；核对 title/body/span | BOM 不入正文；八类标题按原序识别；标题行留 source；候选标题/正文/边界正确；span 首尾相接覆盖 `[0,len)` 无重叠遗漏；空行归属相邻章保留；确认前无 saveNovel/资产/引用；无外部调用 | 单元+控制器；真实 Core 读回验证 ChapterEdit.original（A02-P1 联测） | P1 |
+| A-DD-T21 | A02 P1；A02-P1-02；PI-07、10 | 句内“他读到第三章才睡着”、疑似独立标题、需改名/调整边界样本 | 运行分章；改名/取消为正文/普通行设为标题/移动边界；切回单章；确认 | 句内不拆；疑似标题可纠误/改名/合并/切分/调边界；调整后连续覆盖、不切 CRLF/代理对、不丢原文；只保存最终核准；切回单章恰一章/body=source/span 全覆盖；确认前无写；取消无残留 | 单元+控制器；真实 Core 读回最终章节 | P1 |
+| A-DD-T22 | A02 P1；A02-P1-03；PI-07、10 | 首标题前非空序言（多段/空行）、尾部未归属段、可选单独序言模式 | 预览默认首章含序言/尾部；切独立序言；核对 range/读回；确认后 chapters/detail 回读 | 默认序言入首章 body 含换行；独立序言章 span `[0,首标题起点)`、首章 span 从首标题行起；尾部归末章；每段仅一次；所有 span 连续覆盖；回读标题/正文/顺序一致；无 AI/外部 | 单元+控制器+`StructureFlowDouble`；真实 Core 回读 | P1 |
+| A-DD-T23 | A02 P1/P0；A02-P1-04；PI-07、10 | 无标题 TXT；规则异常样本；非法 UTF-8；标题后空正文 | 无标题分章；注入规则异常；非法 UTF-8 导入；空正文标题导入 | 无标题/失败回退单章默认“第一章”可改、`body=source` 无丢失；异常捕获回退不崩溃；非法 UTF-8 读取停止不可提交无残留；标题后空 body 允许 title 非空；预览可取消无写入 | 单元+控制器；真实 Core 验证单章导入 | P1 |
+| A-DD-T24 | A02 P1；A02-P1-05/06；T01、N01、N03；PI-07、09、10 | 两章以上 TXT；`StructureFlowDouble` 支持失败回滚/重开/绑定；真实 Core 后续复跑 | 调整后取消；确认成功；重开逐章核对；改一章+调序保存新版回读旧组合；首章写失败整单回滚 | 调整后取消无 saveNovel，原文/章节/版本/引用/待办不增；成功重开逐章一致；新原文版保留旧组合（旧顺序/正文可回读）；首章失败整单回滚无原文/章/绑定/成功回执/事件，本地完整调整保留；无恢复后重复创建 | 控制器+`StructureFlowDouble`；真实 Core 验证整书组合/回滚/进程恢复（J19/J20/T01） | P1 |
+| A-DD-T25 | A03；T01、T06、T17；PI-08、10、13、14、32 | 已有原文 V1（上/下章及正文），各章 Ref/local、M/B/C 初态；`StructureFlowDouble` 支持 N/M/B/C/冲突/未知；结构/草稿替身（fixture 草稿只支持文本 AssetEdit） | 打开加载；改名/改文/新增/删除确认/取消/移动；自动暂存；保存注入版本冲突/`NEW_ORDER`；恢复草稿；正常保存重开 | 列表按本地顺序、移动保持选中/取消恢复；正文随章、旧版不改；空标题定位；删除先确认；`NovelEdit(base=N, chapters=有序 local/B, removed=缺失旧成员, source=null)` 一次提交；冲突整单不写保留完整调整/草稿并展示 `Change(N,current)`/`Change(B,C)`；成功原文版+变化章版，未变章复用；重开仅恢复最近成功暂存、标未保存、版本/待办不增；保存后新输入保留 | 控制器+`StructureFlowDouble`+模块结构化草稿替身（不用 fixture 的文本草稿冒充整书草稿）；真实 Core 验证整书草稿/事务/版本（J19/J20/T01/T17） | P0 |
+| A-DD-T26 | A06、A08；T01、T07；PI-04、06、08、13、14、17 | 原文 V1（两章）/V2、两个同名角色 R1(2版)/R2、场景/道具、素材/画格；脚本用模块 `ScriptSaveFlowDouble`/真实 Core（fixture save 不支持 SCRIPT 的 SOURCE/角色引用与真实验环） | 选 V1 第二章来源（核对书版/章序）；原文升 V2 后重开；无效章节/整部来源；填剧情/动作/对白至少一项；添加 R1 历史版、R2 不用、改选/移除；按表 F05-2 添加 `MATERIAL→IMAGE/FRAME` 正反例；保存重名 CHECK、环/非法引用；另测 **T07 正反例**：甲 1 已引用分镜 1，分镜 1 回引甲 1 拒绝并展示闭环；分镜 2 无返回路径时允许借鉴甲 1 | 来源显示 V1+第二章且 `Link.input=章Ref,use=SOURCE,sourceNovel=V1,chapterIndex` 正确，原文升 V2 不改旧来源；无效章节本地阻止保留内容；名称空/三项全空阻止；引用仅用户选的 Ref/用途，合法历史允许，不自动带入 R2/不自动改旧引用；`MATERIAL` 仅 IMAGE/FRAME 且按 detail 校验，其他所有者/类型拒绝；重名确认后只增一版；跨项目/不存在/自引/环返回 FAILED 展示 `cycle`、无写入、内容保留；分镜 1 回引被拒、分镜 2 合法借鉴成功；不改原文 | 控制器+`ScriptSaveFlowDouble`/`StructureFlowDouble`+真实 Core 集成（T01/T07 联测）；不得以 fixture 较窄支持代替正式验环业务 | P0 |
+| A-DD-T27 | A07、A08；T15；PI-04、08、11、13、14 | 脚本 S 具体版、角色/场景/道具/图片/画格具体版；`StructureFlowDouble` 维护唯一 SHOTS 全序三格；分镜内容草稿/编排草稿替身 | 新建三格（不选脚本）填名称/描述/动作/对白（一格全空）；一格加对白/引用/脚本历史版；另一格尝试 `MATERIAL→IMAGE`（合法）与 `MATERIAL→CHARACTER`（拒绝）；移动选中格到首取消再确认；保存重开 | 空白格显示待补充非假内容；不选脚本仍可保存；TextContent desc/action/dialogue 正确；SCRIPT 最多一条指向具体版；其它引用按用途/类型/具体版/位置/备注正确；MATERIAL 仅 IMAGE/FRAME；移动保持选中/身份/正文/引用，取消恢复；保存后连续编号；`ShotOrder` 完整成员/base 正确；重开一致；不另存脚本顺序表 | 控制器+`StructureFlowDouble`+分镜草稿替身；真实 Core 验证分镜编排/引用/来源（T01/T15/J21/J22） | P0 |
+| A-DD-T28 | A07；T15、C09；PI-11、18 | 全序 [甲,乙,丙,丁]，仅甲/丙当前版 effective 有 `Use.SCRIPT→S`；`order.revision=R1`；结构替身支持 `NEW_ORDER`/`STRUCTURE_CONFLICT`/不增版 `correct` 推进 revision | 按 S 筛选；交换甲/丙或移动甲到命中末尾；取消再重做；提交 saveShots；另一次提交前经 correct/替身改乙脚本归属推进 revision 再提交旧序 | 命中槽位 `[0,2]`；置换后 `[丙,乙,甲,丁]`；乙/丁逐项不变；`ShotOrder(revision=R1, members完整, removed=[], filterScript=S)`，成员 base=匹配时当前 Ref，不夹带内容修改/新增/复制；OK 只更新顺序/revision，不增内容版；并发归属/NEW_ORDER 返回 CHECK/STRUCTURE_CONFLICT 整单不写、旧序不覆盖、保留本地新序/选中可取消/重读重应用；不增版 correct 也推进 revision 并失效旧匹配 | 单元 `ShotOrderPlanner`+控制器+`StructureFlowDouble`；真实 Core 验证筛选调序/结构冲突/验环/影响（T15/C09/J21/J22） | P0 |
+| A-DD-T29 | A07；T15、N02；PI-11、34 | 已筛选命中快照 R1/S；结构替身支持延迟详情/前后修订变化；EventBus 可发布相关事件 | 读取详情时第 2 次 order revision 变化；分别发 `ORDER_CHANGED/CURRENT_CHANGED/LINKS_CHANGED`；某详情读 FAILED；正常筛选 | 修订不一致/相关事件到达→丢弃旧匹配、generation++、提示重读、不用旧匹配提交；旧详情迟到不覆盖；读取失败筛选不可用原因+重试，不做部分置换；重读重算槽位；事件只刷新/不自动写，注销后无回调，旧会话事件丢弃 | 控制器+`EditorEventRouter`+结构/查询替身+fixture EventBus（事件订阅/去重可用） | P0 |
+| A-DD-T30 | A14（P1）、A13；T15、N01；PI-04、08、09、11 | 已有分镜 P1（正文/动作/对白/具体引用版）被旧画格引用；结构替身维护全序；保存替身可回滚/成功 | 选中 P1 复制，改副本名加在 P1 后；改副本对白/引用；不改原分镜；检查保存前身份/引用；保存回滚/成功；重开 | 副本仅有本地 `DraftId local`、base=null、copiedFrom=P1 当前 Ref，不冒用正式 ID；完整复制内容/引用版本，copiedFrom 不算制作引用；改副本不联动 P1；失败保留原稿/本地副本/修改；成功得新 AssetId/Ref、Binding.local 绑定并选中副本；原 P1/旧引用不变；重开独立沿用素材版；撤销重做复制不串稿 | 控制器+`StructureFlowDouble`+`EditUndoController`；真实 Core 验证复制身份/引用/版本（T15） | P1 |
+| A-DD-T31 | A14（P1）；T15、T01、N07；PI-11、18、08、09 | 已有分镜 P1（被引用）、P3（无引用）；全序 P1/P2/P3；`DependencyFlowDouble` 返回 Usage/FAILED/UNKNOWN；结构替身冲突 | 移除 P1：usage FAILED→UNKNOWN→Usage(u1,users)；用户取消再确认；检查本地移除/保存；保存前 usage 修订变化/结构冲突；成功保存重开 | 查询失败/UNKNOWN 停止移除不改编排不删；成功展示引用方/位置，取消不改；确认后 `Removal(P1,u1)` 只从本地当前编排移除；`ShotOrder` removed/usageRevision 正确；保存前修订变化→CHECK/STRUCTURE_CONFLICT 整单不写、本地保留、重查引用方再确认；成功旧画格仍可追溯 P1，只退出当前编排；无引用 P3 也能查零引用；失败保留原稿/待处理 | 控制器+`DependencyFlowDouble`+`StructureFlowDouble`；真实 Core 验证 usage/移除/影响/版本保护（T01/T15/PI-18 联测） | P1 |
+| A-DD-T32 | A13（P1）；T15、N07；PI-13、14、32 | 编辑会话含分镜/脚本/设定引用/未提交新章/新分镜；UndoStack；正式保存替身可成功并返回 Binding | 文本字段/引用/章序/分镜序/未提交增删复制；连续撤销重做；撤销后新编辑；正式保存后撤销；切换对象/关闭/重开；无操作调用；保存 8 新成员在 9 移除后撤销 | 撤销重做逐步恢复文本/字段/顺序/引用/未提交增删复制；撤销后新编辑清空 redo；不调用正式写、不改正式历史；每次撤销重做递增序号标未保存/安排草稿；正式保存后保留栈，撤销只产生较新序号草稿/未保存，不回滚正式版；保存后命令临时身份按 Binding.local 改绑正式身份，不能复活临时成员/绕过移除确认，无法映射命令裁剪提示；无可用时 enabled 不含 UNDO/REDO、execute STATE_CONFLICT；切换/关闭/重开清空栈；TextArea 快捷键由过滤器路由（UI 测试） | 单元 `UndoStack`+控制器+UI 冒烟；真实 Core 验证保存后正式身份改绑协作（J19/J21/T15） | P1 |
+| A-DD-T33 | A11、A12；T17、N03；PI-08、09、13、14、32 | 设定/脚本文本草稿可用 fixture；原文/章节/整书、分镜正文/编排、手修草稿用模块 `StructuredDraftDouble`（fixture `DraftService.put` 仅支持文本 AssetEdit）；`DraftService.put` HOLD 可用（文本）；草稿读取失败/空可控 | 编辑到第 8 次成功 put，再输入第 9 次不暂存，模拟异常退出/`reopen`；打开恢复；另测丢弃草稿/恢复时基准已变/读取失败；参数化设定/脚本/原文/章节/分镜/手修 | `reopen`（仅模拟换会话）后 `DraftService.read` 只恢复 seq8（不含未暂存 9），恢复标未保存；版本/引用/待办不增；确认保存才增版；丢弃后不变不再提示；基准变化先提示对照不自动覆盖；读取失败不阻塞正式版可重试；整书恢复按 N 还原 M、另查 C、不重写 B；分镜按编排/正文两类草稿分开恢复；手修无 prep 时先同稿 put 保护再保存 | fixture 文本草稿+`StructuredDraftDouble`；真实 Core 验证真实草稿下界/改绑/进程重开/事务（J08～J11/J19/J20/T17）；模拟 reopen 不证明真实进程恢复 | P0 |
+| A-DD-T34 | A12、A11；T17、T06；PI-08、09、13、14 | 文本设定/脚本保存基准 v1；**模块 `DelayedSaveDouble`/真实 Core 慢写** 延迟 `save` 响应（不用 fixture `save/HOLD` 误当延迟，夹具 HOLD 只挂通知）；fixture `DraftService.put HOLD` 用于在途/迟到暂存；整书/分镜用替身 | 第 8 次编辑点保存，延迟响应；等待期间输入第 9 次并快速重复点保存；放行响应 OK；再保存第 9 次；另测保存 8 前已有在途 seq9 put；保存 8 新成员在 9 中移除 | 冻结 seq8，重复点击复用同 OpId/future 无第二提交；9 保留标未保存；回执 8 OK 后只增一版 v2，**先改绑主稿/嵌套成员/版本/结构依据**再改绑 9 并暂存；不清空 9；已有在途 9 只在同稿 8 可证明时由 Core 改绑，否则冲突保留输入；同序异内容不覆盖；新成员被移除转正式待确认移除（分镜 usage 确认）；事件一次；重放原 Binding 不增版 | 模块 `DelayedSaveDouble`/`StructureFlowDouble`（文本也可用替身）；fixture 仅用于可支持的回执/暂存（不声称支持 `save/HOLD` 响应延迟）；真实 Core 验证保存/草稿交错/改绑/进程失败（J08～J11/J19/J20/T17） | P0 |
+| A-DD-T35 | A12、A04/A06/A07；T06；PI-06、08、09 | 已有资产 v1；由**第二次保存/真实 Core/模块替身**推进到 v2 或 linkRevision 变化（不用 fixture `NEW_BASE` 注入）；同名数据获 DUPLICATE；整书 N/M/B/C 冲突另用 T44/T45；`Workbench.confirm` 可控 | 旧基准提交设定/脚本/分镜保存；由第二次保存/替身返回版本冲突；展示差异后取消；确认重定基准；同名保存 CHECK、确认；内容变后确认；再测证据 token 再变；重载确认 | 版本冲突 CHECK 保留本地输入/草稿不覆盖 v2，显示 differences/当前稿；取消无写入；重定基准需用户确认、新 OpId、base/baseLinkRevision 更新为当前，保留本地内容提交 v3，v2 历史在；重名 CHECK 展示 matches，取消保留，确认（内容未变）新号+Evidence 只增一版；证据再变新 CHECK，旧 token 不绕过；普通冲突不能靠重名 Evidence 跳过；重载前确认放弃本地，取消保留；CHECK 不当 FAILED/不显示已保存 | 文本设定/脚本同名 CHECK+`ROLLBACK` 用 fixture；版本冲突由第二次保存或模块 `SaveFlowDouble`；整书/分镜冲突用 `StructureFlowDouble`/真实 Core；真实 Core 验证 Evidence/版本冲突/绑定（S06/J04～J05/J20） | P0 |
+| A-DD-T36 | A12、A09；T06、C01、N03；PI-09、14 | 已有文本资产 v1；fixture `save` 支持 `LOST_REPLY/ROLLBACK/CRASH_BEFORE_COMMIT`（不支持延迟响应）；`receipt` 支持 `NO_RECORD/READ_FAILURE`；模块 `DelayedSaveDouble` 用于非文本/内层 CHECK 等 | 保存 `LOST_REPLY`→UNKNOWN；重复经快捷键/直接调用/计划交接尝试保存；`receipt` 先 NO_RECORD 再 READ_FAILURE 再成功；`ROLLBACK`→FAILED；提交后丢回执重开/`reopen` 从 pending 找回；模块替身测内层 CHECK | `LOST_REPLY`→UNKNOWN 保留原 `OpKey`/未决 SaveAttempt/冻结快照/输入/草稿，所有保存入口阻断新号、不调用 Core；`NO_RECORD/READ_FAILURE` 保持待核对；恢复外层 OK 后内层 OK/CHECK/FAILED 分别落实并 `acknowledge`；内层 CHECK 恢复冲突/重确认界面；`ROLLBACK` 确定 FAILED 无新版本，同号重放/改内容异号按契约；重开 pending 按原号查回不重复；真实进程恢复另用真实 Core 集成 | fixture（文本 save `LOST_REPLY/ROLLBACK/CRASH_BEFORE_COMMIT`、receipt 注入、pending/ack）；模块 `DelayedSaveDouble` 测内层 CHECK/入口拦截；真实 Core 验证进程恢复/事务/回执持久化（J03～J11/J20/T06/T17） | P0 |
+| A-DD-T37 | A11、A12；T17；PI-13、14、32 | 文本设定/脚本草稿；fixture `DraftService.put HOLD`；可控调度器交错 put；整书/分镜/手修草稿用模块 `StructuredDraftDouble` | 发 seq8 put 挂起；随后发 seq9/正式保存/明确放弃；先 deliver 晚的 seq8；关闭/切换后旧 put 迟到；放弃后旧 put 迟到；core 已改绑同序稿/同序异内容测试 | 晚到/较早序 put 不覆盖较新/不把 dirty 置 false/不复活已放弃稿；界面状态按最高成功序号/实际内容判断；放弃后新编辑不被旧 consent 清除；跨会话/关闭后回调丢弃；正式保存不被迟到 put 改回旧基准；Core 已改绑同序稿仅在内容/基准/编辑关系一致时复用，同序异内容不覆盖；同稿同序同内容幂等；无重复版/成功事件 | fixture `DraftService.put HOLD`（文本 AssetEdit 支持）；模块 `StructuredDraftDouble` 测 Novel/Shot/FRAME 草稿；真实 Core 验证草稿下界/改绑/迟到（J08～J11/J19/J20/T17） | P0 |
+| A-DD-T38 | A11、A12、A01；T17、T18；PI-32、02、09、14 | 编辑对象未保存修改；`Workbench.confirm` 可控；保存失败/UNKNOWN 可注入（文本 LOST_REPLY/替身）；项目切换用ProjectFlowDouble | 关闭/切换触发 requestLeave：取消；保存（失败、成功有新输入、成功无新输入）；放弃（取消二次确认、确认后新输入到）；UNKNOWN/计划反馈未决时关闭；重开恢复草稿 | 取消不改内容仍打开；失败/CHECK/UNKNOWN 留编辑保留输入；保存成功仍有新输入再次询问不静默关闭；放弃必须二次确认，`discardConfirmed` 按 LeaveConsent 次序 `discard`，同意后新编辑拒绝丢弃保留新内容/草稿；UNKNOWN/核对未完不关闭，显示核对；恢复仍标未保存；关闭幂等不触发保存；项目失败保留原状态；A 不重复导航 | 控制器+草稿/项目替身+Workbench 假+fixture 文本回执注入；真实 Core/app 验证交接/离开/未知拦截（J18/T17/T18） | P0 |
+| A-DD-T39 | A12、A11、A09；C01、T17、T03；PI-09、14、01 | 文本新稿/已有资产保存、批量导入可用 fixture；整书/分镜/手修用模块替身/真实 Core；创建用 ProjectFlowDouble；`reopen` 仅模拟换会话 | 各类未交付 PendingOperation（提交前崩溃/回执丢失/未 acknowledge）；reopen 新 Session；按 `submitted.draft`（编辑）/`asset`/`batch`/`resource`（导入）定位；receipt 原键；acknowledge；查无记录/失败；创建核对 `Optional.empty()` | pending 定位信息足够路由，不另建恢复清单；IMPORT_IMAGE 按操作键/批次/资源，不依赖 submitted.draft；编辑按 draft/asset；CREATE_PROJECT 只 creation + Optional.empty，经 recent/open 取真实项目；receipt 只原键，终态落实一次后按状态 acknowledge；无记录/失败保持待核对不重提；重复 acknowledge 同值幂等/不符 STATE_CONFLICT 不改回执；不新增版本/任务/草稿/重复事件；真实进程恢复/事务另用真实 Core 集成 | fixture（文本保存/导入 pending/ack，模拟 reopen）；模块替身（整书/分镜/手修/创建）；真实 Core 进程重开/事务/创建索引/恢复（J01～J11/S06/J19/J20） | P0 |
+| A-DD-T40 | A01、A10、A11；T18、N02；PI-02、34、32 | 同项目/跨项目会话；fixture EventBus 支持发布/去重/会话过滤；可控延迟回调 | 订阅当前会话主题后切换/重开同项目（新 SessionId）发布旧事件；旧查询/保存/预览迟到；重放同事件 id/收到自己操作事件；关闭标签再发事件 | 旧 Session 事件/回调拒绝丢弃不改变新项目/标签；同项目 id 不同 SessionId 也丢弃；同事件 id 不重复业务动作/不触发写；自身事件只刷新展示不重发命令；订阅关闭后无更新/幂等；订阅失败不阻塞打开/不重试写；查询/保存/导入结果复核 Query.request/generation/存活 | 控制器+`EditorEventRouter`+fixture EventBus/查询；真实 app UI 验证迟到切换/漏发重读（J18/J24） | P0 |
+| A-DD-T41 | A01、A04～A10（UI 基础）；PI-32、N07、N08；任务书 §7.1 | JavaFX 21 显示环境；`AssetEditorModule`+测试 Workbench（真实 FxWorkbench 或记录型假） | 启动注册贡献：key 唯一、views 恰 PROJECTS/LIBRARY/EDIT；打开项目/资料库/新建设定/原文预览 Location；切换标签/工具面板；关闭；保存/撤销快捷键/离开三选一/计划阻断横幅 | 注册一次成功重复 key 失败不部分安装；无自建 Stage/全局菜单；导航可见/目的地符合；标签激活/失活保留编辑/草稿，工具面板按 supports 创建/关闭；保存/撤销菜单来自 enabled 且执行前复核；首存后 EditTab 更新 Location 从 Binding.local/saved.asset；关闭幂等释放订阅/预览句柄/定时器不触发保存；状态文字明确不靠颜色；计划失效保存禁用/阻断且可显式退出；FX 无阻塞/解码 | JavaFX UI 测试+真实工作台注册/冒烟；无显示环境按 V-A06 记录，不虚报 | P0 |
+| A-DD-T42 | A12、A11、A03（计划步骤交互）；PI-21、08、09、32；A-D02 | `Location.plan/step`、精确目标；`PlanFlowDouble` 支持 `get` 返回 READY/RUNNING/失效/目标不符/修订过期、`feedback` STARTED OK/FAILED/UNKNOWN、保存带 `Write.step` 可模拟；真实 UpdatePlanService 后续复跑 | 打开计划步骤（仅定位）；直接尝试保存（READY 未 STARTED）；目标失效/计划读取失败；点击开始成功并复验；STARTED 响应丢失（UNKNOWN）后重试/从 pending/receipt 核对；STARTED 失败/计划过期；正常编辑保存带 step；显式退出上下文后普通保存 | 打开只定位不发 STARTED；未开始/失效/目标不符/反馈在途/反馈未知时 `canSave=false`，所有保存入口阻断、**Core 普通保存调用为 0**，不静默转普通编辑；开始成功复验原稿/前置后才允许；STARTED UNKNOWN 只按原反馈 OpKey 核对，不重发；失败/过期显示并阻断，可重读或明确退出；ACTIVE 保存 `Write.step=UUID`；退出后普通保存不带 step 且原计划不动；普通编辑无 plan/step 不受影响 | 控制器+`PlanFlowDouble`+`DelayedSaveDouble`（反馈/保存未知延迟）；真实 UpdatePlanService/app 计划视图联调（J15/J18/§5.3/J06） | P0 |
+| A-DD-T43 | A12、A11（计划保存失败/未知）；PI-21、08、09、14；A-D02 | 计划步骤 ACTIVE，手修/脚本/分镜手稿草稿有效并受保护；`PlanFlowDouble` 支持保存 FAILED/UNKNOWN、`feedback READY_TO_ACCEPT` OK/UNKNOWN/失败、计划修订/前置/资源复验；真实 UpdatePlanService 后续复跑 | 计划内正式保存确定 FAILED 且手稿有效；保存结果 UNKNOWN 后只查原键（成功/失败/仍未知）；保存已提交重放；READY_TO_ACCEPT 反馈响应丢失/失败；复验后重存原手稿；`SAVED` 只核实原成功回执键；手稿失效/步骤目标失效时不发 READY_TO_ACCEPT | 确定保存失败且手稿/保护有效：先落实失败/acknowledge，复验计划/步骤/目标/前置/资源后用新 OpId 反馈 `READY_TO_ACCEPT`；OK 后步骤 `AWAITING_ACCEPTANCE`，允许重存原手稿并带 step，不重发推理；反馈 UNKNOWN 只查原反馈键、不重发/不伪报失败；保存 UNKNOWN 先查原保存键，已提交按 OK 落实并 DONE，确定失败才走 READY_TO_ACCEPT，仍未知保持待核对，不新号/不重做；`SAVED` 只核实原成功回执键不重复推进；复验失败显示原因阻断 | 控制器+`PlanFlowDouble`+模块保存替身；真实 UpdatePlanService/计划状态机/事务联调（J15/J18/U09～U12/T10） | P0 |
+| A-DD-T44 | A03、A06；T01、J19、N01/N03；PI-08、10、13、14、16、18、19 | 书 1 `[上1,下1]`、书 2 `[上1,下2]`，下章当前 2；两个脚本分别引用整书 V2 与单章下 2（J19 初态）；`StructureFlowDouble` 支持版本/绑定/组合/影响记录；真实 Core 后续 | 切回书 1；仅调序保存→书 3；独立只切下章到 1 再恢复下 2（由核心视图/替身，A 不直接改）；从书 2 恢复书 1；另从历史书 1 继续未先对照直接提交 | 书 1 为当前时仅调序得到书 3 `[下1,上1]`，下章当前仍 2（只增书版不增章版）；独立切章：书 3 仍用下 2，切章只增章版/切书只增书号；恢复书 1 只新增书版复用章版、不重建章节；旧版仍被实际引用时在用；从历史整书继续未对照/未切回重读则 `CHECK Change(N,current)` 整单不写、本地保留；整书脚本与单章脚本影响分别可查 | 控制器+`StructureFlowDouble`+模块草稿替身；真实 Core 验证 J19 整书/章版/切换/恢复/影响/在用；A 不实现 Core 版本切换/恢复/影响算法 | P0 |
+| A-DD-T45 | A03、A09；T01、J20、N01/N03；PI-08、10、13、16、19 | 书 3 `[下1,上1]`、下章当前 2，保留整书草稿；用户改下 1、增末章、确认移除上章；结构替身支持冲突/回滚/绑定/草稿；真实 Core 后续 | 改下 1 后提交保存；核对 `Change(B,C)` 冲突；选择保留 M/对照后采用 C/明确重定 B=C 再改文字提交；新增末章/移除上章核对；分支：仅选下 2 / 漏确认移除集合 / 预计算后另切下章 / 写组合前中断；重开草稿按 N 还原 M/另查 C | 未改且 B=M 复用 M；改下 1（B=下1,C=下2）整单 CHECK `Change(B,C)` 附下1/下2与完整章序/正文/草稿保留；明确重定 B=C 后保留新文字成功得下3和书4 `[下3,上1]`；上章仅退出新组合，资产仍启用/在用/指针不动；仅选下2不增章版；漏确认/预计算后另切/中断整单回滚，无本次新增资产/指针变化/成功回执/成功事件，已独立切章保留；新章为独立启用资产 v1，旧章不得空 B 冒充；草稿恢复不重写 B、不静默跟随 C | 控制器+`StructureFlowDouble`+模块结构化草稿替身；真实 Core 验证 J20 整书检查/冲突/章版/回滚/草稿恢复/中断；不能用替身证明真实事务/恢复 | P0 |
 
-### 2.3 必验场景与需求覆盖核对
+### 2.3 必验场景、评审项与需求覆盖核对
 
-| 任务书/SRS 必验项 | 覆盖用例 | 说明 |
+| 来源 | 覆盖用例 | 说明 |
 | --- | --- | --- |
-| T18 关联：切换项目失败保留原项目；资产检索与批量导入部分成功/大量不阻塞；过期查询不覆盖新结果 | A-DD-T01～T05、T09～T11、T17、T40 | 含目标加载失败、同名项目、迟到查询、批量部分失败/取消/大量数据 |
-| T01 关联：单章导入、整书编辑、脚本与分镜精确引用；分章六类（A02-P1-01～06） | A-DD-T18～T29 | 单章 P0 与 P1 分章共用 `saveNovel`；脚本/分镜具体 Ref/章节出处 |
-| T06、T17 关联：正式保存成功/冲突/回执未知、暂存恢复、保存后又编辑；离开取消保持内容；迟到旧稿不覆盖/复活 | A-DD-T03、T25、T26、T33～T38 | CHECK/UNKNOWN/晚到 put/离开保护覆盖 |
-| T02、T12 关联：同图不同准备分别取消/保存；外部手修原稿冲突、损坏图/不可读图，不破坏原稿和共享资源 | A-DD-T07、T08、T12～T16 | 含准备号独立/共享资源保护/手修冲突/坏图/UNKNOWN |
-| T15 关联：全局甲乙丙丁仅甲丙命中→调换后丙乙甲丁；结构冲突；P1 复制、移除及撤销重做 | A-DD-T28、T29、T30、T31、T32 | 含不增版 `correct` 并发归属、引用查询失败停止移除 |
-| A01～A10、A11～A14 全覆盖 | 见 §2.1/§2.2 | A13/A14 只在 P1 用例 A-DD-T30～T32 |
-| N01～N12 中适用项 | 见 §2.4 | 未实测均标“待验证” |
+| T18 关联：切换失败保留原项目；检索与批量部分成功/大量不阻塞；过期查询不覆盖 | A-DD-T01～T05、T09～T11、T17、T40 | 目标失败/同名项目/迟到查询/批量部分失败/取消/预算/句柄 |
+| T01 关联：单章导入、整书编辑、脚本/分镜精确引用；A02-P1 六类 | A-DD-T18～T29、T44、T45 | 单章/分章共用 `saveNovel`；N/M/B/C；具体 Ref/章节出处 |
+| T06、T17 关联：正式保存成功/冲突/未知；暂存恢复/保存后又编辑；离开取消；迟到旧稿 | A-DD-T03、T25、T26、T33～T39、T42、T43 | 未决入口拦截、内层 CHECK、改绑次序、同序异内容、计划失效 |
+| T02、T12 关联：同图不同准备取消/保存；手修冲突/坏图/不可读不破坏原稿共享资源 | A-DD-T07、T08、T12～T16 | 准备/草稿保护、release、冲突/预算/未知 |
+| T15 关联：甲乙丙丁仅甲丙命中→丙乙甲丁；结构冲突；P1 复制/移除/撤销重做 | A-DD-T28、T29、T30、T31、T32 | 不增版 correct、usage 失败停止、正式身份改绑 |
+| A-DD-T07/A08 引用正反例（T07） | A-DD-T26、T27 | 甲1引用分镜1→分镜1回引甲1拒并闭环；分镜2无环允许借鉴；`MATERIAL→IMAGE/FRAME` 条件 |
+| J19/J20（组长 v0.2 章版基准） | A-DD-T44、T45、T25、T33 | 书/章组合、独立切章、冲突重定基准、移除/回滚/草稿恢复 |
+| A-D02 计划失效/保存/反馈（A-DD-T42/T43） | A-DD-T42、T43、T35、T36 | 目标失效/STARTED 丢失/保存失败/未知/正常完成；失效普通保存调用 0 |
+| A-DD-T01～A14 全覆盖 | §2.1/§2.2 | A13/A14 仅 P1 用例 T30～T32；A02 分章 P1 T20～T24 |
+| N01～N12 适用项 | §2.4 | 未运行均标“待验证/待联测” |
 
 ### 2.4 非功能要求（N01～N12）测试/验证分配
 
 | 编号 | A 是否适用 | 对应测试/验证 | 当前状态 |
 | --- | --- | --- | --- |
-| N01 完整保存 | 适用 | A-DD-T09、T13～T16、T24、T25、T33～T36、T39；注入回滚/丢回执/中断 | 待实现、待验证（未运行） |
-| N02 项目隔离 | 适用 | A-DD-T01～T03、T40；双同名项目/旧会话迟到/不可写目录 | 待实现、待验证（部分项目服务需替身/真实 Core） |
-| N03 恢复编辑 | 适用 | A-DD-T33、T34、T37、T39；`reopen` + 草稿/pending | 待实现、待验证 |
-| N04 离线操作 | 适用 | 全部 A 用例零外部调用断言；断网/无服务配置下完成后端循环（不含 B） | 待实现、待验证（真实 Core 联调待做） |
-| N05 外发保护 | A 仅间接（不接触凭据/不外发） | 代码审查 + 确认 A 不注入 CredentialStore、不写日志正文/密钥；错误脱敏用例 T02/T40 | 待验证（A 无真实凭据测试） |
-| N06 文件处理 | 适用 | A-DD-T08、T09、T15、T18、T23；非法 UTF-8/伪图/截断/脚本字样作纯文本 | 待实现、待验证 |
-| N07 可理解性 | 适用 | A-DD-T03、T06、T07、T31、T38、T41；文字状态/可取消/隐藏颜色 | 待验证（UI 执行） |
-| N08 界面响应 | 适用 | A-DD-T09、T10、T18、T41；后台任务/取消/进度/不阻塞 FX；实测首次反馈/完成时间 | 待验证（需原型测量参数） |
-| N09 容量边界 | 适用 | A-DD-T04、T09～T11、T17；扩大样本/空间不足/中断/缓存上限 | 待验证（需确定代表性规模） |
+| N01 完整保存 | 适用 | A-DD-T09、T13～T16、T24、T25、T33～T36、T39、T42～T45；注入回滚/丢回执/中断 | 待实现、待验证（真实 Core 事务/恢复另测） |
+| N02 项目隔离 | 适用 | A-DD-T01～T03、T40；双同名项目/旧会话迟到/不可写目录/交接失败 | 待实现、待验证 |
+| N03 恢复编辑 | 适用 | A-DD-T33、T34、T37、T39、T44、T45；草稿/pending/真实 Core 重开 | 待实现、待验证（模拟 reopen 不证明真实进程恢复） |
+| N04 离线操作 | 适用 | 全部 A 用例零外部调用断言；断网/无服务配置 A 侧链路 | 待实现、待验证（真实 Core 联调待做） |
+| N05 外发保护 | A 间接（不接触凭据/不外发） | 代码审查 + A 不注入 CredentialStore/不写日志正文密钥；错误脱敏 T02/T40 | 待验证（A 无真实凭据测试） |
+| N06 文件处理 | 适用 | A-DD-T08、T09、T15、T18、T23；非法 UTF-8/伪图/截断/脚本字样纯文本/超限不截断 | 待实现、待验证 |
+| N07 可理解性 | 适用 | A-DD-T03、T06、T07、T31、T38、T41、T42；文字状态/可取消/隐藏颜色 | 待验证（UI 执行） |
+| N08 界面响应 | 适用 | A-DD-T09、T10、T18、T41；后台任务/取消/进度/不阻塞 FX/心跳；实测 | 待验证（需 DecodeBudget/容量实测） |
+| N09 容量边界 | 适用 | A-DD-T04、T09～T11、T17、J23/J24 关联；扩大样本/空间不足/中断/缓存上限 | 待验证（代表性规模待实测） |
 | N10 兼容性 | 适用 | A-DD-T09、T18、T25；中文/空格路径、换行保留 | 待验证（双平台联测待做） |
-| N11 记录核对 | 适用 | A-DD-T15、T16、T36、T39；原操作回执/版本/交付核对，不虚填 | 待验证 |
-| N12 失败诊断 | A 适用部分（Core 错误/无真实服务） | A-DD-T02、T15、T35、T36；错误码/诊断号/安全原因/失败分类，不误报已保存 | 待验证；T16 真实服务由 B/组长 |
+| N11 记录核对 | 适用 | A-DD-T15、T16、T36、T39、T42、T43；原操作回执/版本/交付/步骤核对 | 待验证 |
+| N12 失败诊断 | A 适用部分（Core 错误/无真实服务） | A-DD-T02、T15、T35、T36、T42、T43；错误码/诊断号/安全原因/不虚报；T16 真实服务由 B/组长 | 待验证 |
+
+### 2.5 关键用例子场景与分层矩阵（A-D07）
+
+> 下表把评审点名的用例按子场景拆到可执行层。每层均须按表中前置/断言执行；只有真实 Core 集成层能证明真实恢复/事务/验环/影响，不能由模拟 `reopen` 或自建替身替代。UI/平台验收须在真实 JavaFX/目标平台完成，未执行如实标注。
+
+| 用例 | 公共夹具可直接覆盖（前置/断言） | A 控制器替身（前置/断言） | 真实 Core 集成（前置/断言） | 系统/UI/平台验收 |
+| --- | --- | --- | --- | --- |
+| T06 / T13～T16 | T06 设定文本同名（已有同名数据触发 CHECK）、`ROLLBACK`、重放、旧基准冲突（先另一次保存推进当前再提交）；T13～T16 夹具 **不支持 FRAME save**，仅资源 `prepare/acquire/release` 与坏图可测 | `SaveFlowDouble`/`ImageSaveFlowDouble` 捕获 Write/AssetEdit，模拟 CHECK/version/linkRevision/changed=false/UNKNOWN/ROLLBACK/延迟响应；断言输入/准备/草稿/重定基准/无新号/acknowledge | 真实 Core 验证 FRAME 手修来源/无变化/changed=false、版本冲突重定基准、未知回执持久化/恢复/准备锁定/资源保护（J08～J12/T02/T06/T12） | UI 提示/冲突面板/准备释放/离开保护；Windows/macOS 中文路径与资源可读 |
+| T26 | 仅可测文本脚本保存/回滚/丢回执；**不支持 SOURCE/角色引用/真实验环** | `ScriptSaveFlowDouble` 按表 F05-2 校验 `SOURCE/SCRIPT/CHARACTER/SCENE/PROP/MATERIAL→IMAGE/FRAME` 参数、正反例与闭环展示 | 真实 Core 验证 SOURCE 书版/章序、合法历史版、MATERIAL 类型/可读、T07 甲1↔分镜1 闭环拒绝/分镜2 允许、跨项目/非法引用（C05～C07/T01/T07） | 来源/引用选择器、错误/差异/闭环展示、计划步骤上下文 |
+| T33～T34 | 文本设定/脚本草稿 `put`（含 HOLD 延迟）、文本 `save` `LOST_REPLY/ROLLBACK/CRASH_BEFORE_COMMIT`、`DraftService.list/read/discard`；**不支持 NovelEdit/ShotOrder/FRAME 草稿与 save/HOLD 响应延迟** | `StructuredDraftDouble`/`DelayedSaveDouble` 模拟整书/分镜/手修草稿、延迟保存、保存 8/输入 9、同序冲突、新成员移除、撤销身份改绑 | 真实 Core 验证真实进程中断、草稿下界/改绑、同序异内容拒绝、事务提交与通知、保存 8/9 交错（J08～J11/J19/J20/T17） | UI 暂存/恢复/冲突/离开保护/计划阻断；平台重开 |
+| T35 | 文本同名 CHECK（同名数据）、`ROLLBACK`、重放；**无 DUPLICATE/NEW_BASE 注入** | `SaveFlowDouble` 模拟 VERSION_CONFLICT/STRUCTURE_CONFLICT/CHECK Evidence 变化、重定基准/重载确认；断言语义分支 | 真实 Core 验证 Evidence 绑定/版本差异/普通冲突不可用重名令牌绕过/版本历史保留（S06/J04/J05/J20） | 冲突浮层/对照/取消/重载确认；可理解性 |
+| T36 | 文本 `LOST_REPLY/ROLLBACK/CRASH_BEFORE_COMMIT`、`receipt NO_RECORD/READ_FAILURE`、`pending/acknowledge`、模拟 `reopen`；**无内层 CHECK/延迟响应注入** | `DelayedSaveDouble` 模拟内层 CHECK/UNKNOWN、所有入口阻断、ack 失败不改回执 | 真实 Core 验证受理/提交/回执持久化、跨进程恢复、UNKNOWN 不重提、内层 CHECK 恢复、acknowledge 作用域（J03～J11/C01/T06/T17） | UI 待核对/核对入口/禁止新提交；平台重开 |
+| T37 | 文本 `DraftService.put HOLD`、迟到/放弃后旧 put、同稿同序幂等 | `StructuredDraftDouble` 模拟整书/分镜/手修草稿、同序异内容、Core 已改绑同序稿复用核对 | 真实 Core 验证草稿下界、改绑比较内容/基准/编辑关系、迟到/放弃不复活（J08～J11/J19/J20/T17） | UI 暂存状态/不倒退/不覆盖新输入 |
+| T38～T39 | 文本草稿/回执/导入 pending/ack、模拟 reopen；**create/open 不支持** | `ProjectFlowDouble` 创建/交接/UNKNOWN；`StructuredDraftDouble` 整书/分镜/手修未交付；断言无恢复清单、按原键/状态确认、创建 `Optional.empty()` | 真实 Core/app 验证进程恢复、创建索引/creation、真实 pending 路由、交接失败回滚、交付确认、事务（J01～J11/J18/J22/T17/T18） | 工作台离开/切换/恢复/关闭/键盘与焦点，Windows/macOS 重开 |
+| T42～T43 | 无计划/结构夹具（`UpdatePlanService` 不可用） | `PlanFlowDouble` 覆盖失效/READY/STARTED 未知/失败/READY_TO_ACCEPT/保存 step/显式退出；断言失效普通保存调用 0 | 真实 UpdatePlanService/Core 验证步骤迁移、STARTED/READY_TO_ACCEPT/Write.step 同事务 DONE、反馈未知/保存未知核对、计划修订冲突（J15/J18/U09～U12/T10） | 计划页定位/计划横幅/阻断/退出确认；UI 不自动重发 |
+| T44～T45（J19/J20） | 无结构夹具，无法直接验证整书组合/章版 | `StructureFlowDouble`+`StructuredDraftDouble` 覆盖 N/M/B/C/独立切章/冲突/移除/回滚/草稿恢复 | 真实 Core 验证 J19/J20：组合锁定 M vs 章当前 C、纯调序/切章/恢复/改章/新增/移除、冲突整单、回滚与草稿基准（J19/J20/T01/T13） | A 侧 M/B/C 文字展示与冲突面板；真实页面/引用影响由全组系统验收 |
 
 ---
 
@@ -146,109 +178,144 @@
 
 | 编号 | 事项 | 样例/规模 | 验证方法 | 通过条件 | 失败处置 |
 | --- | --- | --- | --- | --- | --- |
-| A-DD-V01 | 严格 UTF-8 流式读取/大文件内存与取消 | 合法/非法/GBK/空/BOM；小样（KB）及大样（多 MB，含 CRLF/长行/中文/emoji）；路径含中文空格 | 单元测 `Utf8TxtReader` 全分支；大文件在 `TaskManager` 后台运行记录内存/耗时/取消响应；核对 BOM/换行/字符数 | 非法/空拒绝；合法原文逐字符一致（除首个 BOM）；取消/进度生效；内存有界 | 调大缓冲/分块、修正取消检查点；仍失败降低支持规模并报告组长/需求 |
-| A-DD-V02 | 离线分章规则/区间/边界/性能 | 八类标题、句内干扰、序言/尾部、空行、超长行、代理对、无标题/规则异常注入、长文本 | `ChapterSplitPlanner` 单测六类分支 + 属性测试（区间连续覆盖、不切 CRLF/代理对、不丢字符，随机文本）；大文本记录耗时 | 所有样本符合 §3.2.6；区间覆盖证明通过；无 AI/外部调用；长文本可接受 | 修正规则/边界算法；规则异常始终回退单章不丢文；性能不足改分块/优化正则 |
-| A-DD-V03 | 图片批量导入/准备释放/句柄与内存 | 合法 PNG/JPEG、伪图/截断/空、改名格式、同图两次准备、大图、多文件批（逐步扩大） | 资源替身计数 `prepare/acquire/release/holds`；导入接口测试；内存/响应测量；取消/失败注入 | 成功项独立保留、失败项不影响；准备/句柄无泄漏；取消停止未提交项；不阻塞 FX | 降低并发/分页/缩略图上限；资源服务异常反馈组长；不虚报成功/百分比 |
-| A-DD-V04 | 预览加载/缓存/迟到丢弃 | 同项目多图、不同尺寸/损坏图、快速切换、关闭标签 | 资源替身打开/关闭计数、可控延迟；UI 手工/自动测试 | 只显示当前选择；关闭/切换后所有句柄释放；失败占位可重试；缓存不遮蔽缺图/不超上限 | 调小缓存/取消并发；回退为按需不缓存 |
-| A-DD-V05 | 自动暂存间隔/保存交错时序（T17） | 连续输入、停顿、慢 put、保存期间输入、旧 put 迟到、放弃后迟到 | 可控 `UiScheduler` 时钟 + fixture `HOLD`；记录耗时/序号/状态；真实 Core 后再跑 | 最近成功完整稿可恢复；不增版；保存后新输入保留/改绑正确；旧稿不覆盖/不复活；阈值满足目标 | 调整防抖/最大间隔与暂停策略；保存期间暂停新 put；与 Core 核对绑定/冲突语义；不牺牲不丢输入 |
-| A-DD-V06 | Core 真实语义联调（草稿/结构/pending/资源） | §11.1 标准夹具 + 真实 Core 项目库；含 `ShotOrder` 草稿、章节组合绑定、未知恢复、同图准备 | 用 A-DD-Txx 参数化到真实 Core；对照 Fake 与真实结果；记录环境/数据 | 契约行为与设计一致；pending/receipt/ack、草稿改绑、结构冲突、资源保护全部可断言 | 若 Core 语义/契约待确认（C-A01～C-A07），记录复现步骤交组长评审，调整 A 内部实现，不私改契约 |
-| A-DD-V07 | JavaFX 无头/显示环境 UI 可测性 | 注册/路由/关键控件/快捷键/离开确认 | 本地显示环境跑 UI 冒烟；CI 评估 headless JavaFX/虚拟显示；控制器测试不依赖 UI | UI 用例可通过或有明确记录的环境限制；无 FX 阻塞 | 若 CI 无法运行 UI，将控制器测试作为主门禁并保留手工/本地 UI 证据，不虚报通过 |
-| A-DD-V08 | 中文/空格路径与平台兼容性 | 中文及空格路径导入 TXT/图片、重开、预览 | 本地/目标平台手工+自动测试；路径仅作 `Path` | 路径可读写、原文/图像按内容可用 | 路径相关失败交 Core/平台层处理；A 不自行拼路径/绕过授权 |
-| A-DD-V09 | 计划步骤可选交接（如组长要求） | `Location.plan/step`、`UpdatePlanService.get/feedback` 替身/真实 | 验证普通编辑不受影响；步骤上下文有效/失效/计划版本变化/`Write.step` 传递/不重复反馈 | 步骤上下文不误用、不推进其他步骤；结果与 Core 一致 | 若组长确定由工作台统一反馈，A 仅保留 `Write.step` 并删减反馈调用 |
+| A-DD-V01 | 严格 UTF-8 受控读取/原文限额/内存与取消 | 合法/非法/GBK/空/BOM；小样（KB）及大样（多 MB/超配置限额，含 CRLF/长行/中文/emoji、中文空格路径） | 单元测 `Utf8TxtReader`/limits；大文件及超限在 `TaskManager` 后台运行记录堆/耗时/取消响应；核对 BOM/换行/字符数 | 非法/空拒绝；合法逐字符一致（除首 BOM）；超 `maxSourceBytes/maxSourceChars` 明确 `FAILED/INVALID_ARGUMENT`、不截断；取消/进度生效；内存受控有实测数据 | 调 buffer/上限/取消检查点；仍失败记录支持规模并报告组长/需求；不得用截断或静默降级，不虚报实测 |
+| A-DD-V02 | 离线分章规则/区间/边界/性能 | 八类标题、句内干扰、序言/尾部、空行、超长行、代理对、无标题/规则异常注入、长文本 | `ChapterSplitPlanner` 六类分支+属性测试（区间连续覆盖、不切 CRLF/代理对、不丢字符，随机文本）；大文本耗时 | 所有样本符合 §3.2.6/评审 C-A04；区间覆盖证明通过；无 AI/外部；长文本可接受 | 修正规则/边界；异常始终回退单章不丢文；性能不足分块/优化正则 |
+| A-DD-V03 | 图片批量导入/准备释放/句柄/预算错误呈现 | 合法/伪图/截断/空/改名/同图两次/多文件批；预算失败用资源替身与真实 Core J23/J24 样例 | 资源替身计 prepare/acquire/release/holds；导入接口测试；取消/失败注入；真实 Core 联测 `INVALID_ARGUMENT`/`RESOURCE_BUSY` 项 | 成功项独立保留、失败项不影响；准备/句柄无泄漏；取消停止未提交；预算失败不登记损坏/不改 Access、保留输入可重试；不阻塞 FX | 降低并发/分页/缩略图上限；预算语义交 Core/组长；不虚报成功/百分比 |
+| A-DD-V04 | 预览加载/缓存/句柄/DecodeBudget/J23/J24 对齐 | 同项目多图、不同尺寸/损坏图、大图超限（零宽/超长边/像素越界/乘加溢出/截断头/单图估算超总额/恰好达标）、并发两项合计超额、快速切换/关闭/取消/异常 | 资源/任务替身打开/关闭/额度计数；可控延迟；真实 Core J23/J24：低预算 B + 可控解码闩锁、导入/预览/复核并发、取消/异常/重复关句柄、释放后重试、FX 心跳 | 只当前选择更新；句柄/流在完成/异常/取消/迟到后台关闭并归还额度，峰值预留不超 B；超限 `INVALID_ARGUMENT`（解码 0 次、无准备/版本/回执），并发不足 `RESOURCE_BUSY` 可重试且不登记 BROKEN；FX 不阻塞、迟到回填 0 次；失效/换项目清缓存；缓存不遮蔽缺图/不超 64 MiB 初限 | 调小并发/缓存/预览请求；预算问题由 Core/app 校准；A 侧显示临时忙/超限原因并保留成功项/输入；不能降级成缓存或忽略限额 |
+| A-DD-V05 | 自动暂存间隔/保存交错时序（T17） | 连续输入、停顿、慢 put、保存期间输入、旧 put 迟到、放弃后迟到、计划上下文 | 可控 `UiScheduler` 时钟 + `DraftService.put HOLD`（文本）/`StructuredDraftDouble`/`DelayedSaveDouble`；真实 Core 再跑 J08～J11/J19/J20 | 最近成功完整稿可恢复；不增版；保存后新输入先改绑再暂存；同序异内容不覆盖；新成员移除按正式身份确认；旧稿不覆盖/不复活；阈值满足实测目标 | 调整防抖/最大间隔/暂停策略；保存期间暂停新 put；真实 Core 核对绑定/冲突；不牺牲不丢输入 |
+| A-DD-V06 | Core 真实语义联调（草稿/结构/pending/资源/章版/计划） | 组长标准夹具 + 真实 Core/临时项目库；J19～J24、T01/T02/T06/T12/T15/T17/T18 的 A 部分；整书 N/M/B/C、双类分镜草稿、未知恢复、同图准备、DecodeBudget、计划步骤 | 用 A-DD-Txx 参数化/替换替身到真实 Core；对照替身与真实结果；记录环境/输入/步骤/证据 | 真实语义与设计一致：N/M/B/C/独立切章、草稿改绑、pending/receipt/ack、结构/引用冲突、资源保护、计划反馈/Write.step、预算限额与恢复全部可断言 | 记录复现步骤交组长评审；按已定规则调整 A 内部实现，不私改冻结契约；真实进程恢复/事务/验环/影响不得用替身结论替代 |
+| A-DD-V07 | JavaFX 无头/显示环境 UI 可测性 | 注册/路由/关键控件/快捷键/离开三选一/计划阻断/保存菜单状态/FX 心跳 | 本地显示环境跑 UI 冒烟；CI 评估 headless JavaFX/虚拟显示；控制器测试不依赖 UI；记录环境 | UI 用例可通过或有明确记录的环境限制；无 FX 阻塞/无后台解码；迟到回填 0；不虚报通过 | CI 无法跑 UI 时控制器测试为主门禁并保留本地/手工证据；记录待补 |
+| A-DD-V08 | 中文/空格路径与平台兼容性 | 中文及空格路径导入 TXT/图片、重开、预览；长文 TextArea | 目标平台手工+自动测试；路径仅作 `Path`；长文实测 | 路径可读写、原文/图像按内容可用；长文输入响应可接受 | 路径失败交 Core/平台层处理；A 不自行拼路径/绕过授权；长文性能问题记录并降级/报告组长 |
+| A-DD-V09 | 计划步骤交接（A-D02，必做） | `Location.plan/step`、`UpdatePlanService.get/feedback`、`READY/RUNNING/AWAITING_ACCEPTANCE/BLOCKED/DONE`、目标/修订失效、STARTED/READY_TO_ACCEPT 响应丢失 | `PlanFlowDouble` + 真实 UpdatePlanService；A-DD-T42/T43；覆盖目标失效、STARTED 丢失、保存失败/未知、正常完成、反馈未知、显式退出 | 失效普通保存调用 0；打开不发 STARTED；STARTED 前/在途/未知阻断；成功保存带 `Write.step` 由 Core 同事务 DONE；`SAVED` 只核实；保存失败且手稿有效复验后 READY_TO_ACCEPT；任何未知只查原键不重发；显式退出才普通保存 | 先按组长/契约修 A 交互与状态机；反馈/计划语义交组长真实 Core 确认；不用静默转普通编辑或伪报失败降级 |
+| A-DD-V10 | 整书 N/M/B/C 与 J19/J20 | 书 1/书 2/书 3、独立切章/恢复、改章/新增/移除/冲突/回滚/草稿恢复 | `StructureFlowDouble` + 真实 Core；A-DD-T44/T45/T25/T33 | 组合锁定 M 与章当前 C 分离；纯调序只增书版；改章 B≠C CHECK Change(B,C)；移除不动章资产/指针；冲突整单不写保持完整调整；草稿不静默跟随 C | 内部实现按组长 v0.2 §3.1.6 调整；真实 Core 联调缺陷记录/修复；不改冻结契约 |
 
 **风险与降级**：
 
 | 风险 | 影响 | 预防/验证 | 降级/处置 |
 | --- | --- | --- | --- |
-| 公共 `test-support` 结构/项目/依赖替身尚未实现 | A 无法仅靠 fixture 覆盖 F05 主流程 | 在 `asset-editor` 测试源集维护符合契约的模块测试替身，接口不降级；请求组长扩展公共 fixture | 先用模块替身推进 A 单测/控制器测试；真实 Core 就绪后必须重跑真实集成，不用替身结果冒充验收 |
-| Core 对 `ShotOrder` 草稿/绑定、`list(null)`、ack 责任未明确 | 影响保存/恢复实现 | 列入 `detailed-design.md` §5 C-A01/A02/A05，联调前确认 | 按 Core 实际契约语义在内部协调层适配；若需改公共签名由组长评审，不改冻结契约 |
-| JavaFX 长篇 `TextArea`/大量列表性能 | 长文编辑卡顿/内存高 | V01/V04/V07 实测；虚拟化列表、按需加载、单活预览、后台读取 | 限制缓存/缩略图并发/预览尺寸；长文分块展示（仍需编辑能力时用 TextArea 并记录性能）；风险回报组长 |
-| 自动暂存/保存交错竞态 | 新输入丢失或旧稿覆盖 | V05/T33/T34/T37 注入交错；DraftCoordinator 序号与暂停策略 | 不把保存回执当清空依据；保存期间暂停新 put；冲突保留输入，交 Core 回执核对 |
-| preview 句柄/准备泄漏误删 | 资源占用/共享资源破坏 | T10/T12/T17 计数断言；资源替身打开/释放跟踪 | 严格 try-with-resources/幂等 close/不释放 UNKNOWN 准备；异常时报告 Core 不强行清理 |
-| 真实双平台/GUI 测试环境不可用 | UI/兼容性结果不能实测 | 先控制器测试 + 本地 UI 冒烟；记录环境 | 未实测项明确标注“待验证”，不虚报，列入集成待办 |
+| 公共 `test-support` 结构/项目/依赖/计划/整书草稿替身尚未实现、文本夹具有限 | A 无法仅靠 fixture 覆盖 F05 主流程/真实恢复 | 模块测试源集维护契约一致替身，接口不降级；真实 Core 就绪后必须重跑；请求组长扩展公共夹具 | 先用模块替身推进 A 控制器测试；真实 Core 结果单独记录，不用替身/模拟 reopen 冒充验收 |
+| 真实 Core `ShotOrder`/整书草稿/计划/预算语义实现差异 | 影响保存/恢复/交接 | 按组长 v0.2 与 §5.1 已确定语义实现；D3 起分批真实联调（J19～J24、J15/J18） | 记录复现/证据交组长评审，调整 A 内部实现，不改冻结签名；不把未联调写为通过 |
+| JavaFX 长篇 `TextArea`/大量列表/图片内存 | 卡顿/内存高/超限失败 | V01/V04/V07/V08 实测；虚拟化、按需、后台解码、限额 | 限制缓存/并发/预览尺寸/原文限额；超限明确失败不截断；长文性能问题记录并回报组长 |
+| 自动暂存/保存交错竞态 | 新输入丢失/旧稿覆盖/正式身份错位 | V05/T33～T39 注入；先改绑再暂存；同序异内容拒绝；未决全入口拦截 | 不把回执当清空依据；保存期间暂停新 put；冲突保留输入交 Core 核对；撤销不复活临时成员 |
+| 计划步骤失效/反馈丢失/错误转普通保存 | 正式保存绕过步骤导致后继不推进 | V09/T42/T43；`canSave` 统一入口；未知只核对原键 | 失效阻断 Core 调用为零；只有显式退出才普通保存；反馈/保存未知保留原键，不重发/不伪报 |
+| preview/准备句柄泄漏、误删共享资源/误报损坏 | 资源破坏/占用 | T10/T12/T17/T08 计数断言；后台解码后关闭并还额度；预算失败不登记 BROKEN | 幂等 close/try-with-resources；不释放 UNKNOWN 保护；异常报告 Core 不强行清理；恢复后重试 |
+| 真实双平台/GUI/DecodeBudget 环境不可用 | 交付物未实测项 | 先控制器测试+本地 UI 冒烟；D1 起安排测试/联调；记录环境 | 未实测项明确标“待验证/待联调”，不虚报；列为集成/交付缺口由组长协调 |
 
 ---
 
 ## 4. 开发任务及优先顺序
 
-### 4.1 实现顺序（先 P0 主链路，再异常/P1，再集成）
+### 4.1 实现顺序与分批联调（每天可验收）
 
 ```mermaid
 flowchart LR
-    W01["A-DD-W01 工程骨架/装配/UI 贡献"] --> W02["A-DD-W02 项目入口与资产查询"]
-    W02 --> W03["A-DD-W03 设定与参考图"]
-    W02 --> W05["A-DD-W05 批量导入/手修/预览"]
-    W03 --> W05
-    W01 --> W06["A-DD-W06 TXT 读取 + 单章/分章算法"]
-    W06 --> W07["A-DD-W07 原文/章节编辑"]
-    W07 --> W08["A-DD-W08 脚本编辑"]
-    W07 --> W09["A-DD-W09 分镜编辑/筛选调序"]
-    W08 --> W09
-    W02 --> W04["A-DD-W04 DraftCoordinator/SaveCoordinator"]
+    W01["D1: W01 骨架/装配/贡献"] --> W02["D1-D2: W02 项目入口与资产查询"]
+    W02 --> W03["D2-D3: W03 设定/参考图/预览"]
+    W02 --> W04["D2-D3: W04 Draft/Save 状态机"]
     W04 --> W03
-    W04 --> W05
-    W04 --> W07
+    W01 --> W06A["D3: W06A TXT 读取/单章 P0"]
+    W04 --> W05["D3-D4: W05 批量导入/手修/资源保护"]
+    W03 --> W05
+    W06A --> W07["D4-D5: W07 整书章节 N/M/B/C"]
+    W05 --> W07
+    W07 --> W08["D5: W08 脚本编辑/精确引用"]
+    W08 --> W09["D5-D6: W09 分镜编辑/筛选调序/双类草稿"]
     W04 --> W09
-    W05 --> W10["A-DD-W10 离开保护/pending/事件/线程"]
-    W07 --> W10
-    W09 --> W10
-    W10 --> W11["A-DD-W11 P1 撤销/重做/复制/移除"]
-    W10 --> W12["A-DD-W12 模块测试替身/单元/控制器/UI 测试"]
-    W12 --> W13["A-DD-W13 真实 Core/app 联调与缺陷修复"]
+    W09 --> W10["D6: W10 计划交接/离开保护/pending/事件"]
+    W10 --> W11["D10 条件: W11 P1 撤销/复制/移除"]
+    W07 --> W06B["D10 条件: W06B P1 自动分章"]
+    W12A["D1-D9 穿插: W12A P0 测试"] -.-> W02
+    W12A -.-> W05
+    W12A -.-> W09
+    W10 --> W13A["D3/D5/D6/D8-D9: W13A 真实 Core/app 分批联调"]
+    W13A --> W13B["D10-D11: W13B 回归/平台/交付"]
+    W11 -.-> W13B
+    W06B -.-> W13B
+    W12B["D10: W12B P1 测试"] --> W13B
 ```
 
-> 依赖不是“全部串行”：W01 后 W02/W06 可并行；W04（草稿/保存基础）应尽早与 W02/W03 并行验证，因为 F04/F05 都依赖它；P1 任务 W11 必须在 F05 P0 主链路与 W10 离开/草稿保护稳定后开始，不得挤占 P0；W13 联调与文档同步在实现后执行。
+> 依赖与并行：W01 后 W02/W06A 可并行；W04（草稿/保存基础）尽早与 W02/W03 并行；W06A 单章 P0 在 D3 必须可提供正式原文/章节资产供 Core 联调；W05 手修/资源保护在 D3～D4 提供正式画格；W07～W09 在 D4～D6；W10 在 D6 完成计划交接/离开/事件；**P1（W06B/W11/W12B）只在 D7 P0 功能目标验收有充分保障后安排（必要时移至 D10 或经组长协调裁剪并留痕），不得挤占 P0**。每天预留返工/集成余量，不能压低 P0 估算或删减 P0 验收。
 
-### 4.2 开发任务表
+### 4.2 开发任务表（按评审 A-D08 重算）
 
-| 任务编号 | 实现内容 | 所属功能/需求 | 主要类或产物 | 依赖 | 预计用时 | 可验收结果 |
-| --- | --- | --- | --- | --- | --- | --- |
-| A-DD-W01 | 建立 `asset-editor` 包骨架、`EditorServices`/`AssetEditorModule`/`EditorContributions`；贡献导航/工具面板/`EditorTabProvider`；`UiScheduler`/`RequestToken`；不添加第二窗口/全局状态 | 基础；PI-32；A01、A10 | `editor.app`、`editor.ui.contribution`、`editor.runtime.UiScheduler/JavaFxScheduler/RequestToken` | 父工程/`core-api`/`ui-common` 可用 | 4 h | `AssetEditorModule` 可装配注册 A 的 PROJECTS/LIBRARY/EDIT 视图与两项导航/工具面板；重复 key 失败；无未授权依赖；编译/注册冒烟通过（待实现执行） |
-| A-DD-W02 | `ProjectEntryController`/`ProjectListPane`/`CreateProjectPane`：项目 recent/create/open/UNKNOWN 核对；`AssetSearchModel`/`AssetBrowserController`/`AssetDetailPane`：条件、分页、空/失败/迟到/generation；详情/版本/预览入口 | F04 A01、A10；PI-01～04、09、32、34 | `ProjectEntryController`、`AssetSearchModel`、`AssetBrowserController`、`AssetListState/DetailState`、`ProjectListPane`、`AssetBrowserPane`、`AssetDetailPane` | W01；公共接口替身/项目服务接入 | 8 h | 通过 A-DD-T01～T05、T40 的控制器逻辑（用替身）；资料库可分类检索/翻页/详情/版本，迟到丢弃、失败保留旧页（待测） |
-| A-DD-W03 | `SettingsEditorController`/`ReferencePickerController`/`PreviewLoader`：设定字段、名称校验、参考图选具体版/等比例预览/解除可取消/重名 CHECK/保存 | F04 A04、A05、A08 准备；PI-04～06、08、13、14 | `SettingsEditorController`、`SettingsEditState`、`ReferenceSlot`、`ReferencePickerController`、`PreviewLoader`、`SettingsEditorPane`、`ReferencePickerPane` | W02、W04（保存/草稿基础） | 8 h | A-DD-T06～T08、T17 通过；设定可新建/修订同名确认、参考图关联/改选/解除与预览失败占位，保存失败保留输入（待测） |
-| A-DD-W04 | `DraftCoordinator`/`DraftState`/`SaveCoordinator`/`SaveAttempt`/`PendingCheck`：DraftId/编辑序号/自动暂存防抖/恢复/保存四态/CHECK 确认/UNKNOWN 核对/绑定改绑/确认交付；`EditCodec` 抽象 | 共享；F04/F05 A11、A12；PI-08、09、13、14、32 | `DraftCoordinator`、`DraftState`、`SaveCoordinator`、`SaveAttempt`、`PendingCheck`、`EditCodec`、`PendingRecoveryCoordinator` | W01；Core 草稿/保存接口可用 | 12 h | 通过 A-DD-T33～T39、T37/T38 核心状态机；T17 暂存/恢复/新输入保留、回执未知原号核对、旧 put 不覆盖/复活（待测） |
-| A-DD-W05 | `ImageImportController`/`ImageImportPane`/`HandEditController`/`HandEditPane`：批量模式/逐项 prepare/格式确认/独立操作/结果四态/取消剩余/准备释放/pending 恢复；手修目标基准/可选引用/无变化/冲突/UNKNOWN/准备保护 | F04 A09；PI-05、07～09、12、13、33 | `ImageImportController`、`ImportBatchState/ImportItemState`、`HandEditController`、`HandEditState`、`ImageImportPane`、`HandEditPane`、`EditorJobTracker` | W03、W04 | 12 h | A-DD-T09～T16 通过（替身/fixture）；部分成功/取消/格式差异/手修冲突/未知/孤儿准备保护符合契约；界面逐项可见（待测） |
-| A-DD-W06 | `Utf8TxtReader`/`ChapterSplitPlanner`/`TxtImportController`：严格 UTF-8 流式读取、BOM、进度/取消、单章 P0 导入预览；P1 独立标题行规则/span/序言/未归属/纠误调整/回退单章/取消无残留 | F05 A02（P0/P1）；PI-05、07、10、33 | `Utf8TxtReader`、`ChapterSplitPlanner`、`SplitProposal/TitleMatch`、`TxtImportController`、`NovelImportPane` | W01；W04（保存） | 8 h | 单元 + A-DD-T18～T24 通过；六类分章分支、非法 UTF-8/空文件、取消无写入、规范区间全覆盖（待测） |
-| A-DD-W07 | `NovelEditorController`/`NovelEditorPane`：加载原文/章节、章节增删改名调序校对与确认移除、`NovelEdit` 构建/保存/冲突/绑定改绑（首导切换后续编辑） | F05 A03；PI-08、10、13、14、32 | `NovelEditorController`、`NovelEditState`、`ChapterDraft`、`NovelEditorPane` | W04、W06 | 8 h | A-DD-T25、T33～T35（Novel 部分）通过；整书一次提交、章序/正文正确、冲突保留完整调整、旧版可查（待测） |
-| A-DD-W08 | `ScriptEditorController`/`ScriptEditorPane`：脚本字段、原文具体版/章节选择、引用选择/备注/改选移除、校验、保存与草稿 | F05 A06、A08；PI-04、06、08、13、14、17 | `ScriptEditorController`、`ScriptEditState`、`ScriptEditorPane`、`SourceSelection` | W03、W04 | 5 h | A-DD-T26、T33～T35（Script 部分）通过；来源旧版保持、引用具体版、非法章节/空内容阻止、环/跨项目错误展示（待测） |
-| A-DD-W09 | `ShotEditorController`/`ShotFilterMatcher`/`ShotOrderPlanner`/`ShotEditorPane`：全序读取/选中/正文与引用/可选脚本；筛选读取/命中槽位置换/提交/冲突/迟到；`ShotOrder` 草稿与保存；基础复制/移除 P1 拆到 W11 但 P0 编排先完成 | F05 A07、A08；PI-04、08、11、13、14、34 | `ShotEditorController`、`ShotEditState/ShotOrderSnapshot/ShotFilterMatch`、`ShotFilterMatcher`、`ShotOrderPlanner`、`ShotEditorPane` | W04、W08；结构/查询替身 | 10 h | A-DD-T27～T29、T33～T35（Shot 部分）通过；示例 [丙,乙,甲,丁] 正确、非命中位不动、结构冲突保留本地/不写（待测） |
-| A-DD-W10 | `PendingRecoveryCoordinator`/`EditorEventRouter`/`LeaveCoordinator`/离开三选一/会话切换清理/事件按需重读与注销/线程与迟到丢弃整合；`PlanStepHandoff` 可选基础 | 共享；A01、A10、A11、A12；PI-02、09、14、32、34 | `PendingRecoveryCoordinator`、`EditorEventRouter`、`LeaveConsent`、`EditorDialogs`、各 Tab `requestLeave/discardConfirmed/close/activate/deactivate`、`PlanStepHandoff` | W02～W09 主链路 | 8 h | A-DD-T38～T41、T03/T37 通过；离开/恢复/事件/旧会话隔离/计划步骤上下文符合设计；无自建主窗口/全局菜单（待测） |
-| A-DD-W11 | P1 A13 撤销/重做 + A14 复制与安全移除：`EditUndoController`/`UndoStack`/`UndoCommand`、`ShotCopyRemoveController`、`DependencyService.usage` 确认流、引用方展示、移除冲突重查；撤销命令覆盖文本字段/顺序/引用/未提交增删复制，设定字段与参考图选择复用同一命令栈 | F05 A13、A14；F04 设定字段/参考图；PI-18、11、08、09、13 | `EditUndoController`、`UndoStack/UndoCommand`、`ShotCopyRemoveController`、对应 UI 动作/确认面板 | W07、W09、W10；P1 排期确认 | 8 h | A-DD-T30～T32 通过；复制独立身份/引用副本不串稿，移除前 usage 查询失败停止/确认只移出编排、历史保留；撤销重做仅本地草稿（待测） |
-| A-DD-W12 | 测试替身与测试实现：`asset-editor/src/test` 的 `UiScheduler` 假、`ProjectFlowDouble`/`StructureFlowDouble`/`DependencyFlowDouble`/`PlanFlowDouble`、夹具数据（TXT/图片）、单元与控制器/UI 冒烟测试；记录实测/未测/环境 | 全部需求及 N01～N12；A-DD-T01～T41 | 测试源集与 JUnit 测试套件、测试数据目录、测试报告（如实记录） | W01～W10；部分 W11 | 10 h | 所有 P0 单元/控制器用例可运行并按预期断言；真实 Core 未接入项明确标待验证；不修改公共 `test-support`；不虚报通过 |
-| A-DD-W13 | 真实 Core/app 联调、T 场景验证、缺陷修复与文档同步（对 `detailed-design.md`/`verification-and-plan.md` 更新实现变化/实测结果） | 全部 A 需求；T01/T02/T06/T12/T15/T17/T18 的 A 部分；§5 C-A 关闭 | 集成测试记录、缺陷修订、设计文档更新、PR 说明 | W12；Core/app 可用；组长评审 | 10 h | 真实 Core 下 P0 主链路与关键异常/恢复用例通过或有明确未实测记录；待确认项关闭/留痕；设计/测试文档同步；不修改冻结公共契约 |
+| 任务编号 | 实现内容 | 所属功能/需求 | 主要类或产物 | 依赖 | 预计用时 | 类别 | 计划日与可验收成果 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A-DD-W01 | `asset-editor` 包骨架、`EditorServices`/`AssetEditorModule`/`EditorContributions`、导航/工具面板/`EditorTabProvider`、`UiScheduler`/`RequestToken`；不添加第二窗口/全局状态 | 基础；PI-32；A01、A10 | `editor.app`、`editor.ui.contribution`、`editor.runtime` | 父工程/`core-api`/`ui-common` | 4 h | P0 实现 | D1：模块可编译/注册 A 的 PROJECTS/LIBRARY/EDIT 与导航/面板；重复 key 失败；无越权依赖 |
+| A-DD-W02 | `ProjectEntryController`/项目列表/新建/打开/UNKNOWN核对；`AssetSearchModel`/`AssetBrowserController` 查询、分页、详情/版本/迟到；项目交接按 app 协调 | F04 A01、A10；PI-01～04、09、32、34 | `ProjectEntryController`、`AssetSearchModel`、`AssetBrowserController`、相关 Pane/State | W01 | 8 h | P0 实现 | D1～D2：A-DD-T01～T05、T40 控制器用例通过（替身；真实 Core 联调见 W13A）；资料库检索/分页/详情可用，失败保留旧页、迟到丢弃 |
+| A-DD-W03 | `SettingsEditorController`/`ReferencePickerController`/`PreviewLoader`：设定字段、同名/保存、精确 Ref `detail` 取图、参考图关联/解除/预览、句柄/缓存/DecodeBudget 错误呈现 | F04 A04、A05、A08 准备；PI-04～06、08、13、14、05 | `SettingsEditorController`、`ReferencePickerController`、`PreviewLoader`、`SettingsEditorPane`、`ReferencePickerPane` | W02、W04 | 8 h | P0 实现 | D2～D3：**D2 设定首存最小链路可用**；A-DD-T06～T08、T17 控制器用例通过；准备/释放/句柄可观测 |
+| A-DD-W04 | `DraftCoordinator`/`DraftState`/`SaveCoordinator`/`SaveAttempt`/`PendingCheck`/`EditCodec`：DraftId/序号/自动暂存/恢复/四态/未决全入口拦截/外层内层 Lookup/CHECK/确认交付/先改绑再暂存/同序异内容/新成员待移除/撤销身份改绑接口 | 共享；F04/F05 A11、A12；PI-08、09、13、14、32 | `DraftCoordinator`、`SaveCoordinator`、`PendingRecoveryCoordinator`、`EditCodec` | W01 | 12 h | P0 实现 | D2～D3：**T17 文本/替身核心状态机通过**（T33～T39 逐步）；未决后新入口返回原 PENDING/Core 调用 0；同序异内容不覆盖 |
+| A-DD-W05 | `ImageImportController`/`HandEditController`/`EditorJobTracker`：批量模式逐项准备/格式确认/独立 Write(无 DraftMark)/取消/准备释放/预算失败；手修目标基准/可选引用/格式差异/暂存释放/无准备保存/冲突/未知 | F04 A09；PI-05、07～09、12、13、33 | `ImageImportController`、`HandEditController`、`ImportBatchState`、`HandEditState`、`ImageImportPane`、`HandEditPane` | W03、W04 | 12 h | P0 实现 | D3～D4：批量导入与手修最小正式链路可用（A 侧正式资产）；A-DD-T09～T16 控制器用例通过（资源/保存替身）；准备/占用释放无泄漏 |
+| A-DD-W06A | `Utf8TxtReader` 受控读取/限额/取消、单章 P0 预览与提交（`saveNovel` 首导）、`TxtImportController`/`NovelImportPane` P0 部分 | F05 A02 P0；PI-05、07、10、33 | `Utf8TxtReader`、`TextReadLimits`、`TxtImportController`、`NovelImportPane` | W01、W04 | 5 h | P0 实现 | D3：单章导入/取消/非法 UTF-8/超限不截断（A-DD-T18、T19、T23 相关）控制器用例通过；提供正式原文/章节资产给 W13A |
+| A-DD-W06B | 离线识别独立标题、`ChapterSplitPlanner`/span/序言/未归属/纠误调整/回退单章 P1 预览整合 | F05 A02 条内 P1；PI-07、10 | `ChapterSplitPlanner`、`SplitProposal/TitleMatch`、`NovelImportPane` P1 | W06A | 3 h | P1 实现 | D10 条件：A-DD-T20～T24 P1 单测/控制器通过；六类分支/区间覆盖；P0 未稳则顺延并报风险 |
+| A-DD-W07 | `NovelEditorController`/`NovelEditorPane`：加载 N/M/B/C、章节增删改名调序校对、移除仅退出组合、构建 `NovelEdit`、保存/冲突 `Change(N,current)`/`Change(B,C)`/重定基准/首导绑定改绑/整书草稿恢复 | F05 A03；PI-08、10、13、14、32 | `NovelEditorController`、`NovelEditState`、`ChapterDraft`、`NovelEditorPane` | W04、W06A | 8 h | P0 实现 | D4～D5：A-DD-T25、T44、T45 控制器用例通过（结构/草稿替身）；整书一次提交、纯调序只增书版、冲突保留完整调整、旧版可查 |
+| A-DD-W08 | `ScriptEditorController`/`ScriptEditorPane`：脚本字段、来源书版/章序、引用用途表（含 MATERIAL→IMAGE/FRAME）、校验、保存/草稿/撤销接口 | F05 A06、A08；PI-04、06、08、13、14、17 | `ScriptEditorController`、`ScriptEditState`、`ScriptEditorPane` | W03、W04 | 5 h | P0 实现 | D5：A-DD-T26（脚本部分）控制器用例通过；来源旧版保持、引用具体版/用途正确、非法章节/空内容/类型不符阻止 |
+| A-DD-W09 | `ShotEditorController`/`ShotFilterMatcher`/`ShotOrderPlanner`/`ShotEditorPane`：全序/选中/正文与引用、双类草稿（已有正文 `AssetEdit` 草稿、编排 `ShotOrder` 草稿）、筛选命中槽位/结构冲突/迟到、`ShotOrder` 提交 | F05 A07、A08；PI-04、08、11、13、14、34 | `ShotEditorController`、`ShotFilterMatcher`、`ShotOrderPlanner`、`ShotEditState/ShotOrderSnapshot`、`ShotEditorPane` | W04、W08 | 10 h | P0 实现 | D5～D6：A-DD-T27～T29 控制器用例通过；[丙,乙,甲,丁] 正确、非命中位不动、结构冲突保留本地/不写、双类草稿分开恢复/合并保存 |
+| A-DD-W10 | `PlanStepHandoff`（A-D02 完整：定位/STARTED/失效阻断/READY_TO_ACCEPT/未知核对/Write.step）、`LeaveCoordinator` 离开三选一、`EditorEventRouter`、`PendingRecoveryCoordinator`、会话切换/迟到丢弃整合；各 Tab 生命周期 | 共享；A01、A10、A11、A12；PI-02、09、14、21、32、34 | `PlanStepHandoff`、`LeaveConsent`、`EditorEventRouter`、`PendingRecoveryCoordinator`、各 Tab lifecycle | W02～W09 | 8 h | P0 实现 | D6：A-DD-T38～T43、T03/T37 控制器用例通过；计划失效普通保存调用 0；离开/恢复/事件/旧会话/计划上下文符合设计；无自建主窗口/全局菜单 |
+| A-DD-W11 | P1 A13 撤销/重做 + A14 复制/安全移除：`EditUndoController`/`UndoStack`/`UndoCommand`、`ShotCopyRemoveController`、`DependencyService.usage` 确认流/引用方展示/移除冲突重查、保存后正式身份改绑/不复活临时成员 | F05 A13、A14；F04 设定字段/参考图；PI-18、11、08、09、13 | `EditUndoController`、`UndoStack/UndoCommand`、`ShotCopyRemoveController`、UI 动作/确认面板 | W07、W09、W10；P0 充分保障后 D10 | 8 h | P1 实现 | D10 条件：A-DD-T30～T32 通过；复制独立身份/引用副本不串稿；移除查询失败停止/确认只移出编排/历史保留；撤销只改本地草稿 |
+| A-DD-W12A | P0 测试与替身：模块 `ProjectFlowDouble`/`StructureFlowDouble`/`DependencyFlowDouble`/`PlanFlowDouble`/`ImageSaveFlowDouble`/`DelayedSaveDouble`/`StructuredDraftDouble`/`UiScheduler` 假；单元/控制器/组件测试随功能从 D1 穿插编写与回归；记录实测/未测/环境 | 全部 P0 需求；A-DD-T01～T19、T25～T39、T41～T45 | `asset-editor/src/test` 测试替身/数据/套件/测试报告 | 随 W01 起，D1～D9 持续 | 8 h | P0 测试 | D1 起逐项随功能提交；D7 P0 目标验收前所有 P0 单元/控制器用例有预期断言结果；不修改公共 `test-support`；真实 Core 未接入项明确标待联调 |
+| A-DD-W12B | P1 测试：分章六例/属性测试、撤销重做/复制/移除 P1 用例、模块替身补齐 | F05 A02 P1、A13/A14；A-DD-T20～T24、T30～T32 | JUnit P1 套件/测试数据 | W06B、W11；P0 稳定 | 2 h | P1 测试 | D10 条件：P1 用例可运行并按设计断言；P0 未稳则顺延并留痕，不挤占 P0 |
+| A-DD-W13A | 真实 Core/app 分批联调：D3 单章/手修/设置链路；D5 整书/脚本/分镜；D6 计划/离开/切换；D8～D9 J19～J24、异常恢复与缺陷修复；记录证据/缺口 | 全部 A P0；J19～J24、T01/T02/T06/T12/T15/T17/T18 的 A 部分 | 真实 Core/app 集成记录、缺陷单、修复提交 | W12A；Core/app 接口可用；组长安排 | 6 h | 联调 | D3/D5/D6/D8～D9 分批接入，不等到最后：每批按对应用例真实断言；未具备条件/未授权项列阻塞/待验证；缺陷修复 |
+| A-DD-W13B | D10～D11 完整回归、真实平台/窗口验证、性能/内存/资源限额初测（配合 J23/J24、Q08 等）、缺陷回归、文档同步与交付清单 | 全部 A；N01～N12 适用项；平台/容量 | 回归报告、平台证据、缺陷关闭记录、设计/测试文档同步 | W13A、W12A/B | 4 h | 回归/交付 | D10～D11：P0 回归与双平台/容量实测结果有记录；未实测项如实列明；P1 仅在 P0 达标后验证；交付物/操作边界可追溯 |
 
-**工时汇总**：P0 主链路 W01～W10、W12 约 85 h；P1 W11 约 8 h；联调 W13 约 10 h；合计约 103 h（可按实际并行/复用组件调整，不将工时当验收标准）。先交付 P0 最小完整主链路：项目入口→资产浏览→设定/参考图→批量导入/手修→TXT 单章/整书→脚本→分镜→草稿/正式保存/恢复/离开保护；P1 在 P0 可用后追加。
+**工时汇总（按任务明细相加）**
 
-### 4.3 里程碑（建议，实际节点由组长通知）
-
-| 建议日期 | 里程碑 | 产物/完成标准 |
+| 类别 | 任务 | 合计 |
 | --- | --- | --- |
-| 12 月 24 日 | 详细设计初稿提交/首轮评审 | 本目录两份 Markdown；待确认项交组长；未运行项如实标注 |
-| 12 月 25 日 | 进入正式编码；P0 骨架与共享草稿/保存基础 | W01、W04 及 W02/W06 并行推进；能编译/注册 |
-| 12 月 26～30 日 | P0 资产管理 + 原文/章节 + 脚本 | W02～W07 主体；F04 与 A02/A03 控制器用例通过（替身/fixture） |
-| 12 月 31 日～1 月 3 日 | P0 分镜/筛选、手修/批量完善、离开/重读 | W05、W09、W10；T01/T02/T12/T17/T18 相关控制器场景设计执行 |
-| 1 月 4～5 日 | P1 撤销重做/复制/移除与模块测试补齐 | W11、W12；P1 不挤占 P0；测试报告如实记录 |
-| 1 月 6～7 日 | 真实 Core/app 联调、缺陷修复、文档同步 | W13；P0 主链路/异常链路联测；待确认/风险关闭或留痕；PR 更新实测状态 |
+| P0 实现 | W01 4h + W02 8h + W03 8h + W04 12h + W05 12h + W06A 5h + W07 8h + W08 5h + W09 10h + W10 8h | **80 h** |
+| P1 实现 | W06B 3h + W11 8h | **11 h** |
+| 测试（P0 + P1） | W12A 8h（P0）+ W12B 2h（P1） | **10 h**（P0 8h + P1 2h） |
+| 联调与回归/交付 | W13A 6h（分批联调）+ W13B 4h（回归/平台/交付） | **10 h** |
+| **总计** | 80 + 11 + 10 + 10 | **111 h** |
 
-> 里程碑为设计建议，不表示已经完成或测试通过；实际节点与范围裁剪以组长通知和评审记录为准。P2 不列入本计划，不提前实现。
+> 说明：P0 实现 80 h、P1 实现 11 h、测试 10 h（含 P1 测试 2h）、联调/回归 10h，逐项相加与总计一致；W06 已拆为 P0 单章读取/导入 5h 与 P1 离线分章 3h，原 8h 未少算。估算为计划投入，不构成交付承诺；D2/D4/D7 按实际耗时与失败数重估；跨平台/DecodeBudget/真实恢复不确定性高，优先保障 P0 主链与安全，若节点不足按组长规则列风险而不是压低估算或删减 P0。
+
+### 4.3 11 天里程碑（按组长计划 §9.1 对齐）
+
+| 天（建议） | 里程碑/目标 | A 侧每日可验收成果 | 依赖/风险/返工余量 |
+| --- | --- | --- | --- |
+| D1 | 骨架、项目与资产查询最小可用 | W01 注册/编译通过；W02 项目列表/查询骨架；W04 Draft/Save 基础开始；W12A 测试替身/用例框架开始 | 依赖父工程/公共接口构建；预留半天环境/返工 |
+| D2 | 资产浏览 + 设定首存 | W02 项目/浏览/详情查询；W03 设定/参考图首存；W04 草稿/保存基础；D2 晚按实际重估 | 依赖 Core 首存/查询接口；若 Core 滞后，A 用替身完成控制器断言并记录 |
+| D3 | 单章导入、手修、资源保护提供可联测正式资产 | W04 状态机完善；W05 批量/手修准备/保存/释放；W06A 单章导入；设定首存可用；**第一批真实联调（设定/单章/手修）** | D3 起真实 Core L05/L06 若可用即接；未可用则替身并记录缺口，不标系统通过 |
+| D4 | 章节编辑与整书 N/M/B/C | W07 整书加载/编辑/冲突/草稿；W05 手修完善；章节正式资产可读；单元/控制器 T25/T44/T45 通过 | 依赖 W04；预留 D4 晚返工；真实 Core 章版 J19/J20 若就绪则联调 |
+| D5 | 脚本与分镜编排 | W08 脚本精确来源/引用；W09 分镜全序/筛选/双类草稿；**第二批真实联调（整书/脚本/分镜）** | 依赖 W03/W04/W08；J19/J20/J21/J22 真实接口逐步接入 |
+| D6 | 保存恢复、计划交接、离开保护 | W10 计划 A-D02/离开/事件/pending；**第三批真实联调（计划/离开/切换）** | 依赖 W04/W07/W09；计划/交接接口未就绪用 PlanFlowDouble 并记录 |
+| D7 | P0 功能目标验收与差距单 | W01～W10、W12A P0 单元/控制器测试运行并逐条记录；列 P0 缺口/失败；P1 仅在 P0 充分保障后才排 | 组长主持 P0 功能目标验收；冻结/返工优先 P0；不把功能清单当完成 |
+| D8 | 密集联调、异常恢复与修复（上） | W13A：草稿/保存未知/重启查回/计划失效/交接失败/J19～J24 相关故障路径；修复阻断/P0 | 依据 D7 差距单；真实接口可用即接；预留返工余量 |
+| D9 | 密集联调、异常恢复与修复（下）+ 性能/预算初测 | W13A：DecodeBudget/J23/J24、平台路径、长文/批量压力；修复与复验 | 真实 Core 预算/资源/D9 性能接口若未就绪，阻塞项单列，不用替身证明 |
+| D10 | 完整回归 + P1 条件实施/测试 | W13B 回归开始；若 P0 达标且余量足：W06B/W11/W12B P1 与测试；否则全部资源转 P0 修复并记录裁剪/计划风险 | P1 仅 P0 充分保障后；未达进入条件不实施 P1，按组长审批留痕 |
+| D11 | 平台/最终回归与交付 | W13B 完整回归、Windows/macOS 可用性/窗口验证、文档与交付清单、未实测项如实列明 | 最终证据可追溯；不虚报未运行的平台/真实服务项 |
+
+> 里程碑是设计建议，实际节点由组长通知；未实测项持续标“待验证/待联调”，不将设计用例标为已通过；P2 不提前实现。
 
 ---
 
-## 5. 待组长确认事项
+## 5. 已落实评审事项与仍需实测项
 
-以下与 `detailed-design.md` §5 对应，涉及公共实现口径而非 A 自行可决；编码前/联调前请组长确认，A 默认设计假设已写入正文，若确认不同则只改内部实现/测试断言，不改冻结契约（需改公共接口时另行评审）：
+### 5.1 已按评审落实，不再作为待组长确认事项
 
-| 编号 | 事项 | 需确认内容 | 当前设计默认/影响 |
+| 事项 | 落实位置/结论 |
+| --- | --- |
+| A-D01 SRS/README 基线 | 工作区已从 main 恢复正式 SRS v1.1、README 与组长核心详细设计/计划；本分支不再包含对 SRS/README 的修改（提交/推送由用户验收后手动执行） |
+| A-D02 计划失效 | 详细设计 §3.2.6 F05-A5、§3.2.8 类 7、§4.6、F05-P6/UI2；测试 A-DD-T42/T43、V-A09 |
+| A-D03 章版基准 | 详细设计 §3.2.3/3.2.4/3.2.6 `saveNovelDecision`/3.2.8 类 3/UI2；测试 A-DD-T44/T45、V-A10 |
+| A-D04 保存状态机 | 详细设计 §3.1.8 类 11/12/16、F05-A5/A6、§4.2；测试 A-DD-T33～T39 |
+| A-D05 初始化/交接 | 详细设计 F04-A1、ProjectEntryController、§4.4；测试 A-DD-T01～T03 |
+| A-D06 引用/版本 | 详细设计 F04-A3/A4、§3.2.4 表 F05-2、类 8/11/12；测试 T07/T08/T09～T11/T26/T27 |
+| A-D07 夹具/环境 | 本文 §1.2/§1.3/§2.5/§3；详细设计 F05-A1 受控读取/限额、PreviewLoader DecodeBudget 对齐；V01/V04/V06 |
+| A-D08 工时/排期 | 本文 §4：P0 实现 80h + P1 实现 11h + 测试 10h + 联调/回归 10h = 111h；D1～D11 安排测试/联调前置 |
+| A-D09 语义收敛 | 详细设计 §5：C-A01～C-A10 已确定规则全部固化，不再列待确认接口/范围问题；只保留 §5.2 实测参数 |
+
+### 5.2 仍需实测/联调的技术参数与待报告风险（不是接口待决）
+
+| 编号 | 参数/事项 | 当前初值/处理 | 验证与失败处置 |
 | --- | --- | --- | --- |
-| C-A01 | `DraftService.list` 不指定 asset | 是否以 `asset==null` 表示含未建稿；公共 Fake/真实 Core 何时支持 | 默认 `null`；若否则需新增查询约定（涉及公共契约，需组长评审） |
-| C-A02 | 分镜综合草稿 | 完整 `ShotOrder` 作为 `Edit` 暂存时 `DraftHead.base=null` 是否支持；成员 `Binding.local` 改绑/清除草稿规则；是否要求已有分镜正文单独使用 `AssetEdit` 草稿 | 默认单 `DraftId` 存 `ShotOrder`；若 Core 要求拆分，A 调整 `DraftCoordinator`（不影响公共签名）并重跑 T33/T34/T17 |
-| C-A03 | 原文“非空”与控制字符 | 仅空白/BOM 是否拒绝；NUL 等控制字符是否允许 | 默认去 BOM 后 `isBlank()` 拒绝；其他字符保留纯文本显示；若需更强过滤补本地校验 |
-| C-A04 | 首导 `ChapterEdit.body` 与 `original Span` 关系 | body 是否必须等于 span 源文（含标题行）；序言并入首章/独立序言章时 body 与 span 的校验口径 | 默认 `source` 全文保留、span 连续覆盖全源、`body` 分离标题行（首章含序言）；若 Core 要求 body==span 文本，需调整分章预览/测试断言（不改契约） |
-| C-A05 | `acknowledge` 交付责任 | 正常返回终态/`CHECK` 是否由 A 调用 acknowledge；是否由工作台/app 统一确认；`CHECK` 作为 `seen` 是否合法 | 默认 A 在各终态已落实后调用、失败不改结果；若 app 统一代行需避免重复/STATE_CONFLICT |
-| C-A06 | 手修 `AssetEdit.preparation` 与草稿保护 | 草稿已建立保护后仍传 live `preparation` 的合法性；恢复无 prep 保存是否必须先同草稿 `put`；扩展名差异确认是否无需 Core 标志 | 默认 live 可传；恢复先 `put` 同草稿当前次序再 `save`；扩展名差异 A 提示确认。若 Core 校验不同需调整 HandEditController |
-| C-A07 | `ImportImage.formatSeen` 无差异值 | 无扩展名差异时应传 `false` 还是 `true` | 默认无差异 `false`，差异确认后 `true`；仅改 A 构造/测试断言 |
-| C-A08 | 计划步骤事实反馈 | A 手工步骤入口是否只传 `Write.step` 还是也发 `feedback(STARTED/FAILED/CANCELLED)`；`SAVED` 不重复推进 | 默认可选 `PlanStepHandoff` 支持 `get`/`Write.step`/必要 STARTED，计划视图统一时 A 仅传 `Write.step`；联调前确认 |
-| C-A09 | 保存后撤销栈 | 正式保存成功后是否保留本会话撤销栈（默认保留，后续撤销产生新序号草稿）还是清空 | 默认保留；若清空则调整 A13 验收断言/实现 |
-| C-A10 | 项目切换/导航调用次序 | `ProjectService.open` 内部 `prepareLeave`/标签关闭/新会话发布顺序；A 成功后是否主动 `Workbench.open(LIBRARY)` 或由 app 路由 | 默认 A 在 `open` OK 后请求打开资料库，失败保留旧状态；联调确认避免递归/双导航 |
+| V-A01 | 原文读取硬限额/内存 | `maxSourceBytes`/`maxSourceChars` 配置注入，初值待实测；超限明确失败不截断 | V01；调整 buffer/限额并记录 |
+| V-A02 | 自动暂存间隔 | 800 ms / 5 s 初值（配置） | V05/T17/T33/T34/T37 实测调整；失败保留输入/上次稿 |
+| V-A03 | 列表/缩略图/缓存 | limit=50；缩略图 160×120；LRU 64 MiB 起测；按解码字节淘汰 | V03/V04/V07 实测；超限降级/重试 |
+| V-A04 | DecodeBudget/并发/J23/J24 | 共享 Core 预算：单边 16 384 像素、总像素 3 200 万、并发额度取 256 MiB 与最大堆 1/4 较小值为起测配置；A 默认串行导入/准备、预览并发≤2 | V04、J23/J24 实测；失败不登记 BROKEN、保留成功项/输入，额度/句柄释放归基线；与 Core 结果联调记录 |
+| V-A05 | 真实 Core/app 联调与恢复 | 用真实 Core/临时项目库替换替身；J19～J24、T01/T02/T06/T12/T15/T17/T18 | 分批联调（D3/D5/D6/D8～D9）；真实进程恢复/事务/验环/影响不可由替身证明；缺陷记录/修复 |
+| V-A06 | JavaFX 可测/响应 | 控制器假 UiScheduler；真实 JavaFX UI 测试/无头条件待确认 | 实测 FX 心跳/取消/迟到回填；环境不可用如实标注 |
+| V-A07 | 双平台中文/空格路径、长文 TextArea | 路径仅作 Path；长文受控读取/后台 | 双平台/长文实测；失败原因记录/报告组长 |
+| V-A08 | 计划/整书/分镜草稿真实语义 | A-D02/A-D03/A-D04 已固化规则 | V09/V10、A-DD-T42～T45/T33～T39 真实 Core 联调；与实现不符按组长设计修正内部实现，不改冻结契约 |
 
-> 上述事项均不阻塞按当前设计进行模块内部编码（除了需要 Core 公共语义的联调测试）；确认结果、实测记录与设计变更需同步到本文和 `detailed-design.md` 版本历史，不将未测项误标为通过，不将 P2 纳入交付。
+> 后续实测/联调发现的问题与证据同步更新本文与 `detailed-design.md` 版本历史；确认结果与未实测项分开记录，不将待验证写成通过，不修改冻结公共接口契约/SRS。
