@@ -2,16 +2,17 @@
 
 **模块**：Maven `asset-editor`（`org.panelweft.editor`）　**负责人**：模块 A 负责人（杨允喆）
 
-**版本**：v1.1（按 PR #8 评审 A-D01～A-D09 修订）　**日期**：2026-12-24
+**正式版本**　v1.0　**冻结日期**　2026-12-24　**原作者**　杨允喆　**统一定稿**　组长
 
 **设计基线**：SRS v1.1；概要设计 v1.0；公共接口契约 v1.0（已冻结）；《PanelWeft 详细设计阶段任务书》v1.0。
 
-**版本历史**
+**版本历史**　前两行为模块 A 的独立稿次，正式版采用全组统一编号。
 
 | 日期 | 版本 | 说明 | 作者 |
 | --- | --- | --- | --- |
-| 2026-12-24 | v1.0 | 第一版详细设计，覆盖 F04、F05 全部 A 主责需求及公共契约调用、内部类、数据、算法、界面、线程和异常设计。未宣称实现或测试已通过。 | 模块 A 负责人 |
-| 2026-12-24 | v1.1 | 按组长 PR #8 评审 A-D01～A-D09 修订：恢复正式 SRS/README 基线；明确计划步骤失效阻断、整书 N/M/B/C 章版关系、保存未决与回执改绑次序、初始化与项目交接、精确版本取图与引用用途、夹具能力分层、工时重排及已确定公共语义落实。 | 模块 A 负责人 |
+| 2026-12-24 | 分册 v1.0 | 第一版详细设计，覆盖 F04、F05 全部 A 主责需求及公共契约调用、内部类、数据、算法、界面、线程和异常设计。未宣称实现或测试已通过。 | 模块 A 负责人 |
+| 2026-12-24 | 分册 v1.1 | 按组长 PR #8 评审 A-D01～A-D09 修订：恢复正式 SRS/README 基线；明确计划步骤失效阻断、整书 N/M/B/C 章版关系、保存未决与回执改绑次序、初始化与项目交接、精确版本取图与引用用途、夹具能力分层、工时重排及已确定公共语义落实。 | 模块 A 负责人 |
+| 2026-12-24 | 正式 v1.0 | A-R01～A-R03 统一保存判定及计划失败恢复，明确重确认去重与章版示例，配套检查 T35、T42～T45。 | 组长统一定稿 |
 
 > 本文只覆盖模块 A 的两项独立业务功能：F04 创作资产管理（A01、A04、A05、A09、A10）与 F05 小说改编编辑器（A02、A03、A06～A08、A11～A14）。Core 内部实现、公共基础设施、模块 B 的生成与排版、正式页面与导出不在本文范围内。所有接口名称、DTO、错误码和事件均以冻结的 `docs/design/public-interface-contract-v1.0.md` 为准；模块内部类型为拟创建实现类，编码时可调整内部实现，但不得改变公共契约、数据所有权和事务边界。
 
@@ -60,11 +61,11 @@ A 提供工作台的“项目、资料库、编辑器”标签页、导航入口
 | 概要设计 v1.0 | `docs/software-architecture-design-v1.0.md` | 模块边界、技术栈、数据所有权、事务、UI、运行机制 |
 | 公共接口契约 v1.0 | `docs/design/public-interface-contract-v1.0.md` | 确切 Java 签名、结果语义、时序、§11.1 测试替身、§11.3 分章六例 |
 | 公共接口需求清单 | `docs/design-preparation/public-interface-requirements.md` | PI-01～PI-35、R1～R9 与勘误追踪 |
-| 组长详细设计分册 v0.2 | `docs/detailed-design/core/detailed-design.md` | F01～F03、持久化/恢复、工作台与测试设施；§3.1.6 章版基准、§3.3 计划步骤、§4.6 草稿保存交错、§4.7 解码预算、§6.1 会话交接 |
-| 组长测试与实现计划 v0.2 | `docs/detailed-design/core/verification-and-plan.md` | J19～J24、11 天任务与联调安排、DecodeBudget 验证口径 |
+| 组长详细设计分册 v1.0 | `docs/detailed-design/core/detailed-design.md` | F01～F03、持久化/恢复、工作台与测试设施；§3.1.6 章版基准、§3.3 计划步骤、§4.6 草稿保存交错、§4.7 解码预算、§6.1 会话交接 |
+| 组长测试与实现计划 v1.0 | `docs/detailed-design/core/verification-and-plan.md` | J19～J24、11 天任务与联调安排、DecodeBudget 验证口径 |
 | 模块 A 设计准备报告 | `docs/design-preparation/module-a/module-preparation.md`、`interface-requirements.md`、`technical-research.md` | 交互准备、候选技术方案和小探针结论（仅作参考，冲突时以正式基线为准） |
 | 课程详细设计模板 | `docs/提交包模板.rar` 内 `ETC_01_详细设计说明书.doc`、`项目评审基本要求.docx` | 十项栏目和图表/算法/类/界面要求 |
-| 详细设计阶段任务书 | `D:\Desktop\各版本资料\PanelWeft 详细设计阶段任务书.md` | 分工边界、交付文件、验收标准 |
+| 详细设计阶段任务书 | 原作者持有的课程分工材料，仓库内执行依据见[全组索引](../README.md) | 分工边界、交付文件、验收标准 |
 
 ---
 
@@ -665,7 +666,7 @@ startHandEdit(targetFrame, baseRef, file, fields):
   # 不自动复制旧版 inputs；旧版是否引用与新版实际依据无关
 ```
 
-保存快照：`AssetEdit(Kind.FRAME, base, baseLinkRevision, name.strip(), ImageContent(resourceId), inputs, preparationIfLive, notes)` + `Write(session, opId, evidence, DraftMark(draftId, seqFrozen), step)`。A 在保存前已展示扩展名/真实格式差异并由用户确认。暂存不消费有效准备；自动暂存成功（草稿落盘时 `preparation` 已按契约置空并建立草稿资源保护）后，A 可显式 `release(preparation)` 并置 `preparationReleased=true`。若 `preparationIfLive == null`（恢复草稿或已释放准备），且本地没有可用的有效准备，提交前必须确认同一 `DraftId` 的当前 `DraftMark` 已有成功的草稿暂存（次序变化时先以去掉 `preparation` 的同一 `Edit` `put`，等待 OK，且草稿图像/次序/资源保护匹配），再用同一 `DraftMark` 提交；若 `put` 失败/未知则不得提交正式保存，保留输入与核对。若内存中仍有有效未释放准备，可直接保存，无需先暂存；prepare 返回资源预算超限/`RESOURCE_BUSY` 时显示原因并可稍后重试，不当作损坏或新增问题。
+编辑器保存统一经 §3.2.6 的 `submitChecked` 核对，提交快照为 `AssetEdit(Kind.FRAME, base, baseLinkRevision, name.strip(), ImageContent(resourceId), inputs, preparationIfLive, sourceNote, changeNote)` + `Write(session, opId, evidence, DraftMark(draftId, seqFrozen), step)`。A 在保存前已展示扩展名/真实格式差异并由用户确认。暂存不消费有效准备；自动暂存成功（草稿落盘时 `preparation` 已按契约置空并建立草稿资源保护）后，A 可显式 `release(preparation)` 并置 `preparationReleased=true`。若 `preparationIfLive == null`（恢复草稿或已释放准备），且本地没有可用的有效准备，提交前必须确认同一 `DraftId` 的当前 `DraftMark` 已有成功的草稿暂存（次序变化时先以去掉 `preparation` 的同一 `Edit` `put`，等待 OK，且草稿图像/次序/资源保护匹配），再用同一 `DraftMark` 提交；若 `put` 失败/未知则不得提交正式保存，保留输入与核对。若内存中仍有有效未释放准备，可直接保存，无需先暂存；prepare 返回资源预算超限/`RESOURCE_BUSY` 时显示原因并可稍后重试，不当作损坏或新增问题。
 
 保存结果：
 
@@ -728,7 +729,7 @@ sequenceDiagram
     RP->>RP: 等比例显示；用 try-with-resources 关闭
     RP-->>ST: 选定具体 Ref
     ST->>DC: 自动暂存 DraftMark(D, seq) + AssetEdit
-    DC->>C: save 时冻结完整编辑快照
+    ST->>SC: 保存意图经 submitChecked 核对后冻结
     SC->>C: save(Write(opId, mark, step), AssetEdit)
     alt OK
         C-->>SC: Receipt(Binding, affected)
@@ -736,6 +737,7 @@ sequenceDiagram
     else CHECK 重名/版本冲突
         C-->>SC: CHECK Problem(matches/differences/evidence)
         SC-->>U: 展示差异/同名项；确认重名或重定基准
+        U->>SC: confirmCheck 或 saveRebased 再经同一检查
     else UNKNOWN
         C-->>SC: UNKNOWN/PENDING
         SC-->>ST: 结果待核对；保留输入与操作号
@@ -984,8 +986,8 @@ classDiagram
 
 - `DraftState` 字段：`DraftId id`；`long nextSequence`（下一个编辑号或当前号，初始 0；首次编辑后为 1）；`long lastAckedSequence`；`DraftHead lastHead`；`long lastAckedAtMillis`；`PutInFlight inFlight`（`DraftMark mark`、`Edit snapshot`、`PutPurpose`）；`boolean dirty`；`SaveStatus saveStatus`；`Problem lastProblem`；`PendingCheck check`；`boolean draftConflict`；`boolean disposed`。
 - `PutInFlight`：`DraftMark mark`、`Edit snapshot`、`CompletionStage<Result<DraftHead>> pending`；同一时刻至多一个 `put` 在途，之后的新编辑排队（`queuedLatest=true`），保存期间暂停新 `put` 启动（除已发起的）。
-- `PendingCheck`：`Problem problem`（含 `matches/differences/evidence`）、`long snapshotSeq`、`OperationId priorOp`、`UUID token`、`Edit snapshot`；用户确认时若 `snapshotSeq == currentSeq` 且内容未变才用 `Evidence(priorOp, token)` 新 `OperationId` 提交；否则丢弃旧确认重新校验。
-- `SaveAttempt`：`OperationId opId`；`Action action`；`DraftMark submitted`；`Write write`；`Edit snapshot`；`long snapshotSeq`；`UUID step`（可空）；`SavePhase`（SUBMITTING/OK/CHECK/FAILED/UNKNOWN）；`Receipt receipt`；`Problem problem`；`boolean terminalApplied`；`CompletionStage<Result<Receipt>> future`（同一确认重复点击复用）。`SaveCoordinator.pendingUnknown` 在所有入口保留未决 `SaveAttempt`/原 `OpKey`/冻结快照直到终态落实并交付，不因回调返回 `UNKNOWN` 清空。
+- `PendingCheck` 保存 `Problem` 和产生该结果的原 `SaveAttempt`。原 `Write`、冻结 `Edit`、编辑次序、Session、计划身份与修订用于比较，不能直接复制旧步骤或确认令牌。只有当前未消费的重名确认才可按 §3.2.6 取 `Problem.evidence`。
+- `SaveAttempt`：`OperationId opId`；`Action action`；`DraftMark submitted`；`Write write`；`Edit snapshot`；`long snapshotSeq`；`UUID plan`、`UUID step`、`Long planRevision`（独立保存均为空）；本轮确认凭据 `confirmation`；`SavePhase`（SUBMITTING/OK/CHECK/FAILED/UNKNOWN）；`Receipt receipt`；`Problem problem`；`boolean terminalApplied`；`CompletionStage<Result<Receipt>> future`（同一确认重复点击复用）。`SaveCoordinator.pendingUnknown` 在所有入口保留未决 `SaveAttempt`/原 `OpKey`/冻结快照直到终态落实并交付，不因回调返回 `UNKNOWN` 清空。
 - `DraftCoordinator` 关键方法：
   - `DraftMark markNewEdit()`：递增 `nextSequence`，标记 dirty，调度暂存；返回新 `DraftMark`。
   - `void onEdit(Edit latestSnapshot)`：保存当前快照引用，调度防抖/最大周期暂存（§3.2.6 算法），保存期间只标记 `queued`，不启动新 `put`。
@@ -1002,8 +1004,8 @@ classDiagram
 | 项 | 内容 |
 | --- | --- |
 | 职责 | 统一正式保存：冻结快照、生成/复用操作号、调用具体提交动作、处理四态、CHECK 确认/差异、UNKNOWN 核对、绑定改绑、pending 交付后确认 |
-| 主要字段 | `Session session`；`AssetCommandService commands`；`DraftCoordinator drafts`；`PendingRecoveryCoordinator pending`；`PlanStepHandoff planStep`；`UiScheduler ui`；`SaveAttempt inFlight`（进行中）；`Map<DraftId, SaveAttempt> pendingUnknown`（未决，直到终态落实并交付）；`boolean disposed` |
-| 关键方法 | `CompletionStage<Result<Receipt>> save(SaveRequest request)`：**所有入口（快捷键、`execute`、直接调用、计划交接）先检查 `pendingUnknown`/进行中 `inFlight`**；若存在未决保存，只返回原未决结果并提示核对，**不分配新 `OperationId`、不调用 Core**；若进行中同次确认返回同一 future；否则要求 `PlanStepHandoff.canSave()` 非阻断，冻结并调用 `request.submit(write)`（按 codec 固定：`AssetEdit→AssetCommandService.save`，`NovelEdit`（含首导与后续修订）→`StructureService.saveNovel`，`ShotOrder`→`StructureService.saveShots`）；`void onResult(SaveAttempt, Result<Receipt>)`（外层校验、四态分流）；`void completeTerminal(SaveAttempt, Result<Receipt>)`（仅终态 OK/CHECK/FAILED 落实后按原状态 `acknowledge(scope,key,status)`；CHECK 恢复校验/冲突界面；UNKNOWN 不确认不清稿不换号）；`CompletionStage<Result<Receipt>> confirmCheck(PendingCheck, Write)`（新 `OperationId`+Evidence，内容变则重新校验）；`CompletionStage<Result<Lookup>> verifyUnknown()`（外层非 OK 保持；外层 OK 后内层 OK/CHECK/FAILED 分别落实并确认，内层 UNKNOWN 保持）；`void afterApplied(OpKey, Status)`（`acknowledge` 失败不改变原回执，下次仍可发现）；`void close()`（不调用保存） |
+| 主要字段 | `Session session`；`AssetCommandService commands`；`DraftCoordinator drafts`；`PendingRecoveryCoordinator pending`；`PlanStepHandoff planStep`；`UiScheduler ui`；`SaveAttempt inFlight`（进行中）；`Map<DraftId, SaveAttempt> pendingUnknown`（未决，直到终态落实并交付）；`PendingCheck pendingCheck`（当前待确认）和 `boolean disposed` |
+| 关键方法 | `save(SaveRequest)`、`confirmCheck(PendingCheck)` 与 `saveRebased(PendingCheck, Edit)` 均返回 `CompletionStage<Result<Receipt>>`。按钮、快捷键、直接调用、离开保存和计划交接统一进入 `submitChecked`，仅此处可为编辑提交分配操作号。`onResult` 处理直接返回与 `verifyUnknown` 查回的同一结果。按原键去重，`completeTerminal` 落实终态后调用 `acknowledge`，确认失败只补交付。分派、条件和恢复见 §3.2.6 F05-A5。 |
 | 四态规则 | 见 §3.2.6 与 §4.1；`CHECK` 永不自动当失败；`UNKNOWN` 永不自动重提新号；`OK` 后才更新正式版本状态；`FAILED` 只在有确定结论时显示；`Lookup` 只有外层 OK 才读取内层 `outcome`，内层 CHECK 恢复冲突/重确认 |
 | 依赖 | `AssetCommandService`、`ProjectService`、`DraftCoordinator`、`UiScheduler` |
 
@@ -1049,8 +1051,8 @@ classDiagram
 
 | 类 | 方法 | 输入 | 返回/异常 |
 | --- | --- | --- | --- |
-| `SaveCoordinator` | `save(SaveRequest req)` | `req` 含 `Action`、`Edit`、`DraftMark`、`UUID step`（可空）、提交函数 `Function<Write, CompletionStage<Result<Receipt>>>` | `CompletionStage<Result<Receipt>>`；校验/本地失败返回 completed `FAILED`；存在未决保存时只允许核对原操作，不调用 Core/不分配新号；同次重复点击返回同一 future |
-| `SaveCoordinator` | `confirm(PendingCheck check, Edit unchanged, UUID step)` | 用户确认同名/差异后 | 新 `OperationId`；同一 `DraftMark`（内容未变）；`Write.confirmed = check.problem.evidence()`；返回新 future |
+| `SaveCoordinator` | `save(SaveRequest req)` | 编辑意图与所属草稿，不能由上层指定操作号或步骤 | `CompletionStage<Result<Receipt>>`。未决只核对原键，同次在途返回同一 future。局部检查未通过不产生 Core 写入或回执 |
+| `SaveCoordinator` | `confirmCheck(PendingCheck check)`、`saveRebased(PendingCheck check, Edit edit)` | 选中冲突与用户确认的处理方式 | 回到 `submitChecked` 核对当前计划、所见快照和确认依据。合法同名确认只取对应 `Evidence`，重定基准不带旧证据 |
 | `DraftCoordinator` | `putNow(DraftMark, Edit)` | 同一 `DraftId` 递增序列的完整快照 | `CompletionStage<Result<DraftHead>>`；从不抛网络异常，业务失败以 Result 完成 |
 | `DraftCoordinator` | `restore(DraftId)` | 当前会话中的草稿号 | `CompletionStage<Result<Optional<Draft>>>`；`Optional.empty` 表示无可恢复稿，读失败为 `FAILED` |
 | `ImageImportController` | `submitOne(ImportItemState)` | 已 `prepare` 项 | `CompletionStage<Result<Receipt>>`；调用方更新 `ImportItemState`（FX 线程） |
@@ -1470,7 +1472,7 @@ filterScript = match.filterScript
 return ShotOrder(revision, members, removed, filterScript)
 ```
 
-- 提交 `StructureService.saveShots(Write(session,newOp,evidence,DraftMark(shotDraftId,seq),step), shotOrder)`；`Members` 是所有项目成员完整序列（不夹带新/删/改正文）。
+- 由 `SaveCoordinator.submitChecked` 检查后提交 `StructureService.saveShots(Write(session,newOp,evidence,DraftMark(shotDraftId,seq),step), shotOrder)`；`Members` 是所有项目成员完整序列（不夹带新/删/改正文）。
 - Core 按 `filterScript` 复验命中集合、所有未选槽位、成员基准与当前顺序；若成员/顺序/当前分镜版/核实脚本归属变化（含不增版 `correct`）返回 `CHECK/STRUCTURE_CONFLICT`。A 收到后整单不写、保留本地提议顺序与选中，展示最新差异（需重新读取/筛选）；不得用旧 revision 重试或把本地顺序覆盖到新结构。`ORDER_CHANGED`/`STRUCTURE_CONFLICT` 后重新读取 `order` 与详情，用户可取消本地调序或重新应用置换后再次保存（新 `OperationId`）。
 - 性能：每次筛选读取 n 个分镜的当前摘要+详情，n 为项目分镜数；使用串行/有界并发异步读取，不阻塞 FX 线程，可取消；大项目（n 大）显示“正在核对 N 个分镜的脚本引用”，关闭时取消读取并丢弃回调；O(n) 内存，置换 O(h)。
 
@@ -1481,7 +1483,7 @@ return ShotOrder(revision, members, removed, filterScript)
 *普通调序与内容编辑*
 
 - 非筛选调序：直接在当前全序列表移动成员，`filterScript=null`；同样保持选中身份；撤销可通过 `UndoStack` 恢复原序。
-- 正文/引用编辑：选中已有分镜的字段编辑进入 `ShotEditState`，使用该行 `contentDraftId` 单独暂存 `AssetEdit(kind=SHOT, base=member.base, baseLinkRevision=member.baseLinkRevision, name, content, inputs, preparation=null, notes)`（`DraftHead.kind=SHOT, base=member.base`）；编排/新增/副本/移除/筛选调序使用 `orderDraftId` 暂存 `ShotOrder`（`DraftHead.kind=SHOT, base=null`，结构依据在 `ShotOrder` 内），两类草稿分开。正式 `saveShots` 合并完整 `ShotOrder`：已有成员带 `base`（不改内容 `edit=null`），新/副本成员 `edit` 必填，`edit.base` 与成员 `base` 一致；未修改成员可 `edit=null`；`members` 完整；`removed` 为本地待移除集合。新/变更成员由 Core 分配 Versions；仅调序不新增内容版本（Core 按契约判断）；A 不自行决定只建哪些版本。
+- 正文/引用编辑：选中已有分镜的字段编辑进入 `ShotEditState`，使用该行 `contentDraftId` 单独暂存 `AssetEdit(kind=SHOT, base=member.base, baseLinkRevision=member.baseLinkRevision, name, content, inputs, preparation=null, sourceNote, changeNote)`（`DraftHead.kind=SHOT, base=member.base`）；编排/新增/副本/移除/筛选调序使用 `orderDraftId` 暂存 `ShotOrder`（`DraftHead.kind=SHOT, base=null`，结构依据在 `ShotOrder` 内），两类草稿分开。正式 `saveShots` 合并完整 `ShotOrder`：已有成员带 `base`（不改内容 `edit=null`），新/副本成员 `edit` 必填，`edit.base` 与成员 `base` 一致；未修改成员可 `edit=null`；`members` 完整；`removed` 为本地待移除集合。新/变更成员由 Core 分配 Versions；仅调序不新增内容版本（Core 按契约判断）；A 不自行决定只建哪些版本。
 - `saveShots` 成功：`Receipt.versions` 按 `Binding.local`（成员 `local`/内容草稿关联）映射到新 `Ref`/版本号，更新行 `base/current`、清除已覆盖修改/移除待保存标记；`Receipt.structureRevision`（若返回）作为新 `order.revision`，否则重读 `order`；重读订单/详情确认权威结果；选中保持（新副本绑定其 local 后选中新副本）；保存后新输入（`sequence > submittedSeq`）先改绑主稿/成员/版本/结构依据再保留并安排草稿；已存同序异内容不覆盖。
 
 *复制（P1 A14）*
@@ -1518,7 +1520,7 @@ requestRemove(assetIdOrLocal):
   if usageResult.status != OK:
      # 读失败/UNKNOWN/异常：禁止据此移除，保留编排和输入
      show "引用查询失败，无法移除" + reason/retry; return
-  show 引用方列表 usageResult.value.users (Edge.output 页面/画格版本, link位置); 
+  show 引用方列表 usageResult.value.users (Edge.output 页面/画格版本, link位置);
   if user cancels: keep unchanged; return
   if user confirms:
      pendingRemovals.add(new Removal(assetId, usageResult.value.revision))
@@ -1550,7 +1552,7 @@ saveNovelDecision(state, firstImport, N, chapters, removed):
       # 历史整书继续：先对照现行组合或明确切回/恢复后重读；不自动改用当前版。
       # A 可向用户显示预检差异，但仍以完整 NovelEdit 交 Core 复核并返回权威 CHECK Change(N, curN)
       localWarnings.add(Change(N, curN))
-    MList = await queries.chapters(query, N)   # 或 detail(N).content.chapters；按章 AssetId 建索引
+    MList = await structures.chapters(query, N)   # 或 detail(N).content.chapters；按章 AssetId 建索引
     for oldChapterAssetId in MList.ids not in chapters.assets and not in removed:
       return INVALID_ARGUMENT/缺确认移除集合
     for each chapter in target order:
@@ -1560,10 +1562,10 @@ saveNovelDecision(state, firstImport, N, chapters, removed):
         emit ChapterEdit(local, base=null, title, body, original=null)
       else:
         if chapter.assetId not in MList.ids: return ILLEGAL_REFERENCE
-        M = MList[chapter.assetId].chapterRef
+        M = MList[chapter.assetId].chapter
         B = chapter.B
         C = (await queries.summary(query, chapter.assetId)).current
-        if B == M and chapter.title/body equals detail(M).content:
+        if B == M and chapter.title == detail(M).name and chapter.body == detail(M).content.text:
           # 未改且 B=M：复用 M，即使 C 已变化；纯调序只增书版
           emit ChapterEdit(local, base=M, title, body, original=null)
         else:
@@ -1579,12 +1581,13 @@ saveNovelDecision(state, firstImport, N, chapters, removed):
     # 首导：source 保持完整去 BOM 原文；Span 连续覆盖 [0, source.length())；每章 base=null、original=Span
     emit NovelEdit(base=null, source=fullSource, chapters=..., removed=empty)
   return NovelEdit(base=N or null, name, source=(firstImport?fullSource:null),
-                   chapters=targetOrder, removed=exactMissingOldMembers, notes)
+                   chapters=targetOrder, removed=exactMissingOldMembers, sourceNote, changeNote)
 ```
 
 - 从历史整书继续：先展示现行组合差异，或由用户在核心视图明确执行切换/恢复后重读，按 `AssetId` 核对新增/保留/移除成员；A 不自行调用 `VersionService.switchTo/restore`。历史章若已退出当前组合，不能按序位覆盖或当现行组合直接提交。
 - 草稿恢复：整书草稿保留 N、各章 local 与 B、完整目标顺序和 removed；重开按 N 还原 M，再另查 C，按本节逐章核对并提示冲突/基准差异；独立切章只改变 C，不自动重写草稿 B。仅本稿成功回执按 `Binding.local` 自动改绑成员。
 - 首次导入成功后按 Binding 将 `firstImport` 置 false，`source=null`、`original=null`，后续修订只交 N/成员/删除集合/改稿，不重送 `source`。
+- **J19、J20 对照**　书 2 为 [上1, 下2]。切回书 1 再仅调序得到书 3 [下1, 上1]，下章当前仍为 2。独立切章不改书 3 的任何槽位，切换不增版，恢复另存只给所恢复的资产分配新号。另从书 3 且下章当前为 2 出发，同时改下章、增末章、确认移除上章，经核对后以 B=下2 保留新内容，成功得书 4 [下3, 末1]。上章仅退出新组合，保留资产、指针、历史、已有引用及必要资源。
 
 *分镜正文与编排分开暂存*
 
@@ -1592,14 +1595,14 @@ saveNovelDecision(state, firstImport, N, chapters, removed):
 # 已有分镜正文/引用修改：
 contentDraftId = row.contentDraftId      # 稳定；DraftHead.kind=SHOT, base=row.base
 await DraftService.put(session, DraftMark(contentDraftId, row.contentSequence),
-      AssetEdit(SHOT, row.base, row.baseLinkRevision, name, content, inputs, null, notes))
+      AssetEdit(SHOT, row.base, row.baseLinkRevision, name, content, inputs, null, sourceNote, changeNote))
 # 编排/新增/副本/移除/筛选调序：
 orderDraftId = state.orderDraftId         # DraftHead.kind=SHOT, base=null；依据在 ShotOrder 内
 await DraftService.put(session, DraftMark(orderDraftId, state.orderSequence),
       ShotOrder(revision, fullMembersWithNewAndCopiedEdits, pendingRemovals, filterScript))
 ```
 
-- 已有分镜正文草稿以资产为基准单独恢复；`ShotOrder` 草稿按结构依据恢复顺序/新副本/移除/筛选；正式 `saveShots` 合并两者构造完整 `ShotOrder`。`ShotMember.local`（已有分镜可等于其 `contentDraftId`）与 `Binding.local` 用于回执改绑/清理成员；`Write.submitted` 取本次冻结的顶层 DraftMark：含编排/新增/副本/移除时取 orderDraft 标记，仅修改一个已有分镜正文时取该分镜内容草稿标记；其余已修改成员通过 `ShotMember.local`/`Binding.local` 核对改绑。不得把整书的 `NovelEdit` 暂存混入分镜正文。
+- 已有分镜正文草稿以资产为基准单独恢复；`ShotOrder` 草稿按结构依据恢复顺序/新副本/移除/筛选；正式 `saveShots` 合并两者构造完整 `ShotOrder`。`ShotMember.local`（已有分镜可等于其 `contentDraftId`）与 `Binding.local` 用于回执改绑/清理成员；`Write.submitted` 取本次冻结的顶层 DraftMark：含编排/新增/副本/移除或合并多个正文时，以完整组合更新顶层次序并取 orderDraft 标记，仅修改一个已有分镜正文时取该分镜内容草稿标记；其余已修改成员通过 `ShotMember.local`/`Binding.local` 核对改绑。不得把整书的 `NovelEdit` 暂存混入分镜正文。
 
 *编辑序号与自动暂存*
 
@@ -1607,14 +1610,14 @@ await DraftService.put(session, DraftMark(orderDraftId, state.orderSequence),
 onUserEdit(change, draftChannel):
   state.apply(change)                 # 在 FX 线程
   mark = draftChannel.markNewEdit()   # nextSequence++, dirty=true, saveStatus=DIRTY
-  latestSnapshot = codec.encode(state, mark.sequence, draftChannel)
+  latestSnapshot = codec.encode(mark.sequence, draftChannel.hasLivePreparation())
   draftChannel.scheduleAutosave(latestSnapshot)  # 防抖 + 最大周期；若正式保存在途，仅标记 queued
 
 autosaveTick(draftChannel):
   if disposed or !dirty or draftChannel.putInFlight != null or formalSaveInFlight:
       return
   mark = DraftMark(draftId, state.sequence)
-  snapshot = codec.encode(state, mark.sequence, draftChannel)
+  snapshot = codec.encode(mark.sequence, draftChannel.hasLivePreparation())
   inFlight = PutInFlight(mark, snapshot)
   result = await drafts.put(session, mark, snapshot)
   onPutResult(inFlight, result):
@@ -1670,26 +1673,54 @@ openEditor(target):
 *正式保存状态机（所有入口由 SaveCoordinator 统一拦截）*
 
 ```text
-save():
-  if disposed or session invalid: return FAILED(SESSION_INVALID)
-  # A-D02：计划上下文存在但已失效/目标不符/反馈未终结 -> 明确阻断，不转普通保存
-  if planStep != null and !planStep.canSave(): return FAILED(STATE_CONFLICT, planStep.blockReason())
-  # A-D04：所有入口（快捷键/execute/直接调用/计划交接）检查未决保存
-  if pendingUnknown.any(): return pendingUnknown.result()  # UNKNOWN/PENDING，不调用 Core、不分配新号
-  if inFlight != null: return inFlight.future             # 同次重复点击复用原确认
-  validation = codec.validateLocal(state)
-  if validation.failed: show field error; return FAILED(INVALID_ARGUMENT)
-  seq = state.sequence; snapshot = codec.encode(state, seq, topDraftChannel)
-  mark = DraftMark(draftId, seq)
+save(req)                   -> submitChecked(FRESH, req, null)
+confirmCheck(check)          -> submitChecked(CONFIRM, null, check)
+saveRebased(check, approved) -> submitChecked(REBASE, approved, check)
+
+submitChecked(intent, request, check):   # FX 串行决策，异步复验/用户对话返回后重过整道检查
+  if disposed or not sameLiveSession(): return local FAILED(SESSION_INVALID)
+  if pendingUnknown.any(): return pendingUnknown.result()  # 只核对原键
+  if planStep?.mode == FEEDBACK_UNKNOWN: return originalFeedbackPending()
+  confirmation = user decision associated with this request or check
+  if inFlight != null:
+      if sameConfirmation(inFlight, intent, request, check, state): return inFlight.future
+      return local FAILED(STATE_CONFLICT)
+  require confirmation is current and not consumed
+  if planStep != null and !planStep.canSave(): return local FAILED(STATE_CONFLICT)
+  ctx = currentContext()  # 无计划或已确认 EXITED -> (null,null,null)，ACTIVE -> (plan,step,revision)
+  mark = DraftMark(draftId, state.sequence); action = codec.action()
+  snapshot = codec.encode(mark.sequence, topDraftChannel.hasLivePreparation())
+  evidence = null
+  if intent == FRESH:
+      require request still matches this session, target, draft and snapshot; require pendingCheck == null
+  else:
+      require check is pendingCheck and not consumed and user confirmed this decision
+      prior = check.attempt
+      require same session, action, target, mark, snapshot and ctx as prior
+      if intent == CONFIRM:
+          require check.problem.code == DUPLICATE_NAME and same displayed matches
+          evidence = check.problem.evidence
+          require evidence != null and evidence.prior == prior.opId and token still matches
+      else:  # 版本或结构冲突，对照确认后在本地生成新的编辑稿，无旧 Evidence
+          require check.problem.code in {VERSION_CONFLICT, STRUCTURE_CONFLICT}
+          require accepted comparison and latest bases match request
+          snapshot, mark = codec.stageRebase(request, nextSequence)
+  require valid local fields, exact draft channel, target, references and snapshot
+  require ctx still valid for snapshot and mark (including restricted retry)
+  # 最终检查到登记 inFlight 之间不让出执行权
+  if intent == REBASE: install approved edit and mark, keep dirty
+  if check != null: consume check; pendingCheck = null
+  consume confirmation
   opId = new OperationId(UUID.randomUUID())
-  step = planStep == null ? null : planStep.activeStepId()  # UUID；无效上下文已在上面阻断
-  action = codec.action()   # Novel(首导及后续)->SAVE_NOVEL->saveNovel；Shot->SAVE_SHOTS->saveShots；单资产->SAVE_ASSET->save
-  write = Write(session, opId, null, mark, step)
-  attempt = SaveAttempt(opId, action, mark, write, snapshot, seq, step, future)
+  write = Write(session, opId, evidence, mark, ctx.step)
+  attempt = freeze SaveAttempt(opId, action, mark, write, snapshot, ctx, confirmation, future)
   inFlight = attempt; saveStatus = SAVING
-  result = await codec.submit(attempt)   # 不阻塞 FX
-  onResult(attempt, result):
-    if disposed/session changed: return  # 迟到/旧会话 UI 结果丢弃；原操作仍由 pending/receipt 保留
+  dispatch codec.submit(attempt) asynchronously; deliver result on FX via onResult
+  return attempt.future
+
+onResult(attempt, result):
+    if disposed/session changed or attempt.terminalApplied or not currentAttempt(attempt): return
+    # 旧会话结果留给原项目恢复；同键串行应用，核对期间未决锁不提前释放
     case result.status:
       OK receipt:
         # 次序固定：1) 先改绑主稿、嵌套成员、版本与结构依据
@@ -1702,75 +1733,60 @@ save():
         if state.sequence > attempt.snapshotSeq:
             state.dirty = true; saveStatus = DIRTY
             codec.applyRebindForSubsequent(state, receipt, attempt)
-            reconcile = await drafts.reconcileAfterSave(mark, receipt, expectedRebound)
+            reconcile = await drafts.reconcileAfterSave(attempt.submitted, receipt, expectedRebound)
             if reconcile.sameSeqDifferentContent:
                 state.draftConflict = true; keep input; show 草稿次序冲突（禁止覆盖同序异内容）
             else:
                 drafts.onSaveTerminal(attempt, result) # 按新基准/结构冻结并暂存最新快照
         else:
             state.dirty = false; saveStatus = SAVED
-        # 3) 终态落实后确认交付；移除未决记录
+        # 3) 若 attempt.step 非空，关闭本步保存入口；重读 plans.get 对照 DONE/结果，读失败只补读
         pendingUnknown.remove(attempt); attempt.terminalApplied = true
         acknowledge(scope=Optional.of(session), attempt.key(), Status.OK)
       CHECK problem:
-        saveStatus = CHECK; pendingCheck = PendingCheck(problem, snapshot, opId, seq, step)
+        saveStatus = CHECK; pendingCheck = PendingCheck(problem, attempt)
         # 本地输入完整保留；展示 matches/differences/current；不置 clean
         pendingUnknown.remove(attempt); attempt.terminalApplied = true
         acknowledge(scope=Optional.of(session), attempt.key(), Status.CHECK)
-        # 用户确认重名/差异：内容未变 -> 新 OperationId+Evidence；内容变 -> 新号重新校验；
+        # 仅未变的同名确认可带 Evidence；编辑变化使旧确认失效，另行发起普通保存
         # 普通版本/结构冲突不能靠 Evidence 绕过，重定基准由用户确认后新号提交
       FAILED problem:
         saveStatus = FAILED; show problem; keep dirty/input
+        if attempt.step != null: planStep.beginRecovery(attempt)  # 先转 RESTORING，阻止重入
         pendingUnknown.remove(attempt); attempt.terminalApplied = true
         acknowledge(scope=Optional.of(session), attempt.key(), Status.FAILED)
-        if planStep != null and failureConfirmed and hand稿DraftStillValidAndProtected():
-            await planStep.feedbackReadyToAcceptAfterSaveFailure(attempt)  # 复验原稿/前置/手稿有效后按 READY_TO_ACCEPT 恢复待采用；失败或未知按 §§5.3/4.6 处理
+        if attempt.step != null: planStep.feedbackReadyToAcceptAfterSaveFailure(attempt)  # §4.6
       UNKNOWN/PENDING:
         saveStatus = AWAITING_VERIFY
-        attempt.key = OpKey(project, action, opId)
+        # 以原 OpKey(project, attempt.action, attempt.opId) 登记
         pendingUnknown.put(attempt)   # 保留原 OpKey/冻结快照/输入；不置 clean、不释放保护、不确认
         # inFlight 终结但 pendingUnknown 仍拦截所有保存入口；只允许 verifyUnknown()
         # 可编辑内容保留并暂存为新草稿，但正式保存必须等原操作核对
+    # 处理完成或转交未决后才解除匹配的 inFlight，结束原 future；核对不二次完成
 ```
 
-*CHECK 确认*
+*统一提交边界与 CHECK 确认（A-R01、A-R02）*
 
-```text
-confirmCheck(editOrNull):
-  check = current.check
-  if editOrNull != null and changedSince(check.snapshot):
-      startFreshSave()    # 内容变：旧 Evidence 不适用；新 OperationId 无 Evidence
-  else:
-      newOp = new OperationId(UUID.randomUUID())
-      write = Write(session, newOp, Evidence(check.priorOp, check.token),
-                    DraftMark(draftId, check.snapshotSeq), check.step)
-      submit(snapshot same, write); # 新号同内容；证据再变再 CHECK
-```
+- 按钮、快捷键、`execute(SAVE)`、直接调用、离开保存、计划交接及重确认均走上面的 `submitChecked`。`codec.action()` 按单资产、整书、分镜编排分别选 `SAVE_ASSET/save`、`SAVE_NOVEL/saveNovel`、`SAVE_SHOTS/saveShots`。不含独立的图片导入批次。`require` 未满足时终止本次决策，字段错误提示 `INVALID_ARGUMENT`，条件变化提示 `STATE_CONFLICT`，均无新操作号、Core 写入或正式回执。未决反馈显示其原键，不将反馈回执当成保存回执。
+- 同一确认由会话、意图、稿件身份及次序、冻结内容、计划上下文和本次用户确认凭据判别。在途相同点击仅共享 future，其他请求不排队。保存被受理前先消费本轮确认。已消费的重复事件、旧弹窗、旧会话回调均不能触发新提交，即便上一请求已经失败。明确重试须重新确认。已提交后通信中断按结果未知处理。
+- 比较含目标版本、关联修订、结构基准、引用和成员。编辑、切换对象、退出计划、计划失效或修订变化、新 CHECK 均使旧确认作废。重开后原快照或确认来源无法核实也须重读对照。关闭过期提示后由用户重新保存，不自动重发。只传原问题给出的同名证据，服务端发现依据变化仍返回 CHECK。重定基准必须再次满足计划目标，受限重存不得改稿。
 
 *结果未知核对（外层/内层）*
 
 ```text
 verifyUnknown(attempt):
-  key = OpKey(project, action, attempt.opId)
-  lookup = await commands.receipt(Query(session, new UUID), key)
+  require same live session and pendingUnknown still owns attempt
+  lookup = await commands.receipt(Query(session, new UUID), attempt.key())
+  if session changed or attempt no longer pending: return
   if lookup.status != OK: keep AWAITING_VERIFY; show "查询失败，稍后核对"; return
-  inner = lookup.value.outcome      # 只有外层 OK 才读取
-  switch inner.status:
-    OK:
-      apply receipt as success once (same bindings/rebind/new input rules); acknowledge(key, Status.OK)
-      pendingUnknown.remove(attempt)
-    CHECK:
-      saveStatus=CHECK; apply internal problem/check UI; acknowledge(key, Status.CHECK)
-      pendingUnknown.remove(attempt); allow confirm with Evidence per confirmCheck
-    FAILED:
-      apply failure; acknowledge(key, Status.FAILED); pendingUnknown.remove(attempt); allow new op after
-    UNKNOWN/PENDING:
-      keep AWAITING_VERIFY/pendingUnknown; no new op/ack/clear/release
+  inner = lookup.value.outcome
+  if inner.status == UNKNOWN: keep AWAITING_VERIFY; return  # 不确认、不换号
+  onResult(attempt, inner)  # OK、CHECK、FAILED 同一落地路径，包含计划失败后的复验
 ```
 
 - `Lookup` 外层失败/查无记录不得改变原结论或触发重提；`receipt` 外层 OK 且内层 UNKNOWN/PENDING 继续保留原号。正常返回和恢复查回的持久化 OK、CHECK、FAILED 都在真实落实后按原状态调用 `acknowledge(Optional.of(session), key, status)`；`CREATE_PROJECT` 用 `Optional.empty()`；UNKNOWN 不确认。确认失败不改变回执，下次仍可经 `pending` 找回。
 - 保存期间继续编辑：保存 8 新建的成员若在输入 9 中已移除，按 `Binding.local` 转成正式成员待确认移除意图（章节加入 removed 并提示确认；分镜须重新 `usage` 查询/用户确认后形成 `Removal`，不得静默保留临时成员或绕过移除确认）；撤销栈同步按正式身份改绑，不能复活临时成员。已存同序稿仅在内容、基准、编辑关系一致时复用；同序异内容不得覆盖。
-- 计划内保存：`Write.step` 与正式业务同事务由 Core 推进 `DONE`；`SAVED` 只核实原成功回执键，不重复推进；`FAILED` 且手稿有效按 `READY_TO_ACCEPT` 恢复待采用后重存原手稿。具体状态与失败/未知分支见 §4.6 `PlanStepHandoff`。
+- 计划内保存：`Write.step` 与正式业务同事务由 Core 推进 `DONE`；`SAVED` 只核实原成功回执键，不重复推进；确定仅保存失败，按原稿复验、反馈 `READY_TO_ACCEPT` 成功并查回 `AWAITING_ACCEPTANCE` 后回到受限 `ACTIVE`，由用户重存原手稿。具体状态与失败/未知分支见 §4.6 `PlanStepHandoff`。
 
 **算法 F05-A6　撤销/重做（P1 A13）**
 
@@ -1823,7 +1839,8 @@ sequenceDiagram
     actor U as 作者
     participant TP as TxtImportController
     participant TM as TaskManager
-    participant PS as ProjectService/StructureService
+    participant SC as SaveCoordinator
+    participant PS as StructureService
     U->>TP: 选择 TXT，确认名称/备注
     TP->>TM: submit("读取原文", cancellable=true)
     TM-->>TP: 阶段进度/取消反馈
@@ -1837,19 +1854,24 @@ sequenceDiagram
         alt 取消
             TP-->>U: 退出预览，无 saveNovel、无正式写入
         else 确认
-            TP->>PS: saveNovel(Write(opId, mark, step), NovelEdit)
+            TP->>SC: 首导确认，经 submitChecked 核对
+            SC->>PS: saveNovel(Write, NovelEdit)
             alt OK
-                PS-->>TP: Receipt(Binding 原文+章版, versions)
-                TP->>PS: chapters/detail 读回核对（可选事件驱动）
+                PS-->>SC: Receipt(Binding 原文+章版, versions)
+                SC-->>TP: 落实结果并更新预览
+                TP->>PS: chapters 查询组合，另由资产查询读取详情
                 TP-->>U: 成功显示名称/创建方式/首版；进入章节编辑
             else CHECK
-                PS-->>TP: Problem(matches/differences/evidence)
+                PS-->>SC: Problem(matches/differences/evidence)
+                SC-->>TP: 落实结果并更新预览
                 TP-->>U: 展示重名/冲突；保留预览/输入；确认或取消
             else UNKNOWN
-                PS-->>TP: PENDING
+                PS-->>SC: PENDING
+                SC-->>TP: 落实结果并更新预览
                 TP-->>U: 待核对，保留 OpKey/草稿，不重提
             else FAILED
-                PS-->>TP: Problem
+                PS-->>SC: Problem
+                SC-->>TP: 落实结果并更新预览
                 TP-->>U: 保留预览与输入，显示原因
             end
         end
@@ -1867,7 +1889,7 @@ flowchart TD
     R --> W
     W --> C["改名/新增/删除确认/移动/正文校对/引用选择"]
     C --> A["每次编辑 seq++；自动暂存 NovelEdit 草稿（N、local/B、顺序、removed）"]
-    C --> S["点击保存：冻结完整 NovelEdit + Write"]
+    C --> S["点击保存：SaveCoordinator 核对后冻结完整 NovelEdit 与 Write"]
     S --> CR{"saveNovel 结果"}
     CR -->|"OK"| B["先按 Binding.local 改绑 N/M/B/C/成员/身份；再处理新输入；仅调序只增书版"]
     CR -->|"CHECK Change(B,C)/Change(N,current)"| CF["整单不写；保留完整章序/正文/草稿；对照 B 与 C 或 N 与现行组合；保留 M/采用 C/明确重定 B=C 或切回恢复重读"]
@@ -1894,7 +1916,7 @@ sequenceDiagram
     RP-->>SE: 选定整本 Ref 或 章 Ref+sourceNovel+chapterIndex
     U->>SE: 填名称/剧情/动作/对白，添加角色/场景/道具引用
     SE->>SE: 本地校验名称/至少一项内容/章节存在
-    SE->>SC: 保存冻结 AssetEdit + DraftMark + OperationId
+    SE->>SC: 保存脚本，经统一检查后冻结稿件并分配操作号
     SC->>C: save(Write, AssetEdit(kind=SCRIPT,...))
     C-->>SC: OK Receipt / CHECK / FAILED / UNKNOWN
     SC-->>SE: 应用结果；来源仍为所选具体版，不随原文新版变化
@@ -1921,8 +1943,8 @@ sequenceDiagram
         SH->>SH: 算命中槽位；只置换命中项
         U->>SH: 交换甲/丙，保持选中
         SH->>SH: 全序 [甲,乙,丙,丁] → [丙,乙,甲,丁]；非命中位不动
-        SH->>SC: saveShots(revision, full members, removed=[], filterScript)
-        SC->>St: saveShots(Write(mark))
+        SH->>SC: 提交完整编排意图，经 submitChecked 核对
+        SC->>St: saveShots(Write, ShotOrder)
         alt OK
             St-->>SC: Receipt(structureRevision/Bindings)
             SC-->>SH: 更新 order revision；取消标记/选中保持；不增无关内容版
@@ -1948,7 +1970,7 @@ flowchart TD
     F -->|"OK Usage"| H["列引用方/位置；用户确认?"]
     H -->|"取消"| G
     H -->|"确认"| I["Removal(assetId, usage.revision)；只从本地当前序列移除"]
-    I --> J["保存 ShotOrder：保留成员完整 + removed"]
+    I --> J["SaveCoordinator 核对后保存完整 ShotOrder 与 removed"]
     J --> K{"结果"}
     K -->|"OK"| L["新/副本得新身份；被移除仅退出编排，旧版/下游可追溯"]
     K -->|"CHECK STRUCTURE_CONFLICT"| M["保留本地/待移除；重读引用方/结构后重新确认"]
@@ -1961,32 +1983,41 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     actor U as 作者
-    participant E as EditTab/PlanStepHandoff
-    participant W as app 计划页
+    participant E as PlanStepHandoff
     participant P as UpdatePlanService
     participant S as SaveCoordinator
     participant C as Core
-    W->>E: Location(EDIT, plan, step, 精确目标)
-    E->>P: get(Query, plan) 只定位步骤/目标/前置（不发 STARTED）
-    alt 计划/步骤失效或目标不符
-        E-->>U: 仅查看/可暂存；正式保存被阻断；可显式退出计划上下文
-        U->>S: 尝试保存（仍计划上下文）
-        S-->>U: STATE_CONFLICT 阻断，Core 保存调用 0 次
-    else 有效且用户确认开始
-        U->>E: 点击“开始处理”
-        E->>P: feedback(Write(opId), Feedback(STARTED, 所见修订))
-        alt STARTED OK 且复验原稿/前置通过
-            P-->>E: step RUNNING；允许编辑/保存
-            U->>E: 编辑后确认保存
-            S->>C: 正式保存携带 Write.step（同事务推进 DONE）
-            C-->>S: Receipt（含 DONE 后步骤）
-            S->>S: 落实绑定后 acknowledge OK；不重复发 SAVED 推进
-        else STARTED 未知
-            E->>P: 仅按原反馈 OpKey 核对（receipt/pending），不重发
-            E-->>U: 待核对；正式保存仍阻断
-        else STARTED 失败/计划过期
-            E-->>U: 显式失效提示；可重读计划或退出计划上下文；不静默转普通保存
+    E->>P: 按 Location 读取计划，只定位不发 STARTED
+    opt 用户明确开始，步骤 READY 且目标和前置复验通过
+        E->>P: 独立反馈 STARTED，STARTING 期间阻断
+        E->>P: OK 后 get 复验 RUNNING，匹配才转 ACTIVE
+    end
+    opt 无在途或未决操作且用户明确确认退出
+        U->>E: EXITED，清空步骤和旧确认，不修改计划
+    end
+    U->>S: 保存、重确认或重定基准，统一进入 submitChecked
+    alt 无计划或 EXITED，独立提交条件满足
+        S->>C: 独立保存，Write.step 为空
+    else ACTIVE 且全部检查通过
+        S->>C: Write.step 为当前步骤 UUID
+        alt OK
+            C-->>S: Receipt，事务内已完成步骤
+            S->>P: 重读 DONE 与结果，不重复推进
+        else CHECK
+            S-->>U: 展示差异，重确认仍走统一检查
+        else 仅保存确定失败
+            S->>E: RESTORING，核实失败并复验原稿保护
+            E->>P: 核对 BLOCKED，必要时先单独反馈 FAILED
+            opt 同一手稿和前置均有效
+                E->>P: 另键反馈 READY_TO_ACCEPT
+                E->>P: OK 后查回 AWAITING_ACCEPTANCE，复验后转受限 ACTIVE
+                E-->>U: 仅可确认重存原稿，仍经统一检查
+            end
+        else UNKNOWN
+            S->>C: 只查原保存键，查明终态后走同一分支
         end
+    else 未开始、失效、在途、未决或确认过期
+        S-->>U: 无新操作号及保存调用，未知反馈仅按原反馈键核对
     end
 ```
 
@@ -2000,7 +2031,7 @@ sequenceDiagram
 | 版本/结构冲突 | 展示 `differences`/当前稿/差异；不自动合并 | 保留本地完整调整与顺序/草稿；旧版不变 | 查看后重定基准（新号）或取消/重载（先确认）；结构冲突重读后由用户重应用 |
 | 整书 N/M/B/C 冲突 | 展示 `Change(N,current)` 或 `Change(B,C)`，按 AssetId 对照现行组合/章版 | 整单不写；保留完整章序/正文/草稿；不静默跟随 C；移除不删章资产/指针 | 保留 M、采用 C、明确重定 B=C 后保留修改另存、或由核心视图切回/恢复后重读 |
 | 计划上下文失效/STARTED 未决 | 显式阻断正式保存并提示原因；只允许查看/暂存或核对原反馈 | 不静默转普通编辑；不新建保存号；不伪报失败 | 核对至终态、重读计划；只有用户明确退出计划上下文后才可普通保存 |
-| 计划内保存失败但手稿仍有效 | 按原失败结果落实；复验步骤/目标/前置/手稿与资源保护后以 `READY_TO_ACCEPT` 恢复待采用 | 不伪造成功；不自动推理/换页；已回滚业务无成功状态 | 恢复 `AWAITING_ACCEPTANCE` 后重存原手稿；反馈未知只核对原键 |
+| 计划内仅保存确定失败且手稿有效 | 落实失败，转 RESTORING，核实 BLOCKED 并复验目标、前置与手稿保护后反馈 `READY_TO_ACCEPT` | 不伪造成功，不自动推理或重存 | 反馈成功且查回 `AWAITING_ACCEPTANCE` 后转受限 ACTIVE，用户确认重存原手稿。反馈未知只查原键 |
 | 确定失败 FAILED | 定位字段/引用/原因 | 保留正文/顺序/引用/草稿 | 修正后新号重试；引用环展示 `cycle` |
 | 未知 UNKNOWN/PENDING | 保留原 `OpKey`/冻结快照，所有保存入口阻断新号 | 保留输入/草稿/必要保护；不把 PENDING 当失败；不确认/不清稿 | `pending`/`receipt` 核对外层/内层（含内层 CHECK）；终态落实后按原状态 acknowledge |
 | 保存期间继续输入 | 冻结 seq8；输入 seq9 留内存/草稿队列；回执先改绑主稿/嵌套成员/版本身份/结构依据 | 不用回执清空新输入；新成员被移除转正式待确认移除意图；同序异内容不覆盖 | 成功后 seq9 仍脏，按新基准暂存后再次保存 |
@@ -2087,7 +2118,7 @@ F04 已说明的共享类（`AssetEditorModule`、`DraftCoordinator`、`SaveCoor
 | --- | --- |
 | 职责 | 协调 TXT 选择、后台读取、单章/分章预览、用户调整、确认导入与取消；不自行写文件/资产 |
 | 主要字段 | `Session session`；`Path selectedFile`；`String source`；`SplitProposal proposal`；`String name/sourceNote/changeNote`；`DraftId draftId`；`SaveAttempt`（导入提交）；`Job<?> readJob`；`boolean previewing`；`UiScheduler ui` |
-| 关键方法 | `void chooseFile(Path p)`；`CompletionStage<Result<String>> readSource()`（`TaskManager.submit` + `Utf8TxtReader`，传配置的读取限额）；`void applySingleChapterMode()`；`void runAutoSplit()`（`ChapterSplitPlanner.plan`，P1；无标题自动回退单章）；`void adjust(...)`（改名/合并/拆分/移动边界/回退，校验覆盖）；`CompletionStage<Result<Receipt>> confirmImport()`（校验名称非空、proposal 有效；构 `NovelEdit(base=null, source, chapters,...)`；`SaveCoordinator.saveNovel`；计划步骤有效时 `Write.step`）；`void cancel()`（取消读取/预览，无保存，无残留） |
+| 关键方法 | `void chooseFile(Path p)`；`CompletionStage<Result<String>> readSource()`（`TaskManager.submit` + `Utf8TxtReader`，传配置的读取限额）；`void applySingleChapterMode()`；`void runAutoSplit()`（`ChapterSplitPlanner.plan`，P1；无标题自动回退单章）；`void adjust(...)`（改名/合并/拆分/移动边界/回退，校验覆盖）；`CompletionStage<Result<Receipt>> confirmImport()`（校验名称非空、proposal 有效；构 `NovelEdit(base=null, source, chapters,...)`；经 `SaveCoordinator.save` 校验后由 `StructureService.saveNovel` 提交，首导无原稿，不带计划步骤）；`void cancel()`（取消读取/预览，无保存，无残留） |
 | 异常 | 非法 UTF-8/空文件：读取失败显示原因，无 `source` 进入保存；超读取限额明确失败不截断；确认名称为空定位；`CHECK` 展示重名/差异；`UNKNOWN` 保留 `DraftMark`/`OpKey` 待核对（所有保存入口阻断新号）；取消/关闭不产生资产 |
 | 依赖 | `Utf8TxtReader`、`ChapterSplitPlanner`、`StructureService`、`SaveCoordinator`、`TaskManager`、`UiScheduler` |
 
@@ -2102,7 +2133,7 @@ F04 已说明的共享类（`AssetEditorModule`、`DraftCoordinator`、`SaveCoor
 | --- | --- |
 | 职责 | 已有原文的章节加载、编辑、增删改序、校对、草稿恢复、NovelEdit 提交、绑定改绑与冲突 |
 | 主要字段 | `Session session`；`Ref novelAsset`；`NovelEditState state`；`AssetQueryService queries`；`StructureService structures`；`DraftCoordinator drafts`；`SaveCoordinator saves`；`EditUndoController undo`；`PlanStepHandoff planStep`；`UiScheduler ui`；`boolean disposed` |
-| 关键方法 | `CompletionStage<Result<Detail>> load(Ref currentNovel)`：`queries.detail(currentNovel)` 得 `NovelContent`/名称/`linkRevision`；调用 `structures.chapters(query,currentNovel)` 按章 AssetId 建索引得锁定章版 `M`；逐章 `detail(M.chapter)` 读取正文；对每个已有章另调 `queries.summary(query, chapterAssetId)` 取独立当前版 `C`；设置 `N=currentNovel`、`B=M`、`currentNovel=currentNovel`，全部完成后进入可编辑；任一章节读取失败显示原因+重试，不用空正文冒充；`openDraft(DraftId)`：按草稿 N 还原 M、另查 C，不重写 B、不自动跟随 C；`void addChapter()`（`new DraftId`、assetId=null、B=null、title="新章节"/可改、body=""）；`void renameChapter(int,String)`/`moveChapter(int,to)`/`editBody(int,String)`/`requestRemoveChapter(int)`（确认；原成员记录 removed，旧章资产/指针不动）；`Result<NovelEdit> buildNovelEdit(long seq)` 调用 §3.2.6 `saveNovelDecision` 生成完整有序 `NovelEdit(base=N 或 null, source first/null, chapters(local,B), removed, notes)`；`CompletionStage<Result<Receipt>> save()`（计划校验通过后由 `SaveCoordinator` 调 `structures.saveNovel`）；`void applyBindings(Receipt)`（先改绑主稿 Binding.local 和章节 Binding.local：N=saved、章 base=saved、重读新组合 M、summary C；首导后 `firstImport=false`、`source=null`、`original=null`；再处理后续新输入/移除新成员意图）；`void exitPlanContext()`（显式退出计划上下文后允许普通保存）；`void close()` |
+| 关键方法 | `CompletionStage<Result<Detail>> load(Ref currentNovel)`：`queries.detail(query, currentNovel)` 得 `NovelContent`/名称/`linkRevision`；调用 `structures.chapters(query,currentNovel)` 按章 AssetId 建索引得锁定章版 `M`；逐章 `queries.detail(query, M)` 读取正文；对每个已有章另调 `queries.summary(query, chapterAssetId)` 取独立当前版 `C`；设置 `N=currentNovel`、`B=M`、`currentNovel=currentNovel`，全部完成后进入可编辑；任一章节读取失败显示原因+重试，不用空正文冒充；`openDraft(DraftId)`：按草稿 N 还原 M、另查 C，不重写 B、不自动跟随 C；`void addChapter()`（`new DraftId`、assetId=null、B=null、title="新章节"/可改、body=""）；`void renameChapter(int,String)`/`moveChapter(int,to)`/`editBody(int,String)`/`requestRemoveChapter(int)`（确认；原成员记录 removed，旧章资产/指针不动）；`Result<NovelEdit> buildNovelEdit(long seq)` 调用 §3.2.6 `saveNovelDecision` 生成完整有序 `NovelEdit(base=N 或 null, source first/null, chapters(local,B), removed, notes)`；`CompletionStage<Result<Receipt>> save()`（计划校验通过后由 `SaveCoordinator` 调 `structures.saveNovel`）；`void applyBindings(Receipt)`（先改绑主稿 Binding.local 和章节 Binding.local：N=saved、章 base=saved、重读新组合 M、summary C；首导后 `firstImport=false`、`source=null`、`original=null`；再处理后续新输入/移除新成员意图）；`void exitPlanContext()`（显式退出计划上下文后允许普通保存）；`void close()` |
 | 异常/约束 | 空标题本地定位；章名重复/重名由 Core CHECK；`CHECK/VERSION_CONFLICT` 附 `Change(N,current)` 或 `Change(B,C)` 整单不写，保留完整本地调整与草稿并展示具体差异；不静默跟随 C、不自动合并；历史整书未对照或未切回/恢复时不得直接提交；`UNKNOWN` 保留未决原键，所有保存入口阻断；读取失败保留旧输入；`chapter.body` 纯文本；计划上下文失效时阻断保存 |
 | 依赖 | `AssetQueryService`、`StructureService`、`DraftCoordinator`、`SaveCoordinator`、`EditUndoController` |
 
@@ -2127,17 +2158,27 @@ F04 已说明的共享类（`AssetEditorModule`、`DraftCoordinator`、`SaveCoor
 
 **6. `EditUndoController` / `UndoStack` / `UndoCommand` / `org.panelweft.editor.service`**（P1，参见 F04 类 16）
 
-| 为各类 `EditState` 提供命令实现：`SetFieldCommand`（文本/字段前后值）、`ReorderChaptersCommand`/`ReorderShotsCommand`（前后有序 local/asset 标识）、`ChangeLinkCommand`（槽位前后 Ref/Link）、`InsertItemCommand`/`RemoveItemCommand`/`CopyItemCommand`（未提交章节/分镜增删复制）。`apply/revert(EditState)` 只改内存状态，不改任何正式对象；`undo/redo` 成功后通过 `DraftCoordinator.markNewEdit()` 递增序号并安排暂存。保存成功后按 `Binding.local` 将命令内临时成员改绑为正式 `AssetId/Ref`；不能复活临时成员、不能绕过移除确认；无法映射的命令裁剪并提示。 |
+- 为各类 `EditState` 提供命令实现：`SetFieldCommand`（文本/字段前后值）、`ReorderChaptersCommand`/`ReorderShotsCommand`（前后有序 local/asset 标识）、`ChangeLinkCommand`（槽位前后 Ref/Link）、`InsertItemCommand`/`RemoveItemCommand`/`CopyItemCommand`（未提交章节/分镜增删复制）。`apply/revert(EditState)` 只改内存状态，不改任何正式对象；`undo/redo` 成功后通过 `DraftCoordinator.markNewEdit()` 递增序号并安排暂存。保存成功后按 `Binding.local` 将命令内临时成员改绑为正式 `AssetId/Ref`；不能复活临时成员、不能绕过移除确认；无法映射的命令裁剪并提示。
 - 编辑器 `TextArea` 通过事件过滤器消费快捷键并调用 `EditUndoController`；没有可撤销/重做时 `WorkspaceTab.enabled()` 不含相应 `TabAction`；切换对象/项目/重开 `clear()`；正式保存保留栈（保存后撤销产生草稿）。
 
 **7. `PlanStepHandoff` / `org.panelweft.editor.service`（A-D02 必选，计划内编辑）**
 
-- 职责：只处理 `Location.plan/step` 导致的手工步骤上下文；普通编辑（无 `plan/step`）不启用。不实现计划视图、不创建/修改计划、不重试推理。字段：`UpdatePlanService plans`；`Session session`；`UUID planId`；`UUID stepId`；`Step step`（最新读取）；`long expectedRevision`；`Ref targetBase`；`List<Requirement> inputs`；`PlanMode mode`（`LOCATED`/`STARTING`/`ACTIVE`/`BLOCKED`/`EXITED`/`FEEDBACK_UNKNOWN`）；`Write activeFeedbackWrite`/`OpKey activeFeedbackKey`；`UUID activeStep`；`String blockReason`。
-- `CompletionStage<Result<Optional<StepContext>>> load(Location target)`：仅当 `target.plan()!=null && target.step()!=null` 时调用 `plans.get(new Query(session,new UUID), planId)`，查找 `stepId`；保留计划、步骤、所见的 `expectedRevision` 与 `StepSpec` 精确目标 `base`、`inputs`、`issues`；打开只定位，**不发 STARTED**。`get` 失败/步骤不存在/步骤目标与 `Location` 目标或编辑基准不一致：仍允许查看与暂存草稿，但 `mode=BLOCKED`，`canSave()=false`，界面明确显示原因和“重读计划/退出计划上下文”。
-- 用户确认开始：先重新 `get` 并确认所见修订、步骤状态 `READY`、目标原稿与输入/前置成果仍匹配；以新 `OperationId` 调用 `plans.feedback(Write(session, feedbackOp, null, null, null), Feedback(planId, stepId, expectedRevision, Fact.STARTED, null, null, null, null))`；`mode=STARTING`，反馈在途时正式保存阻断。反馈 `OK` 后再核实 `get` 返回步骤为 `RUNNING`/目标/前置可用，才 `mode=ACTIVE` 并允许按计划编辑保存；反馈 `FAILED/CHECK` 显示并 `mode=BLOCKED`，不静默转普通编辑；反馈 `UNKNOWN` 保留原反馈 `OpKey`/固定快照，`mode=FEEDBACK_UNKNOWN`，只按原 `OpKey` 用 `receipt`/`pending` 核对（外层 OK 后内层 OK/CHECK/FAILED 按原状态落实并 `acknowledge`，内层 UNKNOWN 保持），禁止新号重发。
-- `canSave()`：仅 `mode==ACTIVE` 且 `activeStepId()!=null` 且目标/基准/前置仍有效返回 true；其它任何情况返回 false 并给 `blockReason`。`activeStepId()` 返回 `UUID`（不是 Long），只取当前 ACTIVE 步骤标识；`SaveCoordinator.save()` 必须调用 `canSave()`，失效时 `FAILED/STATE_CONFLICT` 且 **Core 保存调用为零**；`PlanStepHandoff` 的失效不会静默把 `Write.step` 置空。只有用户明确点击“退出计划上下文”并确认后 `mode=EXITED`，清空 `activeStepId`；此时普通编辑可独立保存（不带 `Write.step`），计划原步骤保持不变。
-- 正式保存带 `Write.step=activeStepId`，由 Core 在同一事务内推进步骤 `DONE`。A 不把 `Feedback(Fact.SAVED)` 作为完成推进；`SAVED` 仅可按原成功回执键核实已有结果，不重复推进/不重复创建。
-- `feedbackReadyToAcceptAfterSaveFailure(SaveAttempt failedAttempt)`：仅对**确定保存失败**（非 CHECK、非 UNKNOWN）且手稿/草稿仍有效并受保护时，重新 `get` 计划、复验步骤仍为本步、目标/原稿/前置/输入与资源保护有效；用新 `OperationId` 反馈 `READY_TO_ACCEPT`（`task=null, attempt=null, saved=null`）并等待结果：`OK` 后步骤为 `AWAITING_ACCEPTANCE`，允许用户重存原手稿并重新带原 `step`；反馈 `UNKNOWN` 只查原反馈 `OpKey`，不重发；反馈失败/依据失效显示原因并阻断。若保存结果 UNKNOWN，先按原 `SaveAttempt` 的 `OpKey` 查 `receipt`/`pending`；确认已提交则按 OK 落实并 `DONE`，确认失败且手稿有效才走上述 `READY_TO_ACCEPT`；未确定保持待核对，不伪报失败、不重做。
+- 职责：只处理 `Location.plan/step` 导致的手工步骤上下文；普通编辑（无 `plan/step`）不启用。不实现计划视图、不创建/修改计划、不重试推理。字段：`UpdatePlanService plans`；`Session session`；`UUID planId`；`UUID stepId`；`Step step`（最新读取）；`long expectedRevision`；`Ref targetBase`；`List<Requirement> inputs`；`PlanMode mode`（`LOCATED`/`STARTING`/`ACTIVE`/`RESTORING`/`BLOCKED`/`EXITED`/`FEEDBACK_UNKNOWN`）；`Write activeFeedbackWrite`/`OpKey activeFeedbackKey`；`UUID activeStep`；`String blockReason`；`SaveAttempt retrySource`（仅重存原手稿时使用）。
+- `CompletionStage<Result<Optional<StepContext>>> load(Location target)`：仅当 `target.plan()!=null && target.step()!=null` 时调用 `plans.get(new Query(session,new UUID), planId)`，查找 `stepId`；保留计划、步骤、所见的 `expectedRevision` 与 `StepSpec` 精确目标 `base`、`inputs`、`issues`；两个标识都空按普通编辑，仅缺其一则阻断。两者齐全时 `mode=LOCATED`，打开只定位，**不发 STARTED**。`get` 失败/步骤不存在/不是 `Work.MANUAL`/步骤目标与 `Location` 目标或编辑基准不一致：仍允许查看与暂存草稿，但 `mode=BLOCKED`，`canSave()=false`，界面明确显示原因和“重读计划/退出计划上下文”。
+- 用户确认开始：先重新 `get` 并确认所见修订、步骤状态 `READY`、目标原稿与输入/前置成果仍匹配；以新 `OperationId` 调用 `plans.feedback(Write(session, feedbackOp, null, null, stepId), Feedback(planId, stepId, expectedRevision, Fact.STARTED, null, null, null, null))`；`mode=STARTING`，反馈在途时正式保存阻断。反馈 `OK` 后再核实 `get` 返回步骤为 `RUNNING`/目标/前置可用，才 `mode=ACTIVE` 并允许按计划编辑保存；反馈 `FAILED/CHECK` 显示并 `mode=BLOCKED`，不静默转普通编辑；反馈 `UNKNOWN` 保留原反馈 `OpKey`/固定快照，`mode=FEEDBACK_UNKNOWN`，只按原 `OpKey` 用 `receipt`/`pending` 核对（外层 OK 后内层 OK/CHECK/FAILED 按原状态落实并 `acknowledge`，内层 UNKNOWN 保持），禁止新号重发。
+- `canSave()` 与 `activeStepId()` 按下表联合取值。上下文读取、会话及有效性判断由 `submitChecked` 统一执行。计划变化立即撤销先前授权，复验前只允许查看、暂存和核对。未决或在途保存、反馈及恢复期间禁止通过退出或切换绕过核对。
+
+| 本地上下文 | 必须具备的依据 | 保存决策 |
+| --- | --- | --- |
+| 无计划，或用户明确确认退出后 `EXITED` | 退出清空活动步骤、重存授权与旧确认，不改变原计划。对象仍在也允许独立编辑 | 通过其他检查后独立保存，`Write.step=null` |
+| `ACTIVE` 普通处理 | `STARTED` 成功并重读为 `RUNNING`，计划修订、步骤、目标、输入和前置成果匹配 | `canSave=true`，用当前步骤 UUID |
+| `ACTIVE` 受限重存 | `READY_TO_ACCEPT` 已成功，重读为 `AWAITING_ACCEPTANCE`，另有有效 `retrySource`，用户确认的仍是受保护的同一原稿 | 仅此稿 `canSave=true`，用同一步骤 UUID。变更内容或资源不得沿用授权 |
+| `LOCATED / STARTING / RESTORING / BLOCKED / FEEDBACK_UNKNOWN` 或任一依据不符 | 含反馈未终结、目标失效、计划修订过期、完成后再次操作 | `canSave=false`，显示原因，无新保存号、无 Core 保存调用。不能将空步骤当作普通模式 |
+
+- `activeStepId()` 仅在有效 `ACTIVE` 下返回 UUID。`EXITED` 时 `canSave=true` 且步骤为空。`get` 和各反馈的回调必须匹配当前会话、计划、步骤与本次请求，迟到回调不得激活旧上下文。
+- 正式保存带 `Write.step=activeStepId`，由 Core 在同一事务内推进步骤 `DONE`。接到成功回执停用本步保存（本地 `BLOCKED`，原因“已提交”），按 `plans.get` 核对步骤与产出，重读失败只补读。A 不把 `Feedback(Fact.SAVED)` 作为完成推进；`SAVED` 仅可按原成功回执键核实已有结果，不重复推进/不重复创建。
+- `beginRecovery` 和 `feedbackReadyToAcceptAfterSaveFailure(SaveAttempt failedAttempt)` 只响应带步骤保存的确定 FAILED。先转 `RESTORING`，核对原失败键与计划身份。若步骤仍为本次 RUNNING 或 AWAITING_ACCEPTANCE，按所见修订用独立键反馈 `Fact.FAILED` 记录原因，已由 Core 确认同次 BLOCKED 则跳过。重读 BLOCKED 后，仅当失败限于保存且目标、原稿、输入、前置成果、草稿次序与资源保护全部有效，才以另一操作号和最新修订反馈 `READY_TO_ACCEPT`，手工步骤的 `task/attempt/saved` 均为空。收到 OK 并重新 `get` 验明同一步骤的 `AWAITING_ACCEPTANCE` 及上述条件，设置 `retrySource=failedAttempt` 并返回受限 `ACTIVE`。由用户重新确认带同一步骤保存，不自动提交。
+- 每次计划反馈的 `Write.step` 与 `Feedback.step` 指向同一步骤，反馈写入不携带编辑器草稿。任一反馈失败、返回 CHECK 或依据不符均转 `BLOCKED` 并显示原因，保留稿件。反馈未知转 `FEEDBACK_UNKNOWN`，保留各自原键与所处阶段，仅按原反馈键核对。查明终态只恢复该阶段一次，落实后按原状态确认交付。保存未知仅查原保存键，禁止反馈失败或就绪。成功反馈后复读失败保持阻断，补读时不得重发反馈。重开后无法核实原手稿时不得恢复重存授权。
 
 **8. `EditorTabProvider` / `EditTab` 的 `Location` 解析与视图分发**
 
@@ -2165,8 +2206,8 @@ F04 已说明的共享类（`AssetEditorModule`、`DraftCoordinator`、`SaveCoor
 | `EditUndoController.undo()/redo()` | 无 | `CompletionStage<Result<Unit>>`；无栈/应用失败显示原因 | `DraftCoordinator` |
 | `DraftCoordinator.putNow(DraftMark, Edit)` | 冻结快照 | `CompletionStage<Result<DraftHead>>`；迟到结果由回调丢弃 | `DraftService.put` |
 | `PendingRecoveryCoordinator.scan()` | 标签激活/重开 | `CompletionStage<Result<List<PendingOperation>>>`；查无记录不判失败 | `ProjectService.pending` |
-| `PlanStepHandoff.canSave()/activeStepId()` | 当前计划上下文 | `boolean`/`UUID`；失效阻断且 `blockReason` 非空；只有 ACTIVE 可保存 | `UpdatePlanService`、`SaveCoordinator` |
-| `PlanStepHandoff.feedbackReadyToAcceptAfterSaveFailure(...)` | 确定保存失败且手稿有效 | `CompletionStage<Result<Receipt>>`；失败/未知只核对原反馈键 | `UpdatePlanService`、`ProjectService`、`AssetCommandService` |
+| `PlanStepHandoff.canSave()/activeStepId()` | 上下文、稿件及复验结果 | `boolean`/可空 `UUID`。EXITED 可独立保存，ACTIVE 仅按表中授权带步骤保存，其他状态阻断 | `UpdatePlanService`、`SaveCoordinator` |
+| `PlanStepHandoff.feedbackReadyToAcceptAfterSaveFailure(...)` | 计划内确定保存失败 | `CompletionStage<Result<Receipt>>`。反馈失败阻断，未知仅核对原反馈键，成功后复验才恢复受限 ACTIVE | `UpdatePlanService`、`ProjectService`、`AssetCommandService` |
 
 #### 3.2.9 应说明的问题与限制
 
@@ -2351,11 +2392,13 @@ flowchart LR
     SVC -->|"回调任意线程"| UI["UiScheduler.run（Platform.runLater）"]
     UI -->|"核对 session/request/generation/标签存活"| FX
     FX -->|"submit 长任务"| TM["TaskManager（I/O/准备/读取/筛选读取）"]
-    TM -->|"JobControl.report/cancel"| FX
+    TM -->|"JobView 进度与 Job.completion 结果"| UI
+    FX -->|"TaskManager.cancel(session, job)"| TM
+    TM -->|"后台作业"| WORK["JobControl.report 与 cancellationRequested"]
 ```
 
 - 所有 JavaFX 节点构造、属性读写、`ListView/TableView` 更新、`TextArea` 读写、`DialogPane` 显示只在 JavaFX Application Thread；禁止在 FX 同步等待或在 FX 构造会触发解码的图片。后台文件/图片解码交公共 I/O 与计算池，图片句柄与流在后台解码结束后立即关闭（异常/取消/迟到同样关闭）；控制器业务规则/纯算法（`ChapterSplitPlanner`、`ShotOrderPlanner`、`Utf8TxtReader` 解码核心）可在测试线程/后台执行，结果不可变后再回 FX。
-- 所有 `CompletionStage` 回调、`TaskManager.Job.completion`、`EventBus` 回调先进入 `UiScheduler.run`（生产 `Platform.runLater`，测试可手动队列/同步），再复核 `标签未关闭 && location.session() == currentSession && request/generation 未变`；不满足则直接丢弃（不弹错、不改当前视图），必要时关闭已取得句柄/释放准备。
+- 所有 `CompletionStage` 回调、`Job.completion`、`EventBus` 回调先进入 `UiScheduler.run`（生产 `Platform.runLater`，测试可手动队列/同步），再复核 `标签未关闭 && location.session() == currentSession && request/generation 未变`；不满足则直接丢弃（不弹错、不改当前视图），必要时关闭已取得句柄/释放准备。
 - 不阻塞 FX 线程等待 `get()/join()`；不自行创建线程池。长耗时操作（TXT 读取、批量 prepare/import、筛选全量详情读取、图片字节读取、保存异步）通过 `TaskManager.submit` 或 Core 返回的 `CompletionStage` 执行；`JobControl.report` 的 `Progress.stage` 只描述当前阶段，总量不明 `total=null`，不虚报百分比；`cancellationRequested` 在工作循环/文件间/等待段间检查；关键写先完成或交给 Core 决定，不能强杀。
 - 每个视图/查询持有 `RequestToken`/generation：条件变化、刷新、选择变更、项目切换、标签关闭都递增；回调只对最新 token 生效；`Query.request` 每次新查询生成 UUID，翻页沿用；事件刷新不覆盖有脏编辑的输入，只标记“外部有更新”/提供查看。
 - 关闭/取消：`WorkspaceTab.close()` 幂等，顺序：置 disposed→取消本地可取消作业/定时器→关闭 EventBus 订阅→释放预览句柄/缓存→清空 UI 控制器引用；不调用 `save`/`discard`/`publish`；迟到的 Core 结果因 disposed/session 不符被丢弃（正式结果仍可由 `pending/receipt` 在重开找到）。
@@ -2365,8 +2408,8 @@ flowchart LR
 
 **离开保护流程（`WorkspaceTab.requestLeave` / `discardConfirmed`）**
 
-1. 标签若有关键未决（`SaveCoordinator.pendingUnknown`/保存 `SUBMITTING`/`AWAITING_VERIFY`、计划反馈 UNKNOWN、导入项 UNKNOWN、手修 UNKNOWN、草稿丢弃/读取未完成）：
-   - 不得以旧答复关闭；显示待核对原因与 `[核对]`；`requestLeave` 返回 `Result<Leave.CANCEL>`（或保留页）；用户核对至终态/确定失败后才进入普通离开；
+1. 标签若有关键未决（`SaveCoordinator.pendingUnknown`/保存 `SUBMITTING`/`AWAITING_VERIFY`、计划反馈在途、恢复中或 UNKNOWN、导入项 UNKNOWN、手修 UNKNOWN、草稿丢弃/读取未完成）：
+   - 不得以旧答复关闭；显示待核对原因与 `[核对]`；`requestLeave` 返回 `Result<Leave>`（OK，值为 `Leave.CANCEL`）（或保留页）；用户核对至终态/确定失败后才进入普通离开；
    - 本地可取消作业（TXT 读取/预览/无提交的批量准备）可取消并标未开始；已提交的批量操作保留其成功项与 UNKNOWN 原号，停止等待需用户知情并确认（原操作由 Core pending 保留，重开核对）。
 2. 无脏编辑、无可取消未完成项：`requestLeave` 返回 `OK Leave.CLEAN`。
 3. 有脏编辑：在标签内容区展示三选一保存/放弃/取消：
@@ -2419,7 +2462,7 @@ sequenceDiagram
 
 - A→Core：所有正式查询/写通过 `core-api` 接口与 DTO；A 不读/写 Core 表或项目资源文件；不构造 `CoreParticipant`；不调用 B/GenerationPort；不通过工作台服务表查找服务，全部构造器注入。
 - A→工作台：只实现 `NavigationContribution`/`ToolPaneProvider`/`TabProvider`/`WorkspaceTab` 并提供 `Location`；项目/设置等由组长外壳管理；导出/生成/核心版本视图入口不属 A；从 Core 复核视图定位到 A 编辑页时，A 按 `Location(EDIT, session, asset/exact, linkPosition?)` 定位到对应字段/引用区域（如 `linkPosition` 非空则高亮对应引用槽位；不存在的 `linkPosition` 显示原因不自动换版），不清空当前标签未保存内容。
-- 计划步骤（A-D02）：只有 `Location.plan/step` 存在时 `PlanStepHandoff` 启用；普通编辑无 `plan/step` 不受影响。打开只定位，查看/暂存允许，但不发 STARTED；用户明确确认开始后，A 按所见修订反馈 `STARTED`（独立 `OperationId`），核实 `get` 的步骤/原稿/前置成果后才转为可保存。任何计划读取失败、步骤/目标不符、修订过期、反馈在途/失败/未知都使 `canSave()=false` 并在保存入口阻断，**不静默转普通编辑、Core 保存调用为零**；只有用户明确确认退出计划上下文后，才可普通保存且不带 `Write.step`。有效时正式保存携带 `Write.step`（UUID），由 Core 同事务推进 `DONE`；A 不把 `SAVED` 当推进手段（仅可按原成功回执键核实）。任一反馈/保存结果未知只按原 `OpKey` 查 `receipt`/`pending`（外层 OK 才读内层，含内层 CHECK），不重发、不伪报失败；确认保存失败且手稿/草稿仍有效并受保护时，复验计划/步骤/目标/前置后反馈 `READY_TO_ACCEPT` 恢复 `AWAITING_ACCEPTANCE` 并允许重存原手稿；反馈未知仍只核对原键。A 不创建/修改计划、不推进其他步骤、不自动推理；详细计划视图仍属组长。
+- 计划步骤（A-D02、A-R01、A-R02）遵循 §3.2.8.2 类 7 的唯一决策表与 §3.2.6 F05-A5 的 `submitChecked`。无计划或显式 EXITED 可独立保存，有效 ACTIVE 必须带步骤 UUID，其余阻断。打开只定位，用户确认开始才反馈 STARTED。任一反馈或保存未知只查各自原键。仅保存失败且原稿有效时，经 READY_TO_ACCEPT 成功并复查 AWAITING_ACCEPTANCE 回到受限 ACTIVE。Core 在正式保存事务内推进 DONE，SAVED 只核对原成功键。A 不创建或修改计划结构，不推进其他步骤，不自动推理。计划视图由组长负责。
 - 跨模块数据归属：A 只把正式结果交 Core 保存；B 读取 A 保存的原文/设定/脚本/分镜版本由 Core 查询，A 不直接调用 B；A 不设计页面/导出/候选。A 的成功事件由 Core 在事务提交后发布；A 不自行 `publish` 正式写入事件；事件订阅失败不撤销提交。
 
 ### 4.7 错误处理与日志脱敏
@@ -2427,7 +2470,7 @@ sequenceDiagram
 - 统一错误处理：`Problem.code -> 文案/定位/允许动作` 映射（见 §4.1 表）；`Problem.diagnostic` 以文字显示给维护者，可复制/记录；`matches/differences/cycle/waiting/evidence` 原样展示但不改写 DTO；不把异常 `toString/stackTrace` 直接展示；日志只记录模块、操作类型、脱敏诊断号、对象 ID/版本号、阶段、结果归类；不记录完整正文、原图/图像字节、路径敏感段、凭据（A 不接触凭据）、原始服务报文或未脱敏堆栈。
 - 本地校验与 Core 权威校验：名称去首尾空白非空、章节标题非空、脚本至少一项内容、来源章节存在性、选择引用可用性等本地尽早提示；最终重名、引用归属/自环/环、版本/结构冲突、资源可读性仍以 Core 返回为准，A 不把本地判断当永久结论或绕过 Core。
 - 可重试性：`Result` 未带统一 retryable 字段；A 按 §4.1 映射：明确 `FAILED` 且问题可修正才允许用户点击重试（新号除非原操作原样核对）；`CHECK` 需用户选择；`UNKNOWN` 只能核对不能重提；取消/重复操作按输入上下文禁用按钮。没有静默自动重试写命令。
-- 资源预算/限额：`DecodeBudget` 属 Core/app 共享机制，A 通过 `ResourceService` 返回的 `INVALID_ARGUMENT`（单图/原文硬超限、尺寸非法）与 `RESOURCE_BUSY`（并发预算不足/占用）区分临时不可用与原件损坏；失败保留已成功项/输入，不改 `Access`、不登记 `BROKEN`、不把限额失败计入正式回执；原文读取限额由 A 显式校验，超限明确失败且不截断。
+- 资源预算/限额：`DecodeBudget` 属 Core/app 共享机制，A 通过 `ResourceService` 返回的 `INVALID_ARGUMENT`（单图硬超限、尺寸非法）与 `RESOURCE_BUSY`（并发预算不足/占用）区分临时不可用与原件损坏；失败保留已成功项/输入，不改 `Access`、不登记 `BROKEN`、不把限额失败计入正式回执；原文读取限额由 A 显式校验，超限明确失败且不截断。
 
 ---
 
@@ -2435,7 +2478,7 @@ sequenceDiagram
 
 ### 5.1 已确定的公共语义与落实位置（不再作为待确认接口/范围问题）
 
-本轮按冻结契约、组长详细设计 v0.2 与 PR #8 评审结论，把以下语义固化在本模块设计中；不再保留相互排斥的实现或改公共签名的备选：
+本轮按冻结契约、组长详细设计 v1.0 与 PR #8 评审结论，把以下语义固化在本模块设计中；不再保留相互排斥的实现或改公共签名的备选：
 
 | 编号 | 已确定规则 | 本文落实位置 | 测试计划对应 |
 | --- | --- | --- | --- |
@@ -2449,9 +2492,9 @@ sequenceDiagram
 | C-A08 | 计划内手工步骤按 A-D02 落实（打开只定位、确认后 STARTED、失效阻断正式保存、显式退出才能普通保存、保存带 `Write.step`、失败有效手稿 `READY_TO_ACCEPT`、未知只核对、`SAVED` 只核实不推进） | §3.2.6 F05-A5、§3.2.8 类 7、§4.6、§3.2.10 F05-UI2 | A-DD-T42、T43、T35、T36 |
 | C-A09 | 保存后可保留本会话撤销栈，撤销只产生新次序草稿；关闭或换对象不沿用 | §3.1.8 类 16、§3.2.6 F05-A6、§3.2.8 类 6 | A-DD-T32 |
 | C-A10 | 项目交接由 app 统一协调；A 不重复导航、不递归打开、不预清旧页、不自行建会话 | §3.1.6 F04-A1、§3.1.8 类 4、§4.4、§4.5 | A-DD-T01～T03、T38、T40 |
-| A-D02 计划失效 | 失效阻断正式保存且普通保存调用为零，不静默转普通编辑 | §3.2.8 类 7、§4.6、F05-UI2、F05-P6 | A-DD-T42、T43 |
-| A-D03 章版基准 | 同时保留 N（整书基准）、M（组合锁定章版）、B（章编辑基准）、C（章当前版）；B≠C 显式 CHECK `Change(B,C)`；纯调序只增书版，移除不动章资产/指针 | §3.2.3、§3.2.4、§3.2.6 `saveNovelDecision`、§3.2.8 类 3、F05-UI2 | A-DD-T25、T44、T45 |
-| A-D04 保存状态机 | 所有入口检查未决 `SaveAttempt`；外层 OK 才读内层并处理 CHECK；保存成功先改绑主稿/嵌套成员/版本身份/结构依据再冻结暂存新输入；同序异内容不覆盖；新成员被移除转正式待确认移除；撤销栈按正式身份改绑 | §3.1.8 类 11/12/16、§3.2.6 F05-A5/A6、§4.2 | A-DD-T33～T39、T42、T43 |
+| A-D02、A-R01 计划保存 | 无计划或明确退出时独立保存，有效 ACTIVE 带步骤，其余情况阻断。原稿重存须复查待采用 | §3.2.8 类 7、§4.6、F05-UI2、F05-P6 | A-DD-T42、T43 |
+| A-D03、A-R03 章版基准 | 同时保留 N（整书基准）、M（组合锁定章版）、B（章编辑基准）、C（章当前版）；修改章内容且 B≠C 显式 CHECK `Change(B,C)`；纯调序只增书版，移除不动章资产/指针 | §3.2.3、§3.2.4、§3.2.6 `saveNovelDecision`、§3.2.8 类 3、F05-UI2 | A-DD-T25、T44、T45 |
+| A-D04、A-R02 保存状态机 | 所有入口经过 `submitChecked`，检查未决 `SaveAttempt`，已消费或失效的确认不得再提交；外层 OK 才读内层并处理 CHECK；保存成功先改绑主稿/嵌套成员/版本身份/结构依据再冻结暂存新输入；同序异内容不覆盖；新成员被移除转正式待确认移除；撤销栈按正式身份改绑 | §3.1.8 类 11/12/16、§3.2.6 F05-A5/A6、§4.2 | A-DD-T33～T39、T42、T43 |
 | A-D06 引用与版本 | 图片按所选 `Ref` 调用 `detail`，`VersionInfo.content()` 是 `Access` 不能强转；从 `Detail.content()` 的 `ImageContent.resource()` 取资源号；明确 `SOURCE→NOVEL/CHAPTER`、`SCRIPT→SCRIPT`、`CHARACTER/SCENE/PROP`、`REFERENCE_IMAGE→IMAGE`、`MATERIAL→IMAGE/FRAME` 的适用条件；批量导入无 DraftMark、恢复按操作键/批次/资源 | §3.1.6 F04-A3/A4、§3.2.4 表 F05-2、§3.1.8 类 8、§3.2.8 类 4/5 | A-DD-T07、T08、T09～T11、T26、T27 |
 | A-D07 夹具与环境 | 按夹具真实能力分层，不能以 Fake 较窄范围限制正式业务；DecodeBudget/J23/J24 对齐；原文受控读取/内存实测/超限失败不截断 | `verification-and-plan.md` §1.2/§1.3/§2/§3；本文 §3.2.6 F05-A1、§3.1.8 类 10、§3.1.9 | A-DD-T06、T13～T16、T26、T33～T39、T42～T45；V01/V04/V06 |
 | A-D08 工时/排期 | 拆分 P0/P1/测试/联调并重算 111h；测试自 D1 穿插、联调自 D3 分批接入、D10～D11 回归交付 | `verification-and-plan.md` §4 | 任务表全部行 |
@@ -2475,7 +2518,8 @@ sequenceDiagram
 
 | 版本 | 日期 | 修订位置 | 内容/原因 | 是否涉及公共契约 |
 | --- | --- | --- | --- | --- |
-| v1.0 | 2026-12-24 | 全文初稿 | 按 SRS v1.1、概要设计 v1.0、公共接口契约 v1.0、任务书编写 A 份详细设计；覆盖 F04/F05 全部 A 需求；记录待确认 C-A01～C-A10。 | 否（仅使用冻结契约；后续变更需组长评审） |
-| v1.1 | 2026-12-24 | A-D01；全文 | 按 PR #8 评审 A-D01～A-D09 修订：正式 SRS/README 恢复；A-D02 计划失效阻断（§3.2.6 F05-A5、§3.2.8 类 7、§4.6、F05-P6/UI2）；A-D03 N/M/B/C 章版基准（§3.2.3/3.2.4/3.2.6/3.2.8/UI2）；A-D04 保存未决拦截/回执内层 CHECK/确认/改绑次序/新成员移除/撤销改绑（§3.1.8 类 11/12/16、F05-A5/A6、§4.2）；A-D05 初始化与项目交接（F04-A1、类 4、§4.4）；A-D06 精确版本取图/引用用途/批量无草稿（F04-A3/A4/F05-2）；A-D07 夹具分层/环境/DecodeBudget/读取限额；A-D08 工时重排；A-D09 确定语义移出待确认（§5.1/5.2）。 | 否（未修改冻结公共接口与需求规格；仅使用已确定语义） |
+| 分册 v1.0 | 2026-12-24 | 全文初稿 | 按 SRS v1.1、概要设计 v1.0、公共接口契约 v1.0、任务书编写 A 份详细设计；覆盖 F04/F05 全部 A 需求；记录待确认 C-A01～C-A10。 | 否（仅使用冻结契约；后续变更需组长评审） |
+| 分册 v1.1 | 2026-12-24 | A-D01；全文 | 按 PR #8 评审 A-D01～A-D09 修订：正式 SRS/README 恢复；A-D02 计划失效阻断（§3.2.6 F05-A5、§3.2.8 类 7、§4.6、F05-P6/UI2）；A-D03 N/M/B/C 章版基准（§3.2.3/3.2.4/3.2.6/3.2.8/UI2）；A-D04 保存未决拦截/回执内层 CHECK/确认/改绑次序/新成员移除/撤销改绑（§3.1.8 类 11/12/16、F05-A5/A6、§4.2）；A-D05 初始化与项目交接（F04-A1、类 4、§4.4）；A-D06 精确版本取图/引用用途/批量无草稿（F04-A3/A4/F05-2）；A-D07 夹具分层/环境/DecodeBudget/读取限额；A-D08 工时重排；A-D09 确定语义移出待确认（§5.1/5.2）。 | 否（未修改冻结公共接口与需求规格；仅使用已确定语义） |
+| 正式 v1.0 | 2026-12-24 | F05-A5、F05-P6、§3.1.8 类 12、§3.2.8 类 7、§4.6 | 组长统一处理 A-R01～A-R03。退出计划后的普通保存与原稿重存不再受失效状态误阻，所有重确认经过同一检查。按 J19、J20 区分章指针和组合。 | 否 |
 
 > 后续编码中发现内部实现调整，更新本文件相应小节和 `verification-and-plan.md`；涉及需求、跨模块接口、数据所有权或事务语义的调整先交组长评审，不自行修改冻结契约或 SRS。

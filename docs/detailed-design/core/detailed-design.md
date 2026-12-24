@@ -1,6 +1,6 @@
 # PanelWeft 详细设计说明书 · 核心资产引擎与公共基础设施
 
-**组长分册　v0.2 · 评审稿**　编制责任为组长，审核、批准及日期待实际评审登记。工程参照 [PR #3 的 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。本册与[测试与实现计划](verification-and-plan.md)配套。
+**组长分册　v1.0 · 2026-12-24 定稿**　核心设计与全组集成由项目组长负责。工程参照 [PR #3 的 2cd96f3](https://github.com/kele-buding/PanelWeft/commit/2cd96f3b98993cf9464b52559a2920460be48d60)。本册与[测试与实现计划](verification-and-plan.md)配套。
 
 **表 1　修订与证据状态**
 
@@ -8,6 +8,7 @@
 | --- | --- | --- | --- |
 | 0.1 | SRS v1.1、概要 v1.0、契约 v1.0 | 首次细化 F01～F03、项目存储、工作台与联测边界 | 设计待评审，生产行为待实现与验证 |
 | 0.2 | 同上，基线与接口未变 | 本轮审查 D01～D03，明确章版基准、引用断点与解码预算，配套计划见 J19～J24 | 设计待评审，新增场景待实现 |
+| 1.0 | 2026-12-24，组长 v0.2 与 A、B 评审修订稿 | 对齐章版、步骤、回执、资源预算与联调入口，核心机制沿用 v0.2 | 设计定稿，未引入生产实现或业务测试结论 |
 
 **阅读顺序**　[引言](#intro) · [程序系统结构](#structure) · [版本](#f01) · [依赖与复核](#f02) · [增量更新](#f03) · [持久化](#storage) · [工作台](#ui) · [公共运行机制](#runtime) · [追踪](#coverage) · [风险与变更](#risks)
 
@@ -42,7 +43,7 @@
 2. [公共接口契约 v1.0](../../design/public-interface-contract-v1.0.md) 是公开声明与交互的唯一依据。[公共接口需求清单](../../design-preparation/public-interface-requirements.md) §§4～7 保留提案来源及 R1～R9。方法在正文中可用接口名与方法名简写，参数和空值以冻结声明为准。
 3. [工程初始化说明](../../development/project-initialization.md)和 [Maven 父工程](../../../pom.xml)给出实际可用代码。现有测试只证明快照所覆盖行为。本文新增类、数据表、图算法、业务视图、故障处置及性能参数均为**拟实现设计**。
 4. [课程提交模板](../../提交包模板.rar)内的《ETC_01_详细设计说明书》和《项目评审基本要求》用于栏目与验收结构。原[设计准备任务书](../../design-preparation/design-preparation-taskbook.md)用于分工核对。快照中未见单独的详细设计任务书或 AGENTS.md，本次编制范围取组长下达的详细设计任务。
-5. [A 的准备材料](https://github.com/kele-buding/PanelWeft/tree/02b4464426024e5943c587b4573f867ea53c0982/docs/design-preparation/module-a)与 [B 的分支设计稿](https://github.com/kele-buding/PanelWeft/blob/5eb2c0d6116b767481eab3bcfd5edd90444bb6db/docs/design/generation-detailed-design.md)仅供交接核对，二者仍引用早期需求。B 文内的接口建议不进入公共声明。未把未评审分册视作已集成成果。
+5. [模块 A 分册](../asset-editor/detailed-design.md)与[模块 B 分册](../generation/detailed-design.md)说明调用方行为。三册通过[全组定稿索引](../README.md)交叉核对。以冻结契约限定公开行为，准备材料与旧分支草案只作历史追溯。
 
 <a id="structure"></a>
 
