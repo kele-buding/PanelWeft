@@ -1,11 +1,12 @@
-# PanelWeft 公共接口契约说明书 v1.0
+# PanelWeft 公共接口契约说明书 v1.1
 
-**正式基线　2026 年 12 月 23 日**　适用于公共工程骨架、模块详细设计、并行开发和集成测试。组长维护跨模块契约，模块负责人维护所属实现和本模块测试。
+**正式基线　2026 年 12 月 25 日**　适用于公共工程骨架、模块详细设计、并行开发和集成测试。组长维护跨模块契约，模块负责人维护所属实现和本模块测试。
 
 | 修订 | 依据与效力 |
 | --- | --- |
 | v1.0 | 落实联合评审 R1～R9。按[正式 SRS v1.1](../../02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx)、[概要设计 v1.0](../software-architecture-design-v1.0.md)和[公共接口需求清单确认版](../design-preparation/public-interface-requirements.md)确定签名与业务语义。A、B 报告按清单 §1 的提交快照追溯。 |
 | v1.0 冻结前勘误 | 2026 年 12 月 23 日。补齐 C01～C09 的恢复、资源、版本、通知、备注、测试及编排约束。R1～R9 和服务边界不变，回归见 §11.4。 |
+| v1.1 | 2026 年 12 月 25 日。依据 SRS v1.2、概要与清单 v1.1 修订 [PR #9](https://github.com/kele-buding/PanelWeft/pull/9) 执行口径。沿用 158 个公共类型与全部签名。A 串行消费 PI-07，B 限单图和 PNG，PI-02、23～24 按 §6.1 允许持久未决且已停稳的会话安全离开，PI-27 按 §6.2 拒绝新清理。app、A、B 与夹具须同步更新行为断言。 |
 
 **如何使用**　组长先建第 1～3 节的共享类型和读取、回执、会话入口。A 从第 4 节接入原文和编辑保存，B 从第 6～7 节接入候选与页面。三方用第 10 节核对事务先后，用第 11 节构造失败分支。按 [PI 编号查方法](#12-需求追踪)可反查所有公共能力。
 
@@ -108,7 +109,7 @@ Problem.location 可空，非空时给出字段、资源、页格或步骤定位
 | PENDING | UNKNOWN | 查原操作或 B 的原任务。查不到继续保留，直到有确定证据。 |
 | CREDENTIAL_UNAVAILABLE、PROVIDER_UNAVAILABLE | FAILED | 仅用于确认未发出或已明确失败。重配或按授权重试，已发出但受理不明用 PENDING。 |
 | PERSISTENCE_ERROR、INTERNAL | FAILED | 确定回滚才报写失败，结果不确定用 PENDING。保留最后可靠状态与诊断号。 |
-| CANCELLED、STATE_CONFLICT | FAILED | 已安全取消或当前状态不允许执行。读最新状态。先完成则返回实际结果，不报取消成功。 |
+| CANCELLED、STATE_CONFLICT | FAILED | 已安全取消或当前状态不允许执行（含首版新清理意图）。读最新状态。先完成则返回实际结果，不报取消成功。 |
 
 ### 2.2 写入与回执
 
@@ -194,7 +195,7 @@ public interface ProjectService {
 - `recent` 按最近打开时间倒序、项目标识升序返回摘要。`current` 未打开时返回 Optional.empty。`create` 只初始化项目，不激活。CREATE_PROJECT 回执和初始数据共同提交，成功才列入可选项目。未知用 `creation` 在原目录只读核对项目身份和原操作，成功后用 recent/open 继续。不能因查不到而重建。
 - `pending` 按登记时间及操作号升序返回未交付记录，传活动 Session 仅查本项目，Optional.empty 仅查本机当前用户的初始化索引。`creation` 只接受 CREATE_PROJECT，按该键的长期定位核对，无需重填表单。`acknowledge` 适用于正常返回和恢复交付，在同一作用域复验持久结论与 seen 一致且非 UNKNOWN 后仅清待交付标记，重复同值成功，未终结或不符报 STATE_CONFLICT。交付失败下次仍可查，不改变回执。
 - 初始化由 app 在目标目录外先持久记录定位和摘要，再独占初始化，初始数据及成功回执同事务。启动时先恢复该索引与已授权目标，核实项目身份。即使数据库尚未创建，也仅在独占、旧执行已停止且初始化阶段记录和现场能证明未进入提交时登记未提交。无权限、目录消失、身份不符或库状态不可信均保留 UNKNOWN，不覆盖目录。
-- `open` 首次打开时 previous 可空。target 仅在首次从目录发现项目时可空，否则必须与实际项目匹配。`close` 必须匹配活动会话。工作台串行处理交接，重复打开当前项目直接激活，并发切换拒绝。预检不公开第二个会话。冻结新作业后保留离开保存、取消与核对，处理所有标签和 B 在途任务，原会话停稳才准备目标。目标打开失败恢复旧上下文与未放弃的修改，不抢占、不静默降级。关闭成功注销订阅并最后释放锁。见 §9、§10.10。
+- `open` 首次打开时 previous 可空。target 仅在首次从目录发现项目时可空，否则必须与实际项目匹配。`close` 必须匹配活动会话。工作台串行处理交接，重复打开当前项目直接激活，并发切换拒绝。预检不公开第二个会话。冻结新作业后保留离开保存、取消与核对，处理所有标签和 B 在途任务，按 §6.1 核准离开且原会话本地停稳才准备目标。目标打开失败恢复旧上下文与未放弃的修改，不抢占、不静默降级。关闭成功注销订阅并最后释放锁。见 §9、§10.10。
 
 ### 3.2 版本、内容与查询
 
@@ -326,7 +327,7 @@ public interface AssetCommandService {
 自动 Origin 由 Core 依据路径决定，普通手工编辑为 MANUAL，原文首导、图片导入与外部手修为 IMPORTED，候选采纳为 GENERATED。分别存储来源、来源备注与变更说明。原文首导的两项备注随本批新章，后续随本次新建的原文及章版保存。页面、换图和采纳亦各自选填。恢复另存保留来源及来源备注，记录 restoredFrom，不复制旧变更说明。仅改备注不触发建版。Link.note 仅注释该引用位置。
 
 - `save` 对应 SAVE_ASSET。接收设定、脚本、已编排的分镜正文，或 A 的既有画格手修。手修先按 §3.3 准备并提示文件差异，再独立确认一个目标和原稿。设定只关联已登记的可用参考图版，解除不删共用图。脚本出处可不选，每个分镜可用一条 Use.SCRIPT 关联一个具体脚本版，也可不关联。Core 校验引用、当前基准与重名，普通新建、手修分别记录手动和外部来源。有效内容、名称、引用或位置未变不重复建版。拒绝用通用入口直接写原文章节、编排、生成稿和页面。
-- `importImage` 对应 IMPORT_IMAGE。A 固定一批的目标类型，逐个准备与提交，每项独立 OperationId 和回执。Core 首项登记批次类型，拒绝同批混用。显示已完成、失败、未知、未开始四类。重名确认按项处理。取消不触碰已完成项，手修不混入新建批次。原图发布早于元数据提交，失败保留输入和已登记成果，未关联文件待核对后回收。
+- `importImage` 对应 IMPORT_IMAGE。P0 允许一次多选。A 固定一批的目标类型，在后台按选择顺序复用单文件流程，逐项检查解码预算、prepare、确认与提交，每项独立 OperationId 和回执。Core 首项登记批次类型，拒绝同批混用。逐项显示进度与结果，成功、失败、待核对、未开始合计等于选择数。重名逐项确认，单项失败不阻断其余正常项，未知只查原键并保留占用。取消仅阻止未启动项，已启动项正常收尾，不撤销成功项，手修不混入新建批次。原图发布早于元数据提交，失败保留输入和已登记成果，未关联文件待核对后回收。
 - `savePage` 与 `replaceSlots` 见 §7。`receipt` 对全部项目内 Action 只读校验原键，按 §2 区分读取与原操作的结论。重放时禁止先按新现状再验旧稿导致重复增版。生成任务的外部受理状态走 §6。
 
 ### 4.2 原文与结构
@@ -361,7 +362,7 @@ public interface StructureService {
 | title、body、original | String、String、Span | 仅首导必有 Span | 标题去首尾空白非空。正文可为空串。首导区间是去 BOM 后源文的 UTF-16 下标，左闭右开，不能切断代理对或 CRLF。 |
 | ShotMember.local、base、copiedFrom、edit | DraftId、Ref、Ref、AssetEdit | local 是 | 已有项带 base，不改内容可不带 edit。带 edit 时两个 base 须一致。新项无 base，必须有 SHOT 内容。P1 副本可指明原分镜版，复制的是具体内容与引用，复制来源不自动算制作引用。 |
 | ShotOrder / PageOrder.revision、members | long、有序成员列表 | 是 | 使用 order 返回的对应结构修订，列表按预期最终顺序完整提交，拒绝重复、缺员和跨项目成员。 |
-| ShotOrder.filterScript | Ref | 仅筛选调序必填 | 按脚本的确切版本筛选，removed 必须为空，members 仍是完整项目序列。 |
+| ShotOrder.filterScript | Ref | 仅服务层筛选调序必填 | 按脚本的确切版本筛选，removed 必须为空，members 仍是完整项目序列。 |
 
 **导入路径 PI-07、PI-10。** A 先读取可取消的非空 UTF-8 TXT，严格解码并给出进度。BOM 只在文件开头作为编码标记去除。P0 整篇单章名默认为“第一章”，可改名。P1 仅在 A 内按离线文本规则和正则表达式逐行识别独立标题，如“第一章”“第十二章 初遇”“第123章”“第十二回”“序章”“楔子”“尾声”“Chapter 01”。预览候选标题、正文和边界，允许调整或改回整篇，不能按句中“第三章”拆分。未识别或规则失败回到单章，解码失败则停止。确认前不调用保存。
 
@@ -369,7 +370,7 @@ A 用原始区间落实无损分段。原有标题行保留在 source 中，识�
 
 - `chapters` 根据指定原文版返回章身份、具体版和当时标题，正文按章版调用 detail。`saveNovel` 对应 SAVE_NOVEL。首版把原文、所有章节首版、组合顺序和回执一次提交。修订时先校验整书起始版和各章依据，改章另建版，原文以完整有序章版组合形成新快照。仅调序复用章版。移除只退出新编排。整书或任一章冲突整单拒绝，保留本地完整调整，不把脚本写回原文。
 - `order` 读取项目独立的分镜或页面顺序。`saveShots` 对应 SAVE_SHOTS。首建、调序、P1 复制或移除使用稳定成员身份和完整列表。复制时副本可独立编辑。移除前用 PI-18 查各版引用方并向用户确认，查询失败即停止。移除集合逐项以 Usage.revision 填入 Removal.usageRevision，写前复验实际位置与修订，变化则重新核对。原分镜历史、下游和必要资源保留。新稿经 Core 分配正式标识，Binding 关联本地稿，重排后连续显示序位，与版本编号无关。
-- `order(query, OrderKind.SHOTS)` 只返回全项目唯一有序列表。A 按各分镜当前版的核实脚本引用筛选，禁止另存脚本顺序。筛选调序仅在命中槽位内置换，其他位置逐项不动。Order.kind 为 SHOTS 时，Order.revision 保护完整编排及脚本筛选依据。成员、次序、当前分镜版或核实的脚本归属变化（含不增版的 correct）都在提交时推进该值。A 在读取筛选所需详情前后核对同一修订，收到 ORDER_CHANGED、CURRENT_CHANGED 或 LINKS_CHANGED 后重读。A 按原 revision 提交完整 ShotOrder，已有项均带 base，不夹带内容修改、复制、增删。Core 按该脚本版复验成员基准、命中集合和所有未选槽位。成员、顺序或筛选归属已变返回 STRUCTURE_CONFLICT，整单不写。
+- `order(query, OrderKind.SHOTS)` 只返回全项目唯一有序列表。A 按各分镜当前版的核实脚本引用筛选，禁止另存脚本顺序。A 首版仅全序调序，filterScript 留空，按脚本查看只读。Core 保留筛选调序校验（K12），仅在命中槽位内置换，其他位置逐项不动。Order.kind 为 SHOTS 时，Order.revision 保护完整编排及脚本筛选依据。成员、次序、当前分镜版或核实的脚本归属变化（含不增版的 correct）都在提交时推进该值。A 在读取筛选所需详情前后核对同一修订，收到 ORDER_CHANGED、CURRENT_CHANGED 或 LINKS_CHANGED 后重读。A 按原 revision 提交完整 ShotOrder，已有项均带 base，不夹带内容修改、复制、增删。筛选参数非空时，Core 按该脚本版复验成员基准、命中集合和所有未选槽位。成员、顺序或筛选归属已变返回 STRUCTURE_CONFLICT，整单不写。
 - `reorderPages` 对应 ORDER_PAGES，保持成员集合，只更新顺序及修订，不更新页面或用图。结构依据不符均返回 STRUCTURE_CONFLICT，保留本地次序。原文的结构版本是整个原文快照，不能复用独立页序号。
 
 ### 4.3 草稿与保存基准
@@ -398,7 +399,7 @@ public interface DraftService {
 
 正式保存必须在同一提交内推进该 DraftId 的已处理次序、清除已覆盖稿并更新关联。保存 8 时已有 9 暂存，保留 9 内容，改绑新资产和新版。若 9 仍在内存，收到 8 的回执后由编辑器绑定新基准再暂存。已在途的 9 仅在可证明基于同一稿的第 8 次提交时改绑，否则报冲突并保留输入。对嵌套新章和新分镜按 Binding.local 逐项改绑，已保存的首次导入切换为编辑已有原文，更新引用和结构基准。若第 9 次已移除第 8 次新建成员，按已存成员处理移除。丢回执先查原操作，禁止凭提交动作清草稿。持久保留已处理次序下界，拒绝晚到的 8 及更早请求复活旧稿。放弃整个会话后新建另一 DraftId。
 
-A13 的会话撤销支持文本字段、章序和分镜调序、引用选择，以及未提交章节或分镜的增删、复制。保存后撤销只产生较新编辑序号的草稿。新编辑截断重做，关闭会话不持久化操作栈。禁止经撤销回滚正式版本、停用、归档或导出。
+A13 的 P1 会话撤销支持文本字段、章序和分镜调序、引用选择，以及未提交章节或分镜的增删、复制。保存后撤销只产生较新编辑序号的草稿。新编辑截断重做，关闭会话不持久化操作栈。禁止经撤销回滚正式版本、停用、归档或导出。
 
 ## 5 依赖与计划
 
@@ -516,7 +517,7 @@ public interface UpdatePlanService {
 
 `preview` 仅按用户选择做拓扑排序，前置同级保持用户顺序。缺项标出相关步骤，由用户补选或改用既有版。等待环用 WAIT_CYCLE，独立于 REFERENCE_CYCLE。`create` 对应 CREATE_PLAN，复验预案、引用、目标与确认范围后落盘，回执返回计划身份。`list` 按计划创建次序倒序、身份升序，`get` 返回当前全部步骤与阻塞原因。
 
-`feedback` 对应 FEEDBACK，按同次反馈的 OperationId 去重。Core 在有效前置满足时令 WAITING 转 READY，开始后 RUNNING，候选或手稿就绪仅到 AWAITING_ACCEPTANCE。失败、取消只阻塞对应步骤及其后继。变更依据过期须重读，不能重做独立成功项。新计划拒绝复用其他步骤的身份。正式保存携带 Write.step，在事务内复验目标、步骤状态、实际输入和前置成果，生成项再核对所绑定任务与当前尝试。旧尝试的迟到回调不能完成新步骤。BLOCKED 先查原操作和尝试，未知不准重做。若仅保存失败而原候选或手稿仍有效，复验后用 READY_TO_ACCEPT 回到待采用。确需重做则在前置满足、依据有效且用户再次确认后以 STARTED 恢复运行，其他后继重新按前置计算。SAVED 反馈只核实原回执并补齐显示依据，不重复推进。重启先查回执和原任务，用户确认后才重试未完成工作。页面仍需单独确认。
+`feedback` 对应 FEEDBACK，按同次反馈的 OperationId 去重。Core 在有效前置满足时令 WAITING 转 READY，开始后 RUNNING，候选或手稿就绪仅到 AWAITING_ACCEPTANCE。失败、取消或外部生成未决只阻塞对应步骤及其后继。变更依据过期须重读，不能重做独立成功项。新计划拒绝复用其他步骤的身份。正式保存携带 Write.step，在事务内复验目标、步骤状态、实际输入和前置成果，生成项再核对所绑定任务与当前尝试。旧尝试的迟到回调不能完成新步骤。BLOCKED 先查原操作和尝试，未知不准重做。若仅保存失败而原候选或手稿仍有效，复验后用 READY_TO_ACCEPT 回到待采用。P1 手动重推仅在查实原生成失败或已取消且无成果后开放。确需重做则在前置满足、依据有效且用户再次确认后以 STARTED 恢复运行，其他后继重新按前置计算。SAVED 反馈只核实原回执并补齐显示依据，不重复推进。重启先查回执和原任务，用户确认后仅续做具备前置条件的工作，禁止因重开或换键重发。页面仍需单独确认。
 
 ## 6 生成与联合操作
 
@@ -565,27 +566,33 @@ public interface GenerationPort {
 | Endpoint.id、mode、address、model | UUID、Mode、String、String | 仅模拟地址可空 | 标识绑定接收端与模型。真实地址须合法且不含凭据，快照保留当时值，不从当前配置重建。 |
 | GenerationSource.task、attempt、candidate | TaskId、int、CandidateId | 是 | 任务、实际尝试和该次选中的候选，三者归属须一致。 |
 | shot、inputs、originalFrame | Ref、List<Link>、Ref | 新画格无原稿 | shot 为必选分镜，inputs 包含该分镜一次及明确选用的角色、场景文本版本。重绘原稿独立记录，不自动成为制作引用。 |
-| prompt、sent、confirmedAt | String、Parameters、Instant | 是 | 确认外发的非空最终文本、实际参数及确认时间。数量和尺寸为正，宽高成对。未发送的参数用 null，画幅只取已核实支持的值。 |
+| prompt、sent、confirmedAt | String、Parameters、Instant | 是 | 确认外发的非空最终文本、实际参数及确认时间。首版数量若发送只能为 1，尺寸为正，宽高成对。未发送的参数用 null，画幅只取已核实支持的值。 |
 | CandidateView.image、revision | ResourceId、long | 是 | 可读的原图与候选修订。B 在事务中以自己的记录验证，不信任 UI 自报来源。 |
 | Incoming.image、preparation | ResourceId、PreparationId | 是 | 对应本次 PreparedImage.image.id 和 preparation，登记只消费这一份占用。 |
 | Adoption.name、expectedFrame、observedInputs | String、Ref、List<Ref> | 仅新建时 expectedFrame 空 | 非空目标名、用户核对时的目标当前版与逐项上游现行版。重绘目标身份不可变。实际生成依据始终由 selected.source 给出。 |
 | Adoption.sourceNote、changeNote | String、String | 否 | 按 §4.1 写入采纳生成的正式版本，不修改 GenerationSource。 |
-| Cleanup.candidate、image、revision | CandidateId、ResourceId、long | 是 | 用户明确确认的对象、原图和候选修订。多张清理按选中项分别确认范围、分别核对。 |
-| TaskView.requested、available、percent、message | Integer、int、Integer、String | available 必填 | 请求数未传可空，可用数量非负，进度未知为空，否则 0～100。无提示时 message 可空。 |
+| Cleanup.candidate、image、revision | CandidateId、ResourceId、long | 是 | P2 主动清理预留，历史重放核对原对象、原图和候选修订。多张清理按选中项分别确认范围、分别核对。 |
+| TaskView.requested、available、percent、message | Integer、int、Integer、String | available 必填 | 首版新请求数未传可空，否则为 1，可用数量为 0 或 1，历史按实读取，进度未知为空，否则 0～100。无提示时 message 可空。 |
 
-**B 自主管理的流程。** 工作台经 §9 定位分镜，B 经 PI-04 读取实际材料。配置按 §8.1 取得，测试连接不带创作内容。参数、接收端或输入改变使预览失效。只发送用户确认的文字和必要参数，禁止自动附图、静默截断或外发未选内容。发送前先持久化 OperationId、TaskId、项目、目标、完整请求快照和尝试。相同确认不重复建任务。每个实际推理请求分别记账，单次可返回多图，排队即取消为零次。模拟与真实分列，失败或取消保留已有用量，费用未知不填零，按币种显示。
+**B 自主管理的流程。** 工作台经 §9 定位分镜，B 经 PI-04 读取实际材料。P0 支持模拟服务及一个真实服务，每次确认只对一个分镜请求一张直返图。项目内仅一个本地执行槽，占用时拒绝另一提交，不排队代发。配置按 §8.1 取得，测试连接不带创作内容。参数、接收端或输入改变使预览失效。只发送用户确认的文字和必要参数，禁止自动附图、静默截断或外发未选内容。发送前先持久化 OperationId、TaskId、项目、目标、完整请求快照和尝试。相同确认不重复建任务。每个实际推理请求分别记账，已证未发的请求为零次，发送存疑不得记成零费用或确定已执行。模拟与真实分列，失败或取消保留已有用量，费用未知不填零，按币种显示。
 
-`status` 只读当前摘要。`reconcile` 在原项目按原任务及尝试查询远端或重取已有结果，按原请求、尝试及候选序号去重，无证据保持 UNCERTAIN。`quiesce` 阻止新提交，持久化未终结任务，仅在用户知情且能恢复时停止本地等待，否则等待安全终态或拒绝切换。`resume` 恢复接收能力并开放原任务核对，不重发。旧项目无轮询或后台写入。任务的查询列表、审核、调用账本、供应商和调度均留在 B。
+**PI-23、24 的未决与离开规则（R10-03）。**
 
-B 只在至少一张图可读时报告 SUCCEEDED，部分失败单列。P1 排队取消不调用服务，运行取消须能力明确，未获确认处于 CANCELLING 或待核对，先完成则保留事实，确认取消后隔离迟到结果。仅在确定失败或已取消且无成功结果后，提示费用、用户再次确认，以新 OperationId 在原任务原快照下增加一次尝试。原输入不可读要求重选，改变输入或模型等须新任务。取图失败只重取，归档失败只重试归档。
+1. 发送前持久化意图与原任务的关联，失败不外发。用项目、计划步骤或业务目标、分镜版、输入和已确认请求快照识别同一意图，不能只比操作号、任务号或确认时间。分别留存发送证据、执行结果和费用依据。发送边界中断、受理不明或丢应答时保留未决，禁自动重发、换键重发和以新任务试探。`status` 只读，成功读到待查任务为 OK + TaskState.UNCERTAIN，原操作未定为 UNKNOWN / PENDING。查询失败不改任务。
+2. `reconcile` 只按原项目、任务、尝试与原快照核对佐证。可查模拟端查原结果，直返端仅复核既有证据和已完整落地的数据，准备失败只重做本地准备。按任务、尝试、序号去重。无依据继续 UNCERTAIN，不把现配置当作原端点，不轮询或自动取回。保留调用、完整图片、候选和正式成果，缺失字节不冒充可用候选。
+3. 先持久化未决和结果保护，收妥完整数据，停止本地执行和回调，办结事务、文件操作与临时占用。此后可释放本地执行槽，原意图与等待它的后继仍被保护。独立且前置满足的任务可经用户另行确认后执行，不要求先离开项目或先查到原结果。
+4. `quiesce` 暂停新提交，复核上述本地条件。若仍有远端未决，明确提示可能已执行或计费，原图可能无法取回。仅在用户知情同意（detachConfirmed=true）、记录可靠且本地停稳后返回 OK，**不要求远端可查询**。未确认或仍忙返回 FAILED / STATE_CONFLICT，持久化失败或不明按 §2.1 处理。非 OK 不得切换或关闭，OK 不代表远端成功、取消或免收费。
+5. 交接失败对原会话 `resume`，成功则封闭旧会话，重开从原项目记录重建未决保护后才恢复接收。拒绝旧会话回调与读写。`resume` 不重新发送、不清除待查，旧项目不保留后台写入。任务、审核、账本与调度仍归 B。
+
+B 只在单图完整可读且登记成功时报告 SUCCEEDED。P1 排队取消不调用服务，运行取消须能力明确，未获确认处于 CANCELLING 或待核对，先完成则保留事实，确认取消后隔离迟到结果。P1 手动重试仅在确定失败或已取消且无成功结果后，提示费用、用户再次确认，以新 OperationId 在原任务原快照下增加一次尝试。原输入不可读要求重选，改变输入或模型等须新任务。P0 归档失败只重试归档，原键待查时先核对。多图、复杂调度、远端自动恢复及外链重取均为 P2。
 
 ### 6.2 候选采纳与清理
 
-`retain` 对应 RETAIN。B 通过 PI-05 准备已取回且可读的原图，按任务、尝试与从 1 起的返回序号分配稳定候选身份。拒绝已取消或不属原任务的结果。每张仅一次登记候选和占用，返回候选身份。未知查原回执，不能让重取原图重复创建候选。缺少完整来源时仍能保存审核记录，但禁止采纳。
+`retain` 对应 RETAIN。B 通过 PI-05 准备已取回且可读的原图，按任务、尝试与返回序号（首版单图为 1）分配稳定候选身份。拒绝已取消或不属原任务的结果。每张仅一次登记候选和占用，返回候选身份。未知查原回执，不能让重取原图重复创建候选。缺少完整来源时仍能保存审核记录，但禁止采纳。
 
 `adopt` 对应 ADOPT。由 B 提交，组长在 app 装配。统一受理入口在一笔短事务中把 OpKey、候选与任务定位（subject 为 TaskId.value）一起记入待交付索引。B 沿用候选与任务的既有关系，重开通过 pending 反查，无需在受理前另写操作键。首次提交对比真实输入与现行输入、原稿与现行目标，两类差异都要返回。比对后用户决定继续时传新 Write 和 Evidence，保留原始 GenerationSource，复验 observedInputs 与 expectedFrame。若再次变化就重新核对。已确认取消、候选不可用、来源不全、已清理、身份不匹配、图像无法读取均阻止。成功时以既有候选占用建立正式版保护，同事务交接该候选原图引用，无需第二次 prepare。保存真实依据、相关问题、步骤结果及唯一回执，B 在同一事务写关联和已采用状态。正式页不自动换图。
 
-`clean` 对应 CLEAN。B 明示本地清理范围、不可恢复性和外部留存边界。标记不采用不会自动清理。已归档、归档中、结果待查或处于其他占用的候选拒绝。确认未用后执行受保护的隔离、复验和状态登记，保留任务、尝试、调用、来源和正式资产。失败复原后才允许再次确认。
+`clean` 对应 CLEAN。B13 首版保护候选与历史，不展示主动清理入口，标记不采用不删除。对可写项目先按原键核对存量记录，原命令一致才返回原结论，同键异内容拒绝，未决只核对。确认新意图返回 FAILED / STATE_CONFLICT，不预留、不隔离、不写成功回执。历史已清理状态不复活，遇旧隔离记录无法核实则保留现场、拒绝写入。P2 才启用经确认的主动清理及其互斥、隔离恢复测试。
 
 ### 6.3 仅供装配的参与端口
 
@@ -630,8 +637,8 @@ public interface CoreParticipant {
 
 - app 在预检成功、原项目已停稳后调用 `openExclusive` 校验实际身份并取得项目独占锁，锁冲突拒绝。`migrate` 按已注册模块顺序检查兼容性，无变化直接完成，有变化先备份再迁移，结构过新拒开，失败恢复备份并停止业务写入。未恢复时禁止发布会话。`close` 在读写停稳后释放本项目占用，重复关闭安全。基础设施异常由装配方转成 §2 的结果，不向业务暴露底层异常。
 - `read` 在当前会话的一致视图内执行只读工作，拒绝通过它改变项目数据。`write` 在运行前及提交前核对会话。工作抛错或 commitIf 为假回滚。联合用例仅在全部参与成功时提交。完成阶段在事务终结后交付。工作函数不能跨线程等另一项写入或独立提交。事务中只处理短业务校验及持久化，文件操作、影响预计算和等待确认均在外部。未知提交结果回到 §2。事务边界由组长控制，参与者无权替其他模块写数据。
-- 联合命令的 `previous` 在受理短事务内优先检查已存在操作，必须核对整个命令，不能只比候选号。仅当确认为**首次受理的新命令**且无同键在途或未决记录时，登记 §2.3 的索引并返回空。装配方仅在该登记提交确定后，才以首次持有者身份进入后续业务事务。未知或重放须返回明确 Result，不再进入业务执行。`lock` 仅接受 Adoption 或 Cleanup，核对持久化候选身份、图、状态、占用和修订。采纳另验尝试和完整来源。来源缺项不妨碍清理，复验只放行本操作自己的清理标记。联合用例在开启事务前通过 §3 和 §5 读取所需版本与引用，事务内由 Core 重新核对。`register` 登记并暂写 Core 侧结果和回执，`link` 将 B 侧候选关联到返回的唯一版，任一拒绝则两侧回滚。相同操作返回原回执，不再锁定或重复写入。不同操作重复采用已关联候选返回 STATE_CONFLICT，提示查看原成果。
-- 清理先在短事务中 `lock` 与 `reserve`，核对除本次待清候选外的准备、未决、正式、历史、草稿、其他候选、读取和导出占用，共用原件仍被占用时立即返回 RESOURCE_BUSY，不加锁、不隔离。只有检查通过才记录互斥标记与恢复依据，阻止并发占用和采纳。`isolate` 在事务外移到可恢复位置。再开短事务，复验持有者与候选，`markCleaned` 和 `finish` 一起登记清理、解除占用和写回执。重开原项目时由 Core 枚举所有未终结的隔离记录和已提交残留，逐项调用 `recover`。它在确定失败时恢复原件，在确定已提交时完成清理，无需用户回忆操作号。未判明前保留保护，不误报隔离文件为资源失效。RETAIN 在同一事务由 `attach` 在 B 侧核实任务并登记候选、`occupy` 在 Core 侧将准备占用转为该候选的占用并写回执，原件不可被 B 随意删除。
+- 联合命令的 `previous` 在受理短事务内优先检查已存在操作，必须核对整个命令，不能只比候选号。CLEAN 先按 §6.2 分流，禁止首版受理新清理。其余命令仅当确认为**首次受理的新命令**且无同键在途或未决记录时，登记 §2.3 的索引并返回空。装配方仅在该登记提交确定后，才以首次持有者身份进入后续业务事务。未知或重放须返回明确 Result，不再进入业务执行。`lock` 首版仅接受 Adoption，核对持久化候选身份、图、状态、占用和修订。采纳另验尝试和完整来源。联合用例在开启事务前通过 §3 和 §5 读取所需版本与引用，事务内由 Core 重新核对。`register` 登记并暂写 Core 侧结果和回执，`link` 将 B 侧候选关联到返回的唯一版，任一拒绝则两侧回滚。相同操作返回原回执，不再锁定或重复写入。不同操作重复采用已关联候选返回 STATE_CONFLICT，提示查看原成果。
+- `reserve/isolate/markCleaned/finish/recover` 保留为 P2 主动清理的参与端口，原互斥与恢复设计见 v1.0。首版不启动隔离或删除。RETAIN 在同一事务由 `attach` 在 B 侧核实任务并登记候选、`occupy` 在 Core 侧将准备占用转为该候选的占用并写回执，原件不可被 B 随意删除。
 
 ## 7 页面与导出
 
@@ -665,10 +672,10 @@ public record ExportSnapshot(UUID lease, Session session, long orderRevision,
 | ExportSnapshot.lease、session、orderRevision | UUID、Session、long | 是 | 标识本次冻结并保护占用，绑定会话及页序。 |
 | pages、sampleRequired | List<ExportPage>、boolean | 是 | 按启动时原页码排列。originals 与 slots 逐项对应，有未决问题时标明页格且只能确认出样稿。 |
 
-- PI-28 使用 `detail` 与 `savePage`。SAVE_PAGE 校验页名、格位、已归档用图和资源。创建时在同一事务内写页面首版、逐格引用、页序末尾追加、新页序修订和回执。新增页序有竞争则整单 CHECK，重新读取后再确认。已有页编辑不动页序。单格改双格时保留原图并明确新增位置，双格改单格时保留选中的实际版本，其他原件和历史引用不删。B 按原比例完整预览，不能裁切或拉伸。已有位置实际换图不得绕开逐格确认。
+- PI-28 使用 `detail` 与 `savePage`。SAVE_PAGE 校验页名、格位、已归档用图和资源。创建时在同一事务内写页面首版、逐格引用、页序末尾追加、新页序修订和回执。新增页序有竞争则整单 CHECK，重新读取后再确认。已有页编辑不动页序。单格改双格时保留原图并明确新增位置，双格改单格时保留选中的实际版本，其他原件和历史引用不删。B 使用页码列表与选中页预览，限单格或上下双格。按原比例完整预览，不能裁切或拉伸。已有位置实际换图不得绕开逐格确认。
 - PI-30 使用 `detail`、`versions`、`impacts` 组合出实际用版、可用新版和问题。`replaceSlots` 对应 REPLACE_SLOTS，按原页和位置核验，只改所选处。上、下用同一画格也可只换上格。所有变更、其余复核选择和新页版原子提交，未解决原因保留。otherDecisions 引用原页问题，Core 按原位置、实际用版、来源与触发依据映射到新页仍存在的原因。不能唯一对应或修订变化则整单 CHECK，不修改原页处理历史，也不能仅凭同一图号消除另一位置的问题。无有效替换不增版。预览用 DraftService，不正式写入。
 - PI-31 由 B 调 `freezeExport` 在同一读取视图中确定非空范围、页序、具体页面、版式、逐格用版、问题与原件，先取得必要占用再返回。不能通过“可选画格列表”替代旧版读取。缺图、空格或损坏定位到页码及位置，整次阻止，释放已取得的占用。预览占用用毕即释放。用户确认启动时重新冻结，并逐项比对预览时的页序、页版、用图、问题与范围。若已变化，释放本次占用，刷新并重新确认。导出执行期间的新页序及换图不影响本次结果。
-- B 经 §8.1 取得目标检查结果。全部入选页可读才继续。有问题须单独确认样稿，拒绝则零输出。覆盖确认与样稿确认分开。预览、进度、结果标明样稿或成品。按固定输入逐页等比完整渲染，生成带页码的 PNG 或一份 PDF，目标同文件系统暂存并全部回读后才发布。逐项记录已发布、失败、未发布路径与安全原因，不把部分成功标为整批完成。失败、取消及成功均在 finally 关闭各图句柄并释放 lease。成品不入库、不改待办。输出文件清单、版面参数和渲染实现留在 B。
+- B 经 §8.1 取得目标检查结果。全部入选页可读才继续。有问题须单独确认样稿，拒绝则零输出。覆盖确认与样稿确认分开。预览、进度、结果标明样稿或成品。按固定输入逐页等比完整渲染，生成带页码的 PNG（P0），单份 PDF 仅在 P1 启用后提供，目标同文件系统暂存并全部回读后才发布。逐项记录已发布、失败、未发布路径与安全原因，不把部分成功标为整批完成。失败、取消及成功均在 finally 关闭各图句柄并释放 lease。成品不入库、不改待办。输出文件清单、版面参数和渲染实现留在 B。
 
 ## 8 运行与通知
 
@@ -842,8 +849,8 @@ public interface WorkspaceTab extends AutoCloseable {
 
 1. 所有 UI 回调、节点构造和状态读取在 JavaFX Application Thread 进行，只在此模块的 UI 签名使用 JavaFX Node。耗时操作异步，回调回到 UI 线程再验会话、请求和标签存活。激活时重查状态，失活暂停刷新，切标签不丢稿。幂等 `close` 释放订阅、局部作业等待和资源句柄，不触发保存。
 2. 工作台只从活动页读取 enabled。无可用动作时禁用菜单与快捷键，执行前再验。重复点击进行中的保存复用原确认。保存用第 4、7 节，失败、CHECK 或 UNKNOWN 保留输入。撤销、重做限 §4.3 的本地历史。`confirm` 只返回用户选择，关闭按否处理，业务确认还必须携带所见依据。错误通知仅展示安全信息。`showJob` 按会话和 job 定位，以 JobView.label 展示标题并更新进度，取消走 TaskManager，生成业务任务另由 B 显示。
-3. 关单页先 `requestLeave`。离开项目由 app 在 ProjectService 内部回调 `prepareLeave`，逐页收集选择并核查后台作业。CLEAN 仅限无脏稿，CANCEL 中止交接。SAVE 走 execute，成功后再验 dirty，出现新输入须再次询问。DISCARD 只在明确同意后按对应草稿次序执行 `discardConfirmed`，旧答复不得丢弃新编辑。拒绝、核对未完或保存失败均不得关闭，已经成功提交的正式版保留。本地操作持续待查时，工作台可保留输入、暂停受理、停稳旧执行器并独占项目，由协调器执行 §2.3 同一恢复流程，再核对决定。无需强退，不能让 receipt 承担写入。
-4. app 调用 GenerationPort.quiesce 处理原项目在途请求，等待不可中断的本地提交与输出安全结束。交接窗口只开放收尾所需命令。切换失败 resume 原会话，成功才释放旧页、面板与订阅，并让 B 在新会话 resume。工作台不得在 prepareLeave 中递归调用 ProjectService.open。
+3. 关单页先 `requestLeave`。离开项目由 app 在 ProjectService 内部回调 `prepareLeave`，逐页收集选择并核查后台作业。CLEAN 仅限无脏稿，CANCEL 中止交接。SAVE 走 execute，成功后再验 dirty，出现新输入须再次询问。DISCARD 只在明确同意后按对应草稿次序执行 `discardConfirmed`，旧答复不得丢弃新编辑。拒绝、本地写核对未完或保存失败均不得关闭，已经成功提交的正式版保留。本地操作持续待查时，工作台可保留输入、暂停受理、停稳旧执行器并独占项目，由协调器执行 §2.3 同一恢复流程，再核对决定。无需强退，不能让 receipt 承担写入。
+4. app 调用 GenerationPort.quiesce 按 §6.1 处理原项目在途请求，未决生成与本地未停稳分别判定，等待不可中断的本地提交与输出安全结束。交接窗口只开放收尾所需命令。切换失败 resume 原会话，成功才释放旧页、面板与订阅，并让 B 在新会话 resume。工作台不得在 prepareLeave 中递归调用 ProjectService.open。
 
 ## 10 联合时序
 
@@ -857,7 +864,7 @@ sequenceDiagram
     participant A as A 导入预览
     participant C as Core
     U->>A: 选择 UTF-8 TXT
-    A->>A: 保留段落换行，按需离线识别独立标题
+    A->>A: 保留段落换行，P0 整篇一章，P1 可离线识别独立标题
     A-->>U: 展示原文、序言、章名和边界
     alt 取消导入
         A-->>U: 退出预览，无正式写入
@@ -869,7 +876,7 @@ sequenceDiagram
     end
 ```
 
-**验收 PI-07、PI-10**　按 A02-P1-01～06 回读确认过的标题、序言和正文，识别失败能以可改名的“第一章”继续导入，取消后没有原文或章节残留。
+**验收 PI-07、PI-10**　P0 验整篇一章与取消零写。启用 P1 后按 A02-P1-01～06 回读确认过的标题、序言和正文，识别失败能以可改名的“第一章”继续导入，取消后没有原文或章节残留。
 
 ### 10.2 普通资产正式保存
 
@@ -952,14 +959,14 @@ sequenceDiagram
     M->>C: UpdatePlanService.feedback，报告步骤执行事实
     alt 失败或仅有候选
         C-->>W: 重读时显示受阻或待采用，后继仍等待
-        M->>C: 核实仅保存失败后可回待采用，重做须另确认
+        M->>C: 仅归档失败可回待采用，P1 手动重推须核实与确认
     else 用户另行确认正式结果
         M->>S: 提交结果并指定更新步骤
         S->>C: 正式结果与步骤同次提交，复验后继前置
     end
 ```
 
-**验收 PI-20、PI-21**　T07 的循环等待不执行，T10 重开后仅续作失败项，甲 2 正式采用后乙才可换图，乙仍须单独保存才完成。
+**验收 PI-20、PI-21**　T07 的循环等待不执行，T10 重开后仅重做失败的归档，T20 原意图待查不阻断独立任务，甲 2 正式采用后乙才可换图，乙仍须单独保存才完成。
 
 ### 10.6 候选采纳和原操作核对
 
@@ -991,20 +998,18 @@ sequenceDiagram
     participant B as B 审核及参与端口
     participant J as app 联合用例
     participant C as Core 资源服务
-    B->>J: 用户确认清理范围后调用 CandidateService.clean
-    J->>B: 经 B 参与端口核对候选及归档结果
-    J->>C: 与采纳互斥，检查准备、未决、历史、草稿、其他候选和在途占用
-    alt 仍被使用或归档结果不明
-        J-->>B: 拒绝清理，保留原图
-    else 满足清理条件
-        J->>C: 持久记录清理依据，再将文件移入可恢复隔离区
-        J->>J: 复验后同一事务更新 B 清理状态、Core 占用及回执
-        J->>C: 确定回滚则复原，结果不明则保持保护并核对
-        J-->>B: 返回状态，确认一致后才解除互斥
+    B->>J: 直接误调 clean，正常界面无清理入口
+    J->>C: 核对会话、原键与完整命令
+    alt 有原记录
+        C-->>J: 返回原结论、待查或同键异内容错误
+        J-->>B: 不重新执行
+    else 已确定为新清理意图
+        J-->>B: FAILED / STATE_CONFLICT
     end
+    Note over B,C: 无新增隔离、删除或成功回执，保留候选与在途占用
 ```
 
-**验收 PI-05、PI-27**　T19 仅清理确认且未被使用的候选，在隔离后中断则重开先核对并恢复一致状态，保留正式稿及任务、尝试和调用记录。
+**验收 PI-05、PI-27**　T19 两个独立模拟任务各出一图，一张归档，另一张不采用，重开后两图和调用历史仍在。新清理被拒，旧键重放不再执行。历史隔离不可信时拒写。
 
 ### 10.8 逐格确认换图
 
@@ -1047,7 +1052,7 @@ sequenceDiagram
         alt 范围、页序、用版或问题变化
             B->>B: 停止并要求重新预览和确认
         else 与确认一致
-            B->>B: 按固定输入生成 PNG 或 PDF 临时文件并回读
+            B->>B: 按固定输入生成 PNG 临时文件并回读
             B->>P: publish 复验授权目标与暂存文件后发布
             B->>B: 逐项报告并放弃未发布的暂存
         end
@@ -1055,7 +1060,7 @@ sequenceDiagram
     B->>C: 各出口关闭单图句柄后调用 ResourceService.releaseExport
 ```
 
-**验收 PI-31**　T05 导出启动后再调序或换图不改本次 PDF，T12 缺图连样稿也不输出，拒绝覆盖后原文件仍在。
+**验收 PI-31**　T05 导出启动后再调序或换图不改本次 PNG 成品，T12 缺图连样稿也不输出，拒绝覆盖后原文件仍在。
 
 ### 10.10 切换项目与隔离旧会话
 
@@ -1064,22 +1069,27 @@ sequenceDiagram
     participant W as 工作台
     participant P as ProjectService
     participant M as A 与 B
+    participant G as GenerationPort
     W->>P: open，预检目标项目，不发布新会话
     P->>W: 暂停原会话普通接单，进入离开检查
     W->>M: 收集保存、放弃或取消，核对在途作业
-    M-->>W: B 先持久化可查回的原请求，用户知情后停止本地等待
-    Note over W,M: 无法安全脱离时等待或核实取消
-    W->>P: 返回离开决定及停稳情况
-    alt 取消离开或目标载入失败
+    M-->>W: 提示未决可能执行或计费且结果可能无法恢复，取得离开选择
+    P->>G: quiesce，传入原会话与知情确认
+    G->>G: 冻结接单，留存未决与完整图，核实线程、事务及文件停稳
+    G-->>P: 返回本地停稳判定，远端未知不等同本地忙
+    W->>P: 提交防丢稿及离开决定
+    alt 未确认、未安全停稳、取消离开或目标载入失败
+        P->>G: resume 原会话，保留原意图保护
         P-->>W: 保留或恢复原会话、选择和未放弃内容
     else 切换成功
         P->>P: 独占恢复事务、占用、回执与未决项
         P-->>W: 原会话停稳后交接，拒绝旧会话迟到读写
-        W->>M: 以后重开原项目，经 GenerationPort 核对原请求
+        P->>G: resume 新会话，重开按项目恢复未决保护
+        W->>G: 用户核对原任务，仅查询已有证据，不重发
     end
 ```
 
-**验收 PI-02、PI-24、PI-26**　T08 中另一项目无变化，回到原项目核对原稿与上游两处差异，重新确认得到甲 3，仍用 V2，V3 待查，甲 2 和原页不变。
+**验收 PI-02、PI-24、PI-26**　T08 可查模拟中另一项目无变化，回到原项目核对原稿与上游两处差异，重新确认得到甲 3，仍用 V2，V3 待查，甲 2 和原页不变。 T20 无查询端丢应答后，换键不重发，原后继不解锁。本地停稳后独立工作可继续，留存失败、未停稳或拒绝风险提示不得离开。知情同意后可切换或关闭，重开仍待核对。
 
 ### 10.11 跨重启发现与终结
 
@@ -1190,11 +1200,11 @@ public interface ContractFixture {
 | AssetCommandService.save 首存，随后原号重放、同号换内容 | 保存与成功回执各增一，重放返回相同版本且无新事件，改内容报 OPERATION_MISMATCH。 |
 | save 注入 DUPLICATE 或 NEW_BASE | 同项目同类完整重名给 CHECK，原样确认可继续，所见集合变动重新提示。旧基准给当前版和差异，不以重名确认跳过冲突。 |
 | StructureService.saveNovel、saveShots、reorderPages 注入 NEW_ORDER | 在校验前推进相应组合版或结构修订。拒绝整份旧编排，保留用户输入。savePage 末尾登记时注入 ROLLBACK 无孤页。 |
-| ResourceService.acquire 或 AssetQueryService.freezeExport 注入 MISSING_FILE | 拒用缓存，定位缺图，阻止输出且无额外占用。另测关闭句柄、重复释放及清理互斥。 |
+| ResourceService.acquire 或 AssetQueryService.freezeExport 注入 MISSING_FILE | 拒用缓存，定位缺图，阻止输出且无额外占用。另测关闭句柄、重复释放及新清理拒绝。 |
 | 正式写入注入 ROLLBACK 或 LOST_REPLY，receipt 注入 NO_RECORD 或 READ_FAILURE | 确定回滚没有新成果。丢应答时实际已提交一次，首次查无记录为 OK 包含 UNKNOWN，查询失败也不重提。恢复查询后回原结果。 |
 | DraftService.put 暂停旧次序，交错较新暂存、正式保存或明确放弃 | 比较正文、基准、身份、次序和未保存状态。放行旧请求不得覆盖或复活。 |
 | CandidateService.adopt 默认、FAIL_B_LINK、FAIL_CORE_COMMIT | 成功一次建立双方关联。分别在 B 关联和最终提交前失败，两侧正式成果、来源、资源、问题和计划共同回滚，无成功回执或成功事件，原候选可用。 |
-| CandidateService.clean 和 adopt 两种先后顺序，另在隔离后中断 | 最多一种生效。重开先核对隔离记录，归档、共享、占用或未决的资源仍受保护，调用历史不丢。 |
+| CandidateService.clean 新意图、历史键重放和不可信隔离样本 | 新意图拒绝，原键返回历史结论，不可信隔离拒写。归档、共享、占用或未决的资源受保护，调用历史不丢。 |
 
 ### 11.2 标准项目回归
 
@@ -1203,14 +1213,15 @@ public interface ContractFixture {
 | 场景 | 操作与断言 | 追踪 |
 | --- | --- | --- |
 | T02 断网改稿 | 袖章 V1 改 V2，甲 1、丁 1、乙 1 共三项，乙两条路径。保留丁 1 的 V1，记录特写不见袖章。手修甲 2 用 V2。只换乙上格，另确认下格沿用。乙 2 引甲 2、丁 1，乙 1 和丙不变。调用零次。 | PI-12、19～21、30 |
-| T08 双重过期 | 以 V2 和甲 1 发起，期间出现 V3 和甲 2。切走后远端完成，新项目无变化。回原项目核对两处差异，重新确认才得甲 3，来源仍为 V2，V3 待查，甲 2 与原页不变。 | PI-02、23～26 |
+| T08 双重过期 | 可回查模拟以 V2 和甲 1 发起，期间出现 V3 和甲 2。切走后远端完成，新项目无变化。回原项目核对两处差异，重新确认才得甲 3，来源仍为 V2，V3 待查，甲 2 与原页不变。 | PI-02、23～26 |
 | T11 采纳丢应答 | 在联合提交完成后丢响应并重启。按原号查唯一回执与正式版，任务、尝试、调用、候选及正式版均不重复，计划与采纳关联一致。另测联合回滚。 | PI-09、21、26 |
 | T17 六类恢复 | 原文、章节、设定、脚本、分镜、页面分别暂存第 8 次，输入第 9 次但未暂存时中断，仅恢复 8。另测保存 8 时输入 9，8 成正式版，9 仍脏且基准已更新。仅改页序不增版。 | PI-13、14、28、29、32 |
 | T01、T03、T07、T13、T14 | 第二章改版影响四项。再改 V3 时丁仍用 V1 且再待查。区分版本环与等待环。切换保留五版，恢复为第六版。变更、停用、失效逐因处理。 | PI-10、15～20 |
-| T04、T09、T10、T19 | 两张仅采纳第二张。排队撤回零调用，受理未知不重发，取图失败只重取。独立步骤不被失败项阻塞。放弃保留候选，明确清理不得误删。 | PI-21、23～27、33、34 |
-| T05、T12 | 样稿拒绝零输出，确认后两张 PNG 标明样稿。复核后 PDF 使用启动时的顺序和用版。坏图阻止整次导出，拒绝覆盖保留原文件。 | PI-05、28～31、35 |
-| T06、T15、T18 | 冲突保留本地，断写后只见完整状态。分镜副本独立，移除原镜头后可追溯。同名项目隔离，批量中断不抹去成功项。 | PI-01、06～09、11、18、32、35 |
+| T04、T09、T10、T19 | 两次独立确认各出一图，仅采纳第二张。C11 用三次单图单独复验。未知不重发，完整字节仅重做本地准备，已确认取消后迟到不登记。失败不阻塞独立步骤，有效候选仅重试归档。另验 T19 两图均保留。主动取消和手动重推按 P1 另验。 | PI-21、23～27、33、34 |
+| T05、T12 | 样稿拒绝零输出，确认后两张 PNG 标明样稿。复核后两张成品 PNG 使用启动时的顺序和用版。坏图阻止整次导出，拒绝覆盖保留原文件。 | PI-05、28～31、35 |
+| T06、T15、T18 | 冲突保留本地，断写后只见完整状态。P1 分镜副本独立，移除原镜头后可追溯。同名项目隔离，多选串行逐项反馈，中项失败继续，取消剩余或中断不抹去成功项，重开只查原键。 | PI-01、06～09、11、18、32、35 |
 | T16 | 在获授权的真实服务上验证重启、换钥、出图、失效、删除和脱敏，模拟记录不能代替该证据。 | PI-22～25 |
+| T20 | 无查询直返端模拟丢应答。验证原意图、费用与后继保护，独立任务可继续，离开前核实本地停稳、保护与知情确认，重开不重发。详见 §10.10、Core S20 和 B-DD-T27。 | PI-02、21、23、24 |
 
 ### 11.3 自动分章的六个分支
 
@@ -1244,7 +1255,7 @@ public interface ContractFixture {
 | C06 · PI-16、34 | 未被引用的资产停用再启用，重放并注入回滚 | 每次实际改变各发一次 ASSET_STATE_CHANGED，管理与选材重读一致，重放和回滚零次。 |
 | C07 · PI-04、07、12、15、26 | 导入、手修、普通保存和采纳分别填写一项、两项或均不填 | 详情与历史分别回读两项，自动来源正确，生成依据及位置注释不被改写。 |
 | C08 · PI-09、24、26、33、34 | 两套独立夹具注入 HOLD、失败、重启及迟到通知 | 同一套读写和事件一致，另一套不受影响，真实外发为零。 |
-| C09 · PI-11、32 | 全局甲乙丙丁，仅甲丙关联指定脚本版。交换后另测并发更正归属且不增版 | 提交丙乙甲丁，乙丁位置不变，过期提交整单拒绝，重开仅有一个项目顺序。 |
+| C09 · PI-11、32 | 服务层 K12，全局甲乙丙丁，仅甲丙关联指定脚本版。交换后另测并发更正归属且不增版 | 提交丙乙甲丁，乙丁位置不变，过期提交整单拒绝，重开仅有一个项目顺序。 |
 
 ## 12 需求追踪
 
@@ -1253,12 +1264,12 @@ public interface ContractFixture {
 | PI 与能力 | 公共接口或方法 | 所属模块 | 调用方 | SRS 依据 | 优先级 |
 | --- | --- | --- | --- | --- | --- |
 | PI-01 项目列表、新建、打开 | `ProjectService.recent/create/pending/creation/acknowledge/open/current` | app、core | A、工作台 | A01、N02、T18 | P0 |
-| PI-02 切换、关闭与重开 | `ProjectService.open/close/pending`、`Workbench.prepareLeave`、`GenerationPort.quiesce/resume` | app、ui-common、generation | A、工作台 | A01、A11、B14、N02、N03、T08 | P0 |
+| PI-02 切换、关闭与重开 | `ProjectService.open/close/pending`、`Workbench.prepareLeave`、`GenerationPort.quiesce/resume` | app、ui-common、generation | A、工作台 | A01、A11、B14、N02、N03、T08、T20 | P0 |
 | PI-03 浏览与搜索 | `AssetQueryService.search/summary` | core | A、B、核心视图 | A10、C04、N08、N09、T18 | P0 |
 | PI-04 读取详情与选择用版 | `AssetQueryService.detail/versions`、`VersionService.history` | core | A、B、核心视图 | A05、A08、B02、B03、B09、C04、C16 | P0 |
 | PI-05 文件准备、受限读取与释放 | `ResourceService.prepare/inspect/acquire/release`、`ImageHandle.stream/close`、失效核对见 §5.2 | core | A、B、Core | A05、A09、B07、B11、B13、N06、N09、N10 | P0 |
 | PI-06 名称核对 | `AssetCommandService.save/importImage/savePage`、`StructureService.saveNovel/saveShots`、`CandidateService.adopt` | core、app | A、B | A04、A09、A12、B08、B09、Q02 | P0 |
-| PI-07 导入原文、素材或新画格 | `StructureService.saveNovel`、`ResourceService.prepare/release`、`AssetCommandService.importImage` | core、asset-editor | A | A02、A03、A09、Q02、N01、N06、T18 | P0，P1 A02 分章 |
+| PI-07 导入原文、素材或新画格 | `StructureService.saveNovel`、`ResourceService.prepare/release`、`AssetCommandService.importImage` | core、asset-editor | A | A02、A03、A09、Q02、Q08、N01、N06、T18 | P0，P1 A02 分章 |
 | PI-08 正式保存 | `AssetCommandService.save/savePage`、`CoreParticipant.register` | core、app | A、B、联合用例 | C01、C05、A04、A05、A06、A07、A08、A12、B09、T06 | P0 |
 | PI-09 保存及归档结果核对 | `AssetCommandService.receipt`、`ProjectService.pending/creation/acknowledge` | core、app | A、B、工作台 | A12、B08、B10、B14、C11、N11、T11 | P0 |
 | PI-10 章节定位与整书提交 | `StructureService.chapters/saveNovel`、`AssetQueryService.detail` | core、asset-editor | A | A02、A03、A06、C05、T01 | P0，P1 A02 分章 |
@@ -1272,23 +1283,23 @@ public interface ContractFixture {
 | PI-18 双向追溯与使用位置 | `DependencyService.trace/usage/paths` | core | 核心视图、A、B | C07、C15、A14、B10、T01、T15 | P0，P1 A14、C15 |
 | PI-19 影响清单、逐因复核与复查 | `DependencyService.impacts/paths/review/recheck`、首次登记见 §5.2 | core | 核心视图、A、B 读状态 | C08、C09、C16、N07、T02、T03、T14 | P0 |
 | PI-20 计划预览与确认 | `UpdatePlanService.preview/create` | core | 核心视图 | C10、C13、T02、T07 | P0 |
-| PI-21 步骤交接、执行反馈与续作 | `UpdatePlanService.list/get/feedback`、`Workbench.open`、写入携带 Write.step | core、app | 工作台、A、B | C10、C11、C14、B04、B14、T10 | P0 |
+| PI-21 步骤交接、执行反馈与续作 | `UpdatePlanService.list/get/feedback`、`Workbench.open`、写入携带 Write.step | core、app | 工作台、A、B | C10、C11、C14、B04、B14、T10、T20 | P0 |
 | PI-22 配置与凭据 | `PlatformService.settings/configure/capabilities`、`CredentialStore.status/set/use/remove` | app | B | B01、B02、N05、Q06、T16 | P0 |
-| PI-23 发起单分镜任务 | `Workbench.open`、`AssetQueryService.detail`、B 内部发起见 §6.1 | ui-common、core、generation | 工作台、B | B02、B03、B04、N05、T04 | P0 |
-| PI-24 任务状态、历史与恢复 | `GenerationPort.status/reconcile/quiesce/resume` | generation | 工作台、B | B04、B05、B06、B12、B14、N11、N12、T09、T10 | P0，P1 B05、B06 |
+| PI-23 发起单分镜任务 | `Workbench.open`、`AssetQueryService.detail`、B 内部发起见 §6.1 | ui-common、core、generation | 工作台、B | B02、B03、B04、N05、T04、T20 | P0 |
+| PI-24 任务状态、历史与恢复 | `GenerationPort.status/reconcile/quiesce/resume` | generation | 工作台、B | B04、B05、B06、B12、B14、N11、N12、T09、T10、T20 | P0，P1 B05、B06 |
 | PI-25 候选登记与核对 | `ResourceService.prepare/release`、`CandidateService.retain`、`CandidateParticipant.attach`、`CoreParticipant.previous/occupy` | core、app、generation | B、联合用例 | B04、B07、B13、T04、T19 | P0 |
 | PI-26 用户确认采用 | `CandidateService.adopt`、`CoreParticipant.previous/register`、`CandidateParticipant.lock/link` | app、core、generation | B、联合用例 | B08、C01、C11、C12、T04、T08、T11 | P0 |
-| PI-27 清理未归档候选 | `CandidateService.clean`、`CoreParticipant.previous/reserve/isolate/finish/recover`、`CandidateParticipant.lock/markCleaned` | app、core、generation | B、联合用例 | B13、B14、N03、T19 | P0 |
+| PI-27 候选保护与清理限制 | `CandidateService.clean`、`CoreParticipant.previous/reserve/isolate/finish/recover`、`CandidateParticipant.lock/markCleaned` | app、core、generation | B、联合用例 | B13、B14、N03、T19 | P0 保护，P2 主动清理 |
 | PI-28 读写正式页面 | `AssetQueryService.detail`、`AssetCommandService.savePage` | core | B | B09、B10、C01、N01、T17 | P0 |
 | PI-29 读取与调整页序 | `StructureService.order/reorderPages` | core | B | B10、D14、T05、T17 | P0 |
 | PI-30 定位与逐格换图 | `DependencyService.impacts`、`AssetQueryService.versions`、`AssetCommandService.replaceSlots` | core | B | B10、C13、T02、T03 | P0 |
-| PI-31 固定导出与发布保护 | `AssetQueryService.freezeExport`、`ResourceService.acquire/releaseExport`、`PlatformService.inspectOutput/publish/abandon` | core、app、generation | B | B11、C16、N04、N10、Q05、T05、T12 | P0 |
+| PI-31 固定导出与发布保护 | `AssetQueryService.freezeExport`、`ResourceService.acquire/releaseExport`、`PlatformService.inspectOutput/publish/abandon` | core、app、generation | B | B11、C16、N04、N10、Q05、T05、T12 | P0 PNG，P1 PDF |
 | PI-32 注册、定位与离开保护 | `Workbench.register/open/prepareLeave/confirm/notifyUser/showJob`、`WorkspaceTab.execute/requestLeave`、§9 提供者 | ui-common、app | 工作台、A、B | A11、A13、A14、B09、C07、N07、T15、T17 | P0，P1 A13、A14 |
 | PI-33 耗时作业与取消 | `TaskManager.submit/jobs/cancel`、`Job.completion`、`JobControl.report/cancellationRequested` | app | 核心视图、A、B | B04、N08、N09、T09、T18 | P0 |
 | PI-34 提交后通知 | `EventBus.subscribe/publish`、`Subscription.close`、启停见 §8.3 | app | Core、B、工作台、A | A01、C01、C04、C09、C14、B14、N02、N11 | P0 |
 | PI-35 写入、迁移与平台服务 | `ProjectStorage.openExclusive/migrate/close`、`ProjectTransactions.read/write`、`PlatformService.capabilities/exportDirectory/reveal` | persistence、app | 装配方、各模块限授权范围 | A01、N01、N02、N03、N10 | P0 |
 
-覆盖 35 项 PI、44 条功能需求、12 条质量要求和 T01～T19。39 条功能按 P0、5 条按 P1 统计。P1 仅指表中点明的分支，A02 的离线识别与单章导入共用提交方法，不新增编号。B05、B06 的主动取消和手动重试属于 P1，处理迟到、核对未知、保护既有成果以及禁止重复计费请求属于 P0。P2 不作为本版开发任务。PI-23 的生成确认留在 B，调用方按正式分镜定位，不能通过工作台直接外发。原提议到 PI 的逐项映射见[清单](../design-preparation/public-interface-requirements.md)。
+覆盖 35 项 PI、44 条功能需求、12 条质量要求和 T01～T20。39 条主干按 P0、5 条按 P1 统计。按表内分支确定首版范围，A02 的离线识别与单章导入共用提交方法，B11 的 PDF 分支与 PNG 共用冻结与发布入口，均不新增编号。B05、B06 的主动取消和手动重试属于 P1，处理迟到、核对未知、保护既有成果以及禁止重复计费请求属于 P0。P2 不作为本版开发任务。PI-23 的生成确认留在 B，调用方按正式分镜定位，不能通过工作台直接外发。原提议到 PI 的逐项映射见[清单](../design-preparation/public-interface-requirements.md)。
 
 ## 13 验证与交接
 
@@ -1299,11 +1310,11 @@ public interface ContractFixture {
 | R1 | 稳定分批、独立状态、版本编号、资源与分次占用 | §§1、3、5.2、7、10.12，PI-03～05、31 |
 | R2 | 重名可确认，过期原稿阻止覆盖 | §§2、4、6，PI-06、08、26 |
 | R3 | 原操作判重、持久回执、四种结果、未知只核对与独占恢复 | §§2、3.1、6、10.11，PI-01、02、09、24、26 |
-| R4 | 新稿身份、编辑次序、正式基准与会话撤销 | §§4.3、9，PI-13、14、32 |
+| R4 | 新稿身份、编辑次序、正式基准与 P1 会话撤销 | §§4.3、9，PI-13、14、32 |
 | R5 | A 离线分章、Core 组合保存，图片按真实格式逐项登记，手修独立追加 | §§3.3、4、11.3，PI-07、10、12 |
 | R6 | 项目全局分镜编排与并发依据，新页与末尾登记同事务 | §§4.2、7，PI-10、11、28～31 |
 | R7 | 15 个入口，B 内部生成和调用记录由 B 维护 | §§1、6、9、12 |
-| R8 | 组长装配，采纳共同提交，清理互斥与恢复 | §§6.2～6.3、10.6～10.7，PI-25～27、35 |
+| R8 | 组长装配，采纳共同提交，首版保护候选，清理互斥与恢复留作 P2 | §§6.2～6.3、10.6～10.7，PI-25～27、35 |
 | R9 | JDK 值类型、轻量分页与事件、有限错误类别。取消保护和结果核对保持 P0 | §§1～3、8、11、12 |
 
 **冻结前声明检查（2026 年 12 月 23 日）。** 提取 24 段 Java，共 158 个公开类型（94 个 record、31 个枚举、33 个接口）。JDK 21 按模块编译通过，core-api 限用 java.base，UI 使用真实 JavaFX 21。按概要设计图 2 临时建立八模块 Maven 工程，A、B、Core 和 app 的四组调用样例通过离线 test-compile。仅验证声明、调用类型与编译依赖。§11 的故障、业务和运行期验收仍待实现后执行。
@@ -1315,24 +1326,24 @@ public interface ContractFixture {
 | 事项 | 负责人 | 验证目标和影响范围 |
 | --- | --- | --- |
 | 分批大小、缩略图缓存容量 | 组长、A，B 配合 | 长文、多版本、大图和重复滚动下量首次反馈、内存、命中与回收。验证缺图不会被缓存遮蔽。PI-03～05、31，T18。 |
-| 线程池、并发与队列上限 | 组长，A、B 配合 | 在 Java 21、JavaFX 21 上并行导入、读取、切换和取消，观测 UI 响应、写入串行及释放。PI-02、07、24、33、35。 |
+| 线程池、并发与队列上限 | 组长，A、B 配合 | 在 Java 21、JavaFX 21 上验证多选串行导入叠加读取、切换和取消，观测 UI 响应、写入串行及释放。PI-02、07、24、33、35。 |
 | 暂存间隔 | 组长、A、B | 连续输入、停顿、慢写及强制中断下，对照可恢复次序和负载。PI-13、14、32，T17。 |
-| 本地中断与资源保护 | 组长，A、B 联测 | 在目标平台对创建、保存、候选和清理分段中断，实测独占恢复及未提交证据。并发准备、同图多处引用与断流后检查无误删、无重复问题。PI-01、05、09、19、25～27、31。 |
-| 真实服务与模型 | B 牵头，组长核准 | 验证认证、文本限制、模型参数、用量、费用口径、可读图和错误脱敏。PI-22～26，T16 须获真实外发及费用授权。 |
-| 服务恢复、查询、取消、取图 | B、组长 | 以受理身份验证重启核对、迟到和取图失败。证据不足保持 UNKNOWN。无法重取时拒绝不安全脱离，T08 的真实时序不能记为通过。PI-02、24～26，T08、T09、T11。 |
+| 本地中断与资源保护 | 组长，A、B 联测 | 在目标平台对创建、保存、候选登记和采纳分段中断，实测独占恢复及未提交证据。并发准备、同图多处引用与断流后检查无误删、无重复问题。PI-01、05、09、19、25～27、31。 |
+| 真实服务与模型 | B 牵头，组长核准 | D1～D2 以文档或受控传输核实具体服务、协议、鉴权与凭据库、请求和响应结构、单图限制与返回方式、轮询依赖、超时、失败和未知、调用记录与防重计费。未指定则列阻塞，不适配单图直返即重估并提替代端点。PI-22～26，T16 另行授权，未经批准不得付费或发送项目素材。 |
+| 服务核对与安全离开 | B、组长 | 区分可查模拟与无查询直返端，按 §6.1 验证持久未决、独立任务与本地停稳。真实结果未核实不报成功。PI-02、24～26，T08、T09、T11、T20。 |
 | Windows、macOS 原生凭据 | 组长、B | 两端打包后实测设钥、重启、换钥、失效、拒绝、删除与日志。不可用时保留离线能力。PI-22、23，T16。 |
-| PDF 画布、边距、字体、输出分辨率与文件命名 | B、组长 | 用两平台查看器核对中文、图幅比例、页序、样稿标识、覆盖及中断保护。PI-28～31，T05、T12。 |
+| PNG 画布（PDF 另列 P1）、边距、字体、输出分辨率与文件命名 | B、组长 | 用两平台查看器核对中文、图幅比例、页序、样稿标识、覆盖及中断保护。PI-28～31，T05、T12。 |
 
-### 13.3 概要设计 v1.0 同步核对
+### 13.3 概要设计 v1.1 同步核对
 
 概要设计 Markdown 与课程 Word 版按原节次同步，保留初版出处和技术实测边界。
 
 | 对应位置 | 已同步内容 |
 | --- | --- |
-| 扉页、§1.2、§14.1 | SRS v1.1、七项业务功能、44 条需求及 A02 条内 P1 口径。 |
+| 扉页、§1.2、§14.1 | SRS v1.2、七项业务功能、44 条需求及 A02、B11 条内 P1 口径。 |
 | §4.2～4.3、§11.2、§14.3、§14.7 | 单章 P0 与离线分章 P1 共用整书提交，A03 组合快照，六个分章分支。 |
 | §5～6、§9.4 | 版号与总数、两类备注、资源分次保护及首次失效登记、全局分镜、草稿次序、新页末尾登记、页序与固定导出。 |
-| §7～9 | 正式契约与平台入口、回执和恢复、采纳联合事务、清理互斥、工作台任务名称与启停通知。 |
+| §7～9 | 正式契约与平台入口、回执和恢复、采纳联合事务、候选保护、外部未决与安全离开、工作台任务名称与启停通知。 |
 | §11～12、§15 | 测试替身、两份模块分析来源、联合评审结论和待实测事项。 |
 
 
@@ -1340,6 +1351,6 @@ public interface ContractFixture {
 
 当前没有阻塞三人并行搭建骨架的公共接口决策。签名与状态语义可以用于详细设计，实测参数仍留在各模块配置或内部策略中。变更公共契约需说明受影响的 PI、SRS、调用方和回归样例，由组长统一确认。
 
-1. **组长**先按概要 §3.1 建八模块编译边界，提取纯 Java 声明、UI 注册和可控替身。先验证同一项目内的查询、一次保存、一次失败与一次跨重启的 pending、receipt、acknowledge 核对。联合用例重点验证事务回滚、文件隔离恢复和重启查回。
-2. **A**按 PI-01～14、18、32 完成编辑端详细设计。先用替身走 TXT 单章和分章预览、正式稿冲突、交错暂存与重开。**B**按 PI-22～31、32 完成任务、候选和导出详细设计，先用模拟服务验证两候选仅采纳一张、单格替换和固定输入。
-3. 三方先联调 T02 的断网链路，再做 T08、T11、T17 的会话与故障恢复，随后按 §11 补齐其余场景。真实服务和跨平台结果单独记录。详细设计经评审后进入业务编码。
+1. **组长**先按概要 §3.1 建八模块编译边界，提取纯 Java 声明、UI 注册和可控替身。先验证同一项目内的查询、一次保存、一次失败与一次跨重启的 pending、receipt、acknowledge 核对。联合用例重点验证事务回滚、拒绝新清理和重启查回。
+2. **A**按 PI-01～14、18、32 完成编辑端详细设计。先用替身走 TXT 单章和手工改章、正式稿冲突、交错暂存与重开。**B**按 PI-22～31、32 完成任务、候选和导出详细设计，先用模拟服务验证两次单图所得候选仅采纳一张、单格替换和固定输入。
+3. 三方先联调 T02 的断网链路，再做 T08、T11、T17、T20 的会话与故障恢复，随后按 §11 补齐其余场景。真实服务和跨平台结果单独记录。D7 验两链，D10 核全部 P0，D11 验发布包和归档。

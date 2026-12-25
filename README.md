@@ -10,12 +10,20 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
 
+## 首版开发基线 v1.1
+
+[PR #10](https://github.com/kele-buding/PanelWeft/pull/10) 合并后执行[正式设计、测试分册及 Word 交付件](./docs/detailed-design/README.md)。三人按 3、2、2 分担七项独立业务功能。共 82 张卡，221 人时，另留 43 人时。D7 验断网手修和模拟生成，D10 验全部 P0，D11 交付。
+
+- [范围对照与工时依据](./docs/development/release-scope-review.md)含[扩展任务池](./docs/development/release-scope-review.md#pool)和[外部条件](./docs/development/release-scope-review.md#review)。
+- [分阶段开发与验收任务书](./docs/development/development-acceptance-plan.md)可按[每日分工](./docs/development/development-acceptance-plan.md#daily)或[需求与用例](./docs/development/development-acceptance-plan.md#trace)查任务。
+- [设计与测试变更记录](./docs/development/design-test-revisions.md)列出契约行为修订、验收差异及原用例的延期部分。
+
 ## 软件设计
 
-当前需求以 [SRS v1.1](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.0](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。
+当前需求以 [SRS v1.2](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.1](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。概要与契约 Markdown 沿用 v1.0 文件名，保留已有链接与声明校验路径。
 
 - [概要设计 Word 版](./02-小组文档资料/02%20详细设计/PanelWeft_软件概要设计说明书.docx) 按课程模板排版。
-- [公共接口契约说明书 v1.0](./docs/design/public-interface-contract-v1.0.md) 给出 Java 签名、数据约束、联合时序和验收场景，可[按 PI 编号查方法](./docs/design/public-interface-contract-v1.0.md#12-需求追踪)。
+- [公共接口契约说明书 v1.1](./docs/design/public-interface-contract-v1.0.md) 给出 Java 签名、数据约束、联合时序和验收场景，可[按 PI 编号查方法](./docs/design/public-interface-contract-v1.0.md#12-需求追踪)。
 - [公共接口需求清单确认版](./docs/design-preparation/public-interface-requirements.md) 记录 35 项能力、原报告来源、R1～R9 决议和待验证事项。
 - [设计准备任务书](./docs/design-preparation/design-preparation-taskbook.md) 说明两位模块负责人的交付要求。
 
