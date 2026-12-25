@@ -10,6 +10,8 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
 
+开发时从[分阶段开发与验收任务书](./docs/development/development-acceptance-plan.md)进入[每日分工](./docs/development/development-acceptance-plan.md#daily)，按任务编号查交付物、前置依赖和验收用例。算法、数据模型和测试细节见[详细设计分册索引](./docs/detailed-design/README.md)。
+
 ## 软件设计
 
 当前需求以 [SRS v1.1](./02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx) 为准。三人协作沿用[概要设计 v1.0](./docs/software-architecture-design-v1.0.md)，公共接口联合评审已完成。
