@@ -133,9 +133,53 @@ CandidateService candidates = fixture.candidates();
 | 分模块测试数 | core-api 12、persistence 1、core 1、ui-common 1、asset-editor 1、generation 3、app 6、test-support 25 |
 | 编译边界与生产依赖 | 158 项声明逐一比对通过。Maven 运行依赖树无环，A/B 互不依赖且不依赖 core，jdeps 核实 core-api 只依赖 java.base。app 运行目录无测试构件 |
 | JavaFX 实机自检 | 窗口显示、导航与面板注册、标签切换与复用、退出释放通过。直接用 classpath 启动有 JavaFX 配置警告，第 1 节推荐命令实测无警告 |
-| 远程和发布验收 | 本机未验证 Windows、Linux、GitLab 实际同步或 jpackage 分发。CI 在三平台执行构建，并在 Linux 虚拟桌面运行启动自检。结果以对应提交的 Actions 记录为准 |
+| 远程和发布验收 | 本机未验证 Windows、Linux、GitLab 实际同步或 jpackage 分发。云端结果以对应提交的 Actions 记录为准，分级验证与补验见[第 7 节](#ci) |
 | 真实业务验收 | 未执行完整业务回归、性能、并发、真实项目事务、文件保护、跨进程恢复、凭据或外部推理测试。没有发送 AI 请求 |
 
 PR 评审重点为模块边界、生产包隔离、冻结签名、Fake 的失败行为，以及工作台的显式注册。保留原 GitLab 通知与同步工作流。每次提交前先跑本模块测试，推送前在根目录执行完整验证，单模块运行不能替代 app 中的跨模块检查。
 
 **后续交接。** 组长先建立独占项目会话、迁移与串行写入器，完成一次正式保存、原键回执和可信的重启核对。随后接入真实资源保护、依赖与更新计划，以及联合事务。A、B 可先用上述接口独立开展编辑和候选处理。未覆盖的 Fake 优先按实际联测需要补齐，按[契约 §11](../design/public-interface-contract-v1.0.md#11-测试替身与验收)另行验收完整 T02、T08、T11、T17 等场景。
+
+<a id="ci"></a>
+
+## 7. 三级验证和 macOS 补验
+
+| 级别 | 操作 | 验证范围 |
+| --- | --- | --- |
+| 一级 · 本地 | 开发者提交前按第 3 节自测所改模块，推送评审前按第 1 节执行根构建 | 用 `-pl` 选择模块、`-am` 带上上游模块，再用根构建覆盖跨模块检查 |
+| 二级 · 自动 | 创建或更新 PR、推送至 `main` | Ubuntu、Windows 双平台完整工程验证 |
+| 三级 · 手动 | D4、D7、D10 由组长在 Actions → [PanelWeft build](https://github.com/kele-buding/PanelWeft/actions/workflows/build.yml) → Run workflow 选择候选分支并运行 | `workflow_dispatch` 在 Ubuntu、Windows、macOS ARM64（`macos-latest`）验证同一提交。核对运行页的完整 SHA，保存运行链接及各平台结果 |
+
+自动与手动运行共用[构建步骤](../../.github/workflows/build.yml)。各平台使用 Temurin 21、Maven 缓存和 Wrapper 执行 `clean verify`，包括 `FrozenContractTest`、`ModuleBoundaryTest`。随后检查应用 JAR、运行依赖隔离及 core-api 仅依赖 `java.base`。Ubuntu 还通过 Xvfb 执行 JavaFX `--smoke`。各平台独立报告结果。
+
+### 托管 macOS 容量不足时
+
+只有当任务注释指明容量不足、Runner 未接单且没有执行步骤时，组长才可用本地 Apple Silicon 补验。保留原运行链接、取消状态和注释。已开始执行的构建或测试失败必须排查，不能用本机结果冲抵。
+
+在干净的检出目录中按第 1 节选择 ARM64 JDK 21。从手动运行页复制候选提交的完整 SHA，在同一终端设置 `EXPECTED_SHA=候选提交的完整SHA`（替换等号右侧）。从根目录执行下列检查，提交号、工作区或架构不符时停止。
+
+```sh
+(
+  set -eu
+  actual_sha=$(git rev-parse HEAD)
+  echo "$actual_sha"
+  test "$actual_sha" = "${EXPECTED_SHA:?请设置手动运行的完整 SHA}"
+  test -z "$(git status --porcelain)"
+  sw_vers
+  uname -m
+  test "$(uname -m)" = arm64
+  versions=$(./mvnw --version)
+  echo "$versions"
+  echo "$versions" | grep -Eq '^Java version: 21[.,]'
+  echo "$versions" | grep -Eq 'arch: "(aarch64|arm64)"'
+  ./mvnw -B -ntp clean verify
+  test -f app/target/panelweft.jar
+  test -d app/target/lib
+  if ls app/target/lib | grep -E 'test-support|junit|surefire'; then exit 1; fi
+  test "$(jdeps --print-module-deps core-api/target/core-api-*.jar)" = java.base
+)
+```
+
+> 补验记录　节点与日期 ____　组长 ____　完整 SHA ____　Actions 链接与容量注释 ____　云端 Ubuntu / Windows ____　云端 macOS 取消　设备、架构、系统、JDK、Maven ____　实际命令与退出码 ____　测试数、失败、错误、跳过及依赖检查 ____　本地 macOS 结论与日志 ____
+
+Ubuntu、Windows 云端验证和本地补验通过时，按[任务书 §12](development-acceptance-plan.md#pr)分别登记。云端 macOS 仍记为取消。D11 还须在 Windows 11 x86-64、macOS Apple Silicon 实机上分别打包、启动并完成项目双向移交。

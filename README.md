@@ -10,6 +10,14 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
 
+### 三级验证
+
+1. **本地自测**　开发者先测所改模块，推送评审前在根目录运行 `clean verify`。
+2. **自动双平台**　每个 PR 和每次推送到 `main` 时，[PanelWeft build](./.github/workflows/build.yml) 在 Ubuntu、Windows 上验证完整工程。
+3. **手动三平台**　D4、D7、D10 由组长在 Actions 手动运行同一工作流，增加 macOS ARM64。遇托管容量不足时按[同提交补验流程](./docs/development/project-initialization.md#ci)记录云端取消和本地结果。
+
+D11 仍须在 Windows 11 x86-64 和 macOS Apple Silicon 实机打包、运行并双向移交项目，详见[验收任务书](./docs/development/development-acceptance-plan.md#pr)。
+
 ## 首版开发基线 v1.1
 
 [PR #10](https://github.com/kele-buding/PanelWeft/pull/10) 合并后执行[正式设计、测试分册及 Word 交付件](./docs/detailed-design/README.md)。三人按 3、2、2 分担七项独立业务功能。共 82 张卡，221 人时，另留 43 人时。D7 验断网手修和模拟生成，D10 验全部 P0，D11 交付。
