@@ -10,7 +10,13 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
 
-开发时从[分阶段开发与验收任务书](./docs/development/development-acceptance-plan.md)进入[每日分工](./docs/development/development-acceptance-plan.md#daily)，按任务编号查交付物、前置依赖和验收用例。算法、数据模型和测试细节见[详细设计分册索引](./docs/detailed-design/README.md)。
+## 首版开发计划（待组长审核）
+
+本轮保留七项主要功能，按三人共 264 人时重排。下列文档为评审稿。审核前仍以[正式设计与测试分册](./docs/detailed-design/README.md)及冻结契约为准。
+
+- [范围对照与工时依据](./docs/development/release-scope-review.md)含[扩展任务池](./docs/development/release-scope-review.md#pool)和[组长待审清单](./docs/development/release-scope-review.md#review)。
+- [分阶段开发与验收任务书](./docs/development/development-acceptance-plan.md)可按[每日分工](./docs/development/development-acceptance-plan.md#daily)或[需求与用例](./docs/development/development-acceptance-plan.md#trace)查任务。
+- [设计与测试修订稿](./docs/development/design-test-revisions.md)列出契约行为提案、验收差异及原用例的延期部分。
 
 ## 软件设计
 
