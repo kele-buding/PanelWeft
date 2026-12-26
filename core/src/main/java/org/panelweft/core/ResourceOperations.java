@@ -368,25 +368,28 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
         return ids;
     }
 
-    public void detach(Session session) {
-        detached = session;
+    /**
+     * Drain file work, then let the project attempt its checkpoint and close. A busy checkpoint
+     * leaves the previous session usable, including its open streams, preparations and export leases.
+     * After a successful storage close, recover() retires these session rows at the next exclusive open.
+     */
+    public void detach(Session session, Runnable closeStorage) {
         lifecycle.writeLock().lock();
         try {
-            handles.values().forEach(Handle::close);
-            write(session, () -> {
-                ResourceLedger.detach(session);
-                return Unit.DONE;
-            });
-        } catch (RuntimeException unavailable) {
-            detached = null;
-            throw unavailable;
+            closeStorage.run();
+            detached = session;
+            handles.values().forEach(Handle::invalidate);
         } finally {
             lifecycle.writeLock().unlock();
         }
     }
 
-    public void resume(Session session) {
-        if (session.equals(detached)) detached = null;
+    // Final shutdown already owns the session. Its writer is still available for eager cleanup.
+    void detach(Session session) {
+        detach(session, () -> write(session, () -> {
+            ResourceLedger.detach(session);
+            return Unit.DONE;
+        }));
     }
 
     @Override public void close() {
@@ -417,12 +420,17 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
             return stream;
         }
 
-        @Override public synchronized void close() {
+        private synchronized void invalidate() {
             if (image == null) return;
             if (stream != null) stream.close();
             image.close();
             image = null;
             handles.remove(holder);
+        }
+
+        @Override public synchronized void close() {
+            if (image == null) return;
+            invalidate();
             // A UI owner may close a stale handle. Release its hold without blocking that thread.
             transactions.write(session.project().value(), session.id().value(), () -> {
                 ResourceLedger.drop(session, "READ", holder);

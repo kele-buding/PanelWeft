@@ -274,14 +274,8 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     }
 
     private void closeStorage(Session previous) {
-        try {
-            resources.detach(previous);
-            storage.close(previous.project().value()).toCompletableFuture().join();
-            outputs.forget(previous);
-        } catch (RuntimeException failure) {
-            resources.resume(previous);
-            throw failure;
-        }
+        resources.detach(previous, () -> storage.close(previous.project().value()).toCompletableFuture().join());
+        outputs.forget(previous);
     }
 
     private ProjectInfo verifyAndRecover(Session session, Path path) {

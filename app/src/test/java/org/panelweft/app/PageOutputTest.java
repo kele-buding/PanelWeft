@@ -64,6 +64,47 @@ class PageOutputTest {
         return value(runtime.commands().savePage(command(), page)).versions().getFirst().saved();
     }
 
+    @Test void busyCheckpointPreservesPreparedImageOpenStreamAndExportLeaseUntilSwitchSucceeds() throws Exception {
+        var other = new CreateProject(new ProjectId(randomUUID()), new OperationId(randomUUID()),
+                root.resolve("第二个项目"), "远方", null);
+        value(runtime.create(other));
+        var a = frame("甲", 0x224466);
+        save(page("首页", 0, new PageLayout(Layout.SINGLE, List.of(new Slot(Position.FULL, a)))));
+        var ready = value(runtime.resources().prepare(session, root.resolve("甲 原稿.png")));
+        var snapshot = value(runtime.queries().freezeExport(query(), new PageRange(null, null)));
+        var request = new ReadImage(ready.image().id(), ReadUse.EXPORT, null, null, snapshot.lease());
+        try (var handle = value(runtime.resources().acquire(query(), request)); var stream = handle.stream()) {
+            // Hold an older read snapshot across a real WAL write. TRUNCATE cannot drain this session yet.
+            var database = project.resolve("panelweft.sqlite").toUri().toASCIIString();
+            try (var reader = java.sql.DriverManager.getConnection("jdbc:sqlite:" + database)) {
+                reader.setAutoCommit(false);
+                try (var query = reader.createStatement(); var rows = query.executeQuery("SELECT id FROM project")) {
+                    assertTrue(rows.next());
+                    value(runtime.resources().prepare(session, root.resolve("甲 原稿.png")));
+                    var failed = await(runtime.open(session, other.id(), other.directory()));
+                    assertEquals(Code.RESOURCE_BUSY, failed.problem().code());
+                    assertEquals(session, value(runtime.current()).orElseThrow().session());
+                }
+            }
+            assertEquals(0x89, stream.read());
+            try (var second = value(runtime.resources().acquire(query(), request))) {
+                assertEquals(ready.image().id(), second.info().id());
+            }
+            var repair = new AssetEdit(Kind.FRAME, a, 0L, "重命名画格", new ImageContent(ready.image().id()),
+                    List.of(), ready.preparation(), null, null);
+            value(runtime.commands().save(command(), repair));
+            var next = value(runtime.open(session, other.id(), other.directory())).session();
+            assertThrows(java.io.IOException.class, stream::read);
+            session = value(runtime.open(next, null, project)).session();
+            assertEquals(Code.FORBIDDEN, await(runtime.resources().acquire(query(), request)).problem().code());
+            assertEquals(0, org.panelweft.persistence.SqliteProjectStorage.inspect(project, () ->
+                    org.panelweft.persistence.SqliteProjectStorage.sql().query("""
+                            SELECT (SELECT count(*) FROM resource_hold WHERE purpose IN ('READ','EXPORT')) +
+                                   (SELECT count(*) FROM preparation WHERE state='HELD')
+                            """, row -> row.getInt(1)).getFirst()).intValue());
+        }
+    }
+
     @Test void k19J16FreezePinsPageNumbersAndArtworkAcrossSingleAndMultiSlotSwapsAndReorder() throws Exception {
         var a = frame("甲", 0x345689);
         var b = frame("乙", 0x999999);
