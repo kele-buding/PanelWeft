@@ -261,6 +261,18 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> open(Location target) {
+        return open(target, false, null);
+    }
+
+    // TRACE owns the data identity. The local presentation mode never enters the shared Location.
+    void graph(org.panelweft.api.Ref center, org.panelweft.api.Issue issue) {
+        session.get().ifPresent(scope -> open(EvidenceViews.at(View.TRACE, scope, center), true, issue)
+                .thenAccept(result -> {
+                    if (result.status() != Status.OK) notifyUser("无法打开依赖图", Optional.of(result.problem()));
+                }));
+    }
+
+    private CompletionStage<Result<Unit>> open(Location target, boolean graph, org.panelweft.api.Issue issue) {
         if (leaving) return failure(Code.STATE_CONFLICT, "正在切换项目");
         if (closed || (target.session() != null && !session.get().equals(Optional.of(target.session())))) {
             return failure(Code.SESSION_INVALID, "项目会话已失效");
@@ -272,7 +284,9 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         if (provider == null) return failure(Code.STATE_CONFLICT, "该视图尚未接入");
         for (var tab : tabs.getTabs()) {
             var existing = page(tab);
+            if (graph != (existing instanceof GraphTab)) continue;
             if (ViewRegistry.sameTab(existing.location(), target)) {
+                if (existing instanceof GraphTab diagram) diagram.focus(issue);
                 if (tab == tabs.getSelectionModel().getSelectedItem()) {
                     existing.activate(target);
                     updateCommands();
@@ -290,12 +304,12 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         }
         WorkspaceTab created = null;
         try {
-            created = provider.create(target);
+            created = graph ? new GraphTab(runtime, this, target, issue) : provider.create(target);
             var title = switch (target.view()) {
                 case PROJECTS -> "项目";
                 case SETTINGS -> "服务设置";
                 case IMPACT -> target.exact() == null ? "影响清单" : "复核记录";
-                case TRACE -> "依赖追溯";
+                case TRACE -> graph ? "依赖图" : "依赖追溯";
                 default -> target.view().name();
             };
             var tab = new Tab(title, created.content());
@@ -316,6 +330,10 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     private void activate(WorkspaceTab tab, Location target) {
         tab.activate(target);
+        if (tab instanceof GraphTab graph) {
+            tools.getChildren().add(graph.inspector());
+            return;
+        }
         for (var provider : registry.panes()) {
             if (!provider.supports(target)) continue;
             var handle = provider.create(target);

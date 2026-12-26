@@ -38,7 +38,8 @@ final class TraceTab extends EvidenceTab {
             }
         });
         actions.getChildren().addAll(upstream, downstream, button("刷新", this::refresh),
-                button("影响与历史", () -> open(View.IMPACT, exact)), correct);
+                button("影响与历史", () -> open(View.IMPACT, exact)), correct,
+                button("依赖图", () -> host.graph(exact, null)));
         root.setTop(new VBox(10, heading, facts, new FlowPane(6, 6, actions)));
         paths.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
         paths.getColumns().add(column("层级", 75, row -> row.path().size() == 1 ? "直接" : "间接"));
