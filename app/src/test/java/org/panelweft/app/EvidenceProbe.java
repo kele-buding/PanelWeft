@@ -79,7 +79,7 @@ public final class EvidenceProbe {
         fx(() -> { host.close(); stage.hide(); return null; });
     }
 
-    private static Ref text(ProjectRuntime runtime, Session session, Kind kind, Ref base, String name,
+    static Ref text(ProjectRuntime runtime, Session session, Kind kind, Ref base, String name,
                             String body, Link... inputs) {
         var write = new Write(session, new OperationId(UUID.randomUUID()), null,
                 new DraftMark(new DraftId(UUID.randomUUID()), 1), null);

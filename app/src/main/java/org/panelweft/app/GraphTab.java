@@ -184,7 +184,7 @@ final class GraphTab extends EvidenceTab {
     @Override void refresh() {
         cancel();
         int ticket = generation;
-        begin();
+        status.setText("正在读取依赖图…");
         inspector.setDisable(true);
         clear.setVisible(issue != null);
         banner.setVisible(false);

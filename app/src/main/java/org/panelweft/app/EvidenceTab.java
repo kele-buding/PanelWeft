@@ -5,6 +5,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.*;
 import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyStringWrapper;
+import javafx.beans.property.ReadOnlyBooleanWrapper;
+import javafx.beans.property.ReadOnlyBooleanProperty;
 import javafx.scene.Node;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
@@ -22,11 +24,11 @@ abstract class EvidenceTab implements WorkspaceTab {
     final Label status = StartViews.label("", "muted");
     final Map<Ref, Caption> labels = new HashMap<>();
     private Location location;
-    private long revision;
     private boolean closed;
-    private ReceiptDelivery delivery;
+    private final EvidenceDelivery delivery;
+    private final ReadOnlyBooleanWrapper busy = new ReadOnlyBooleanWrapper();
+    private final Label progress = StartViews.label("", "muted");
     private final Button retry = new Button();
-    private Consumer<Result<Receipt>> feedback;
 
     EvidenceTab(ProjectRuntime runtime, FxWorkbench host, Location location) {
         this.runtime = runtime;
@@ -35,37 +37,18 @@ abstract class EvidenceTab implements WorkspaceTab {
         this.exact = location.exact();
         this.location = location;
         root.getStyleClass().add("evidence");
+        delivery = new EvidenceDelivery(session, runtime.projects(), runtime.commands(), Platform::runLater,
+                this::alive, this::phaseChanged);
+        progress.visibleProperty().bind(busy);
+        progress.managedProperty().bind(busy);
+        retry.setOnAction(event -> delivery.retry());
         retry.setVisible(false);
         retry.managedProperty().bind(retry.visibleProperty());
-        root.setBottom(new HBox(12, status, retry));
+        root.setBottom(new HBox(12, status, progress, retry));
     }
 
     final Query query() { return new Query(session, UUID.randomUUID()); }
-    final Window first() { return new Window(query(), 0, 40, null); }
-    final Window next(Batch<?> batch) {
-        return batch.nextOffset() == null ? null : new Window(batch.query(), batch.nextOffset(), 40, batch.revision());
-    }
-
     final boolean alive() { return !closed && runtime.session().equals(Optional.of(session)); }
-    final long begin() { status.setText("正在读取…"); return ++revision; }
-
-    final <T> void load(long request, CompletionStage<Result<T>> source, Consumer<T> accept) {
-        source.whenCompleteAsync((result, error) -> {
-            if (!alive() || request != revision) return;
-            if (error != null || result.status() != Status.OK) {
-                status.setText(error == null ? Feedback.describe(result.problem().code()) : "读取失败，请刷新");
-                return;
-            }
-            accept.accept(result.value());
-        }, Platform::runLater);
-    }
-
-    final void captions(long request, Set<Ref> refs, Runnable render) {
-        load(request, runtime.display().captions(query(), refs), rows -> {
-            labels.putAll(rows);
-            render.run();
-        });
-    }
 
     final String name(Ref ref) {
         if (ref == null) return "无法定位";
@@ -115,49 +98,37 @@ abstract class EvidenceTab implements WorkspaceTab {
         return column;
     }
 
-    final void commit(Action action, Function<Write, CompletionStage<Result<Receipt>>> command,
-                      Consumer<Result<Receipt>> feedback) {
-        if (delivery != null || !alive()) return;
-        this.feedback = feedback;
-        var w = new Write(session, new OperationId(UUID.randomUUID()), null, null, null);
-        var key = new OpKey(session.project(), action, w.id());
-        delivery = new ReceiptDelivery(Optional.of(session), key, runtime.projects(), runtime.commands(),
-                Platform::runLater, this::alive);
-        status.setText("正在提交…");
-        receive(delivery.submit(() -> command.apply(w)));
-    }
+    final boolean deliveryBusy() { return delivery.busy(); }
+    final ReadOnlyBooleanProperty deliveryBusyProperty() { return busy.getReadOnlyProperty(); }
+    void deliveryChanged(boolean busy) {}
 
-    private void receive(CompletionStage<Optional<Result<Receipt>>> operation) {
-        retry.setVisible(false);
-        operation.thenAcceptAsync(answer -> {
-            if (!alive()) return;
-            if (answer.isEmpty()) {
-                status.setText("结果待核对，请保留原始输入");
-                retry.setText("核对原操作");
-                retry.setOnAction(e -> receive(delivery.lookup()));
-                retry.setVisible(true);
-            } else deliver();
-        }, Platform::runLater);
-    }
-
-    private void deliver() {
-        retry.setVisible(false);
-        delivery.deliver(result -> {
+    final boolean commit(Action action, Function<Write, CompletionStage<Result<Receipt>>> command,
+                         Consumer<Result<Receipt>> feedback) {
+        boolean accepted = delivery.submit(action, command, result -> {
             status.setText(result.status() == Status.OK ? "已提交" : Feedback.describe(result.problem().code()));
             feedback.accept(result);
-        }).thenAcceptAsync(ok -> {
-            if (!alive()) return;
-            if (ok) {
-                delivery = null;
-                feedback = null;
-                host.refreshPending();
-            } else {
-                status.setText("结果已显示，确认交付失败");
-                retry.setText("重试确认");
-                retry.setOnAction(e -> deliver());
-                retry.setVisible(true);
-            }
-        }, Platform::runLater);
+        });
+        if (!accepted) status.setText(deliveryBusy() ? "请先完成原操作的核对和交付" : "项目会话已失效");
+        return accepted;
+    }
+
+    private void phaseChanged(EvidenceDelivery.Phase phase) {
+        boolean pending = deliveryBusy();
+        progress.setText(switch (phase) {
+            case IDLE -> "";
+            case SUBMITTING -> "正在提交…";
+            case UNKNOWN -> "结果待核对，请保留原始输入";
+            case CHECKING -> "正在核对原操作…";
+            case ACKNOWLEDGING -> "正在确认交付…";
+            case ACK_FAILED -> "确认交付失败，请重试";
+        });
+        retry.setVisible(phase == EvidenceDelivery.Phase.UNKNOWN || phase == EvidenceDelivery.Phase.ACK_FAILED);
+        retry.setText(phase == EvidenceDelivery.Phase.UNKNOWN ? "核对原操作" : "重试确认");
+        if (busy.get() != pending) {
+            busy.set(pending);
+            deliveryChanged(pending);
+        }
+        if (!pending) host.refreshPending();
     }
 
     abstract void refresh();
@@ -165,10 +136,10 @@ abstract class EvidenceTab implements WorkspaceTab {
     @Override public Node content() { return root; }
     @Override public void activate(Location target) {
         location = target;
-        if (delivery == null) refresh();
+        if (!deliveryBusy()) refresh();
     }
     @Override public void deactivate() {}
-    @Override public boolean dirty() { return delivery != null; }
+    @Override public boolean dirty() { return deliveryBusy(); }
     @Override public Set<TabAction> enabled() { return Set.of(); }
     @Override public CompletionStage<Result<Unit>> execute(TabAction action) {
         return FxWorkbench.failure(Code.STATE_CONFLICT, "请使用选中项的操作");
@@ -179,5 +150,5 @@ abstract class EvidenceTab implements WorkspaceTab {
     @Override public CompletionStage<Result<Unit>> discardConfirmed() {
         return dirty() ? FxWorkbench.failure(Code.STATE_CONFLICT, "请先核对操作") : FxWorkbench.success(Unit.DONE);
     }
-    @Override public void close() { closed = true; revision++; labels.clear(); }
+    @Override public void close() { closed = true; labels.clear(); }
 }

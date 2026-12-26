@@ -28,6 +28,7 @@ final class ProjectsTab implements WorkspaceTab {
     private final Button close = new Button("关闭项目");
     private final Button create = new Button("选择空目录并创建…");
     private OpKey unresolved;
+    private final LatestRequest draftRequests;
     private long revision;
     private boolean busy;
     private boolean disposed;
@@ -35,6 +36,7 @@ final class ProjectsTab implements WorkspaceTab {
     ProjectsTab(ProjectRuntime runtime, FxWorkbench workbench) {
         this.runtime = runtime;
         this.workbench = workbench;
+        draftRequests = new LatestRequest(runtime::session, Platform::runLater);
         root.getStyleClass().add("projects");
         var header = new HBox(16, StartViews.mark(), new VBox(4, label("PanelWeft", "headline"), current));
         header.setAlignment(Pos.CENTER_LEFT);
@@ -53,6 +55,7 @@ final class ProjectsTab implements WorkspaceTab {
         drafts.managedProperty().bind(close.visibleProperty());
         drafts.getItems().add(new MenuItem("正在查询…"));
         drafts.setOnShowing(e -> runtime.session().ifPresent(this::showDrafts));
+        drafts.setOnHidden(e -> draftRequests.invalidate());
         var output = new Button("授权输出目录…");
         output.visibleProperty().bind(close.visibleProperty());
         output.managedProperty().bind(close.visibleProperty());
@@ -113,24 +116,29 @@ final class ProjectsTab implements WorkspaceTab {
     }
 
     private void showDrafts(Session session) {
+        Query request = draftRequests.start(session);
         drafts.getItems().setAll(new MenuItem("正在核对待交付操作…"));
-        runtime.pending(Optional.of(session)).thenAcceptAsync(pending -> {
-            if (disposed || !runtime.session().equals(Optional.of(session))) return;
-            if (pending.status() != Status.OK || !pending.value().isEmpty()) {
+        runtime.pending(Optional.of(session)).whenCompleteAsync((pending, error) -> {
+            if (disposed || !draftRequests.accepts(request)) return;
+            if (error != null || pending.status() != Status.OK || !pending.value().isEmpty()) {
                 drafts.getItems().setAll(new MenuItem("请先完成「核对操作」"));
                 return;
             }
-            draftPage(new Window(new Query(session, UUID.randomUUID()), 0, 20, null));
+            draftPage(new Window(request, 0, 20, null));
         }, Platform::runLater);
     }
 
     private void draftPage(Window window) {
         var session = window.query().session();
-        runtime.drafts().list(window, null).thenAcceptAsync(result -> {
-            if (disposed || !runtime.session().equals(Optional.of(session))) return;
+        if (!draftRequests.accepts(window.query())) return;
+        drafts.getItems().setAll(new MenuItem("正在查询草稿…"));
+        runtime.drafts().list(window, null).whenCompleteAsync((result, error) -> {
+            if (disposed || !draftRequests.accepts(window.query())) return;
             drafts.getItems().clear();
-            if (result.status() != Status.OK) {
-                drafts.getItems().add(new MenuItem(Feedback.describe(result.problem().code())));
+            if (error != null || result.status() != Status.OK) {
+                var retry = new CustomMenuItem(new Label("读取失败，重新查询"), false);
+                retry.setOnAction(e -> showDrafts(session));
+                drafts.getItems().add(retry);
                 return;
             }
             var batch = result.value();
@@ -247,7 +255,7 @@ final class ProjectsTab implements WorkspaceTab {
     @Override public Location location() { return StartViews.HOME; }
     @Override public Node content() { return root; }
     @Override public void activate(Location target) { if (!busy) refresh(); }
-    @Override public void deactivate() {}
+    @Override public void deactivate() { draftRequests.invalidate(); }
     @Override public boolean dirty() { return busy || unresolved == null && !name.getText().isBlank(); }
     @Override public Set<TabAction> enabled() { return Set.of(); }
     @Override public CompletionStage<Result<Unit>> execute(TabAction action) {
@@ -261,5 +269,5 @@ final class ProjectsTab implements WorkspaceTab {
         name.clear();
         return FxWorkbench.success(Unit.DONE);
     }
-    @Override public void close() { disposed = true; }
+    @Override public void close() { disposed = true; draftRequests.invalidate(); }
 }

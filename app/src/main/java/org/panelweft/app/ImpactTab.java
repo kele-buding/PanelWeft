@@ -17,7 +17,7 @@ final class ImpactTab extends EvidenceTab {
     private final TextField reason = new TextField();
     private final ComboBox<String> decision = new ComboBox<>();
     private final Button more = button("更多成稿", () -> read(false));
-    private final Button nextPath = button("更多路径", () -> loadPaths(pathCursor()));
+    private final Button nextPath = button("更多路径", () -> loadPaths(false));
     private final Button submit = button("确认本项", this::decide);
     private final Button recheck = button("重新核实", this::recheck);
     private final Button trace = button("追溯成稿", () -> open(View.TRACE, selected().output()));
@@ -26,8 +26,12 @@ final class ImpactTab extends EvidenceTab {
             nextPath, recheck);
     private final HBox choices = new HBox(8, decision, reason, submit);
     private final Map<UUID, String> notes = new HashMap<>();
-    private Window cursor;
-    private Window pathCursor;
+    private final EvidencePages<Impact> list = new EvidencePages<>(this, more::setDisable);
+    private final EvidencePages<Trace> pathPages = new EvidencePages<>(this, nextPath::setDisable);
+    private Issue detail;
+    private boolean displaying;
+    private String listStatus = "";
+    private String pathStatus = "";
     private UUID focused;
 
     ImpactTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
@@ -52,8 +56,7 @@ final class ImpactTab extends EvidenceTab {
             if (e.getClickCount() == 2 && selected() != null) open(View.TRACE, selected().output());
         });
         table.getSelectionModel().selectedItemProperty().addListener((p, old, next) -> {
-            if (old != null) notes.put(old.id(), reason.getText());
-            show(next);
+            if (!displaying) show(next);
         });
         reason.setPromptText("填写本次复核的理由");
         HBox.setHgrow(reason, Priority.ALWAYS);
@@ -92,34 +95,44 @@ final class ImpactTab extends EvidenceTab {
         };
     }
 
-    private Window pathCursor() { return pathCursor; }
     private Issue selected() { return table.getSelectionModel().getSelectedItem(); }
     @Override void refresh() { read(true); }
 
+    private void status() {
+        if (!deliveryBusy()) status.setText(listStatus.isEmpty() ? pathStatus : listStatus);
+    }
+
     private void read(boolean reset) {
+        reset |= list.stale();
         if (reset) {
-            cursor = first();
+            show(null);
             loaded.clear();
             table.getItems().clear();
             table.setPlaceholder(new Label("正在查询…"));
         }
-        if (cursor == null) return;
-        long request = begin();
-        more.setDisable(true);
-        load(request, runtime.dependencies().impacts(cursor, exact), batch -> {
+        listStatus = "正在读取清单…";
+        status();
+        list.read(reset, window -> runtime.dependencies().impacts(window, exact), items -> {
             var refs = new HashSet<Ref>();
             if (exact != null) refs.add(exact);
-            for (var impact : batch.items()) for (var row : impact.causes()) {
+            for (var impact : items) for (var row : impact.causes()) {
                 refs.add(row.output());
                 refs.add(row.actual());
                 if (row.target() != null) refs.add(row.target());
             }
-            captions(request, refs, () -> {
-                cursor = next(batch);
-                more.setDisable(cursor == null);
-                batch.items().forEach(i -> loaded.addAll(i.causes()));
-                display();
-            });
+            return refs;
+        }, (batch, names) -> {
+            labels.putAll(names);
+            more.setText("更多成稿");
+            listStatus = "";
+            batch.items().forEach(i -> loaded.addAll(i.causes()));
+            display();
+            status();
+        }, code -> {
+            more.setText(list.stale() ? "重新加载清单" : "重试清单");
+            listStatus = "清单读取失败。" + Feedback.describe(code);
+            table.setPlaceholder(new Label(listStatus));
+            status();
         });
     }
 
@@ -129,25 +142,39 @@ final class ImpactTab extends EvidenceTab {
         var count = items.stream().map(Issue::output).distinct().count();
         if (exact != null) host.title(this, name(exact) + " · 复核");
         heading.setText((exact == null ? "在用待办" : name(exact) + "   ·   复核记录")
-                + "     " + count + " 份成稿  /  " + items.size() + " 个原因" + (cursor == null ? "" : "（已载入）"));
+                + "     " + count + " 份成稿  /  " + items.size() + " 个原因" + (list.more() ? "（已载入）" : ""));
         table.setPlaceholder(new Label("当前范围内没有匹配的问题"));
-        table.getItems().setAll(items);
-        var selection = table.getSelectionModel();
-        if (items.isEmpty()) {
-            show(null);
-            status.setText("清单已更新");
-        } else {
-            var row = items.stream().filter(i -> i.id().equals(focused)).findFirst().orElse(items.getFirst());
-            if (selection.getSelectedItem() == row) show(row);
-            else selection.select(row);
+        // Replacing TableView items can emit transient null/first-item selections. Preserve a still
+        // visible detail and its paths, including the user's in-progress decision and path cursor.
+        var row = items.stream().filter(i -> i.id().equals(focused)).findFirst()
+                .orElse(items.isEmpty() ? null : items.getFirst());
+        displaying = true;
+        try {
+            table.getItems().setAll(items);
+            if (row == null) table.getSelectionModel().clearSelection();
+            else table.getSelectionModel().select(row);
+        } finally {
+            displaying = false;
+        }
+        show(row);
+        if (row == null) {
+            pathStatus = "清单已更新";
+            status();
         }
     }
 
     private void show(Issue issue) {
+        if (issue != null && issue == detail) return;
+        if (detail != null) notes.put(detail.id(), reason.getText());
+        // The immutable row already contains the complete issue history. Only its paths need a query.
+        detail = issue;
+        pathPages.clear();
+        pathStatus = "";
         controls.setDisable(issue == null);
         paths.getItems().clear();
         choices.setVisible(false);
         history.setText("");
+        history.setTooltip(null);
         if (issue == null) {
             basis.setText("请选择一个原因");
             return;
@@ -160,36 +187,58 @@ final class ImpactTab extends EvidenceTab {
         decision.getSelectionModel().clearSelection();
         choices.setVisible(issue.kind() == IssueKind.CHANGED && issue.state() != IssueState.RESOLVED
                 && issue.state() != IssueState.KEPT);
-        recheck.setDisable(issue.state() == IssueState.RESOLVED);
+        deliveryChanged(deliveryBusy());
         basis.setText(name(issue.output()) + "   ·   " + kind(issue.kind()) + "   ·   修订 " + issue.revision());
         history.setText(issue.history().isEmpty() ? "" : "最近处理   " + issue.history().getLast().reason());
         history.setTooltip(new Tooltip(issue.history().stream().map(r -> r.time() + "   " + state(r.state())
                 + "   " + r.reason()).collect(Collectors.joining("\n"))));
-        loadPaths(first());
+        loadPaths(true);
     }
 
-    private void loadPaths(Window window) {
-        Issue issue = selected();
-        if (issue == null || window == null) return;
-        nextPath.setDisable(true);
-        long request = begin();
-        load(request, runtime.dependencies().paths(window, issue.id()), batch ->
-                captions(request, references(batch.items()), () -> {
-                    if (selected() != issue) return;
-                    pathCursor = next(batch);
-                    nextPath.setDisable(pathCursor == null);
+    private void loadPaths(boolean reset) {
+        Issue issue = detail;
+        if (issue == null) return;
+        reset |= pathPages.stale();
+        if (reset) paths.getItems().clear();
+        pathStatus = "正在读取传播路径…";
+        paths.setPlaceholder(new Label(pathStatus));
+        status();
+        pathPages.read(reset, window -> runtime.dependencies().paths(window, issue.id()), EvidenceTab::references,
+                (batch, names) -> {
+                    if (detail != issue) return;
+                    labels.putAll(names);
+                    nextPath.setText("更多路径");
+                    paths.setPlaceholder(new Label("没有可展开的传播路径"));
                     for (var trace : batch.items()) paths.getItems().add(
                             (trace.path().size() > 1 ? "间接    " : "直接    ") + path(trace, Direction.INPUTS));
-                    status.setText(switch (issue.kind()) {
+                    pathStatus = switch (issue.kind()) {
                         case DISABLED -> "请重新启用来源或通过改稿解除引用，再重新核实";
                         case BROKEN -> "请恢复原件或修正错误引用，再重新核实";
                         case CHANGED -> "决定仅适用于所选原因，保留旧版不会替换原有引用";
-                    });
-                }));
+                    };
+                    status();
+                }, code -> {
+                    nextPath.setText(pathPages.stale() ? "重新加载路径" : "重试路径");
+                    pathStatus = "路径读取失败。" + Feedback.describe(code);
+                    paths.setPlaceholder(new Label(pathStatus));
+                    status();
+                });
+    }
+
+    @Override void deliveryChanged(boolean busy) {
+        submit.setDisable(busy || detail == null);
+        recheck.setDisable(busy || detail == null || detail.state() == IssueState.RESOLVED);
+    }
+
+    @Override public void close() {
+        list.clear();
+        pathPages.clear();
+        super.close();
     }
 
     private void decide() {
         var issue = selected();
+        if (issue == null || deliveryBusy()) return;
         int index = decision.getSelectionModel().getSelectedIndex();
         if (index < 0 || reason.getText().isBlank()) {
             status.setText("请选择决定并填写理由");
@@ -203,6 +252,7 @@ final class ImpactTab extends EvidenceTab {
 
     private void recheck() {
         var issue = selected();
+        if (issue == null || deliveryBusy()) return;
         commit(Action.RECHECK, w -> runtime.dependencies().recheck(w, issue.id(), issue.revision()), this::finished);
     }
 
