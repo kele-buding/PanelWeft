@@ -1,6 +1,7 @@
 package org.panelweft.app;
 
 import java.util.*;
+import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
@@ -15,7 +16,10 @@ final class TraceTab extends EvidenceTab {
     private final Button locate = button("追溯所选端点", this::locate);
     private final HBox actions = new HBox(8);
     private Direction direction = Direction.INPUTS;
-    private Window cursor;
+    private final EvidenceRead details = new EvidenceRead(session, runtime::session, Platform::runLater);
+    private final EvidencePages<Trace> pages = new EvidencePages<>(this, more::setDisable);
+    private String detailStatus = "";
+    private String pathStatus = "";
     private Detail detail;
     private CorrectionPane editor;
 
@@ -64,8 +68,10 @@ final class TraceTab extends EvidenceTab {
     @Override void refresh() {
         if (editor != null) return;
         correct.setDisable(true);
-        long request = begin();
-        load(request, runtime.queries().detail(query(), exact), result -> {
+        detail = null;
+        detailStatus = "正在读取成稿…";
+        read(true);
+        details.start(query -> runtime.queries().detail(query, exact), result -> {
             detail = result;
             var info = result.info();
             heading.setText(result.name() + "   V" + info.versionNumber() + "   ·   依赖追溯");
@@ -73,23 +79,32 @@ final class TraceTab extends EvidenceTab {
             facts.setText(EvidenceViews.kind(result.kind()) + "    /    当前 V" + info.currentVersionNumber()
                     + "    /    引用修订 " + result.linkRevision() + "    /    更正 " + result.corrections().size() + " 次");
             correct.setDisable(result.kind() == Kind.PAGE || result.generation() != null);
-            read(true);
+            detailStatus = "";
+            status();
+        }, code -> {
+            detailStatus = "成稿详情读取失败。" + Feedback.describe(code);
+            facts.setText(detailStatus);
+            status();
         });
     }
 
+    private void status() {
+        if (!deliveryBusy()) status.setText(detailStatus.isEmpty() ? pathStatus : detailStatus);
+    }
+
     private void read(boolean reset) {
+        reset |= pages.stale();
         if (reset) {
-            cursor = first();
+            locate.setDisable(true);
             paths.getItems().clear();
             paths.setPlaceholder(new Label("正在追溯…"));
         }
-        if (cursor == null) return;
-        more.setDisable(true);
-        long request = begin();
-        load(request, runtime.dependencies().trace(cursor, exact, direction), batch ->
-                captions(request, references(batch.items()), () -> {
-                    cursor = next(batch);
-                    more.setDisable(cursor == null);
+        pathStatus = "正在追溯…";
+        status();
+        pages.read(reset, window -> runtime.dependencies().trace(window, exact, direction), EvidenceTab::references,
+                (batch, names) -> {
+                    labels.putAll(names);
+                    more.setText("更多路径");
                     paths.setPlaceholder(new Label("无已知引用"));
                     paths.getItems().addAll(batch.items());
                     var focus = location().position() != null ? location().position().name() : location().linkPosition();
@@ -99,8 +114,20 @@ final class TraceTab extends EvidenceTab {
                                 e.link().position().equals(focus))).findFirst().ifPresentOrElse(selection::select, selection::selectFirst);
                     }
                     locate.setDisable(selection.isEmpty());
-                    status.setText("已载入 " + paths.getItems().size() + " 条路径" + (cursor == null ? "" : "   ·   还有更多"));
-                }));
+                    pathStatus = "已载入 " + paths.getItems().size() + " 条路径" + (pages.more() ? "   ·   还有更多" : "");
+                    status();
+                }, code -> {
+                    more.setText(pages.stale() ? "重新加载路径" : "重试路径");
+                    pathStatus = "追溯读取失败。" + Feedback.describe(code);
+                    paths.setPlaceholder(new Label(pathStatus));
+                    status();
+                });
+    }
+
+    @Override public void close() {
+        details.invalidate();
+        pages.clear();
+        super.close();
     }
 
     private void correct() {
