@@ -5,8 +5,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.panelweft.api.*;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.CompletionStage;
@@ -96,6 +98,110 @@ class OutputPlatformTest {
         assertFalse(Files.exists(journal(seen)));
     }
 
+    @Test void separateRuntimesCannotBothReplaceTheSameObservedFile() throws Exception {
+        var other = new Session(new ProjectId(randomUUID()), new SessionId(randomUUID()));
+        var destination = Files.writeString(external.resolve("末页.png"), "original");
+        try (var second = platform(other, Files.createDirectory(root.resolve("另一项目")))) {
+            value(output.authorizeDirectory(session, external));
+            value(second.authorizeDirectory(other, external));
+            var a = value(output.inspectOutput(session, destination));
+            var b = value(second.inspectOutput(other, destination));
+            Files.writeString(a.temporary(), "first");
+            Files.writeString(b.temporary(), "second");
+            var first = output.publish(session, a.temporary(), a, true);
+            var next = second.publish(other, b.temporary(), b, true);
+            var left = await(first);
+            var right = await(next);
+            boolean won = left.status() == Status.OK;
+            assertNotEquals(won, right.status() == Status.OK);
+            var loser = won ? right : left;
+            assertTrue(loser.problem().code() == Code.RESOURCE_BUSY || loser.problem().code() == Code.STATE_CONFLICT);
+            var port = won ? second : output;
+            var grant = won ? b : a;
+            var owner = won ? other : session;
+            fails(Code.STATE_CONFLICT, port.publish(owner, grant.temporary(), grant, true));
+            value(port.abandon(owner, grant));
+            assertEquals(won ? "first" : "second", Files.readString(destination));
+            try (var contents = Files.list(external)) { assertEquals(1, contents.count()); }
+        }
+    }
+
+    @Test void secondJvmHonorsThePublisherEvenWithASeparateLocalIndex() throws Exception {
+        var destination = Files.writeString(external.resolve("Résumé.png"), "original");
+        var directory = OutputFiles.identity(external, true);
+        var marker = OutputFiles.publicationMarker(destination, directory);
+        try (var lock = OutputLock.Publication.acquire(destination, directory, randomUUID())) {
+            assertEquals(marker, lock.marker());
+            var java = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+            var classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+            var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", java).toString(),
+                    "-cp", classpath, OutputPlatformTest.class.getName(), destination.toUri().toASCIIString())
+                    .inheritIO().start();
+            try {
+                assertTrue(child.waitFor(15, TimeUnit.SECONDS));
+                assertEquals(0, child.exitValue());
+            } finally {
+                if (child.isAlive()) child.destroyForcibly();
+            }
+            assertTrue(Files.exists(marker));
+            assertEquals("original", Files.readString(destination));
+        }
+        assertFalse(Files.exists(marker));
+    }
+
+    public static void main(String[] args) throws IOException {
+        var target = Path.of(URI.create(args[0]));
+        var root = target.getParent().getParent();
+        var current = new Session(new ProjectId(randomUUID()), new SessionId(randomUUID()));
+        var project = Files.createDirectory(root.resolve("child-project"));
+        var context = new Context(current, new ProjectInfo(current.project(), "漫画", null, project, true, true));
+        try (var platform = new OutputPlatform(Files.createDirectory(root.resolve("child-index")),
+                () -> Optional.of(context))) {
+            value(platform.authorizeDirectory(current, target.getParent()));
+            var seen = value(platform.inspectOutput(current, target));
+            Files.writeString(seen.temporary(), "second JVM");
+            fails(Code.RESOURCE_BUSY, platform.publish(current, seen.temporary(), seen, true));
+            value(platform.abandon(current, seen));
+        }
+    }
+
+    @Test void markerCollisionsAreNeverAdoptedAndLostMarkersNeverDeleteSuccessors() throws Exception {
+        var target = Files.writeString(external.resolve("图.png"), "before");
+        value(output.authorizeDirectory(session, external));
+        var seen = value(output.inspectOutput(session, target));
+        Files.writeString(seen.temporary(), "after");
+        var directory = OutputFiles.identity(external, true);
+        var marker = OutputFiles.publicationMarker(target, directory);
+        Files.writeString(marker, "foreign");
+        fails(Code.RESOURCE_BUSY, output.publish(session, seen.temporary(), seen, true));
+        assertEquals("foreign", Files.readString(marker));
+        Files.move(marker, external.resolve("foreign"));
+        try (var lock = OutputLock.Publication.acquire(target, directory, seen.stamp())) {
+            Files.move(lock.marker(), external.resolve("moved"));
+            Files.writeString(marker, "successor");
+        }
+        assertEquals("successor", Files.readString(marker));
+        assertEquals("before", Files.readString(target));
+        value(output.abandon(session, seen));
+    }
+
+    @Test void modifiedTimesCanChangeButRecreatedFilesAreNotTheOnesInspected() throws Exception {
+        var target = Files.writeString(external.resolve("新图.png"), "initial");
+        value(output.authorizeDirectory(session, external));
+        var seen = value(output.inspectOutput(session, target));
+        var before = OutputFiles.identity(seen.temporary(), false);
+        Files.writeString(seen.temporary(), "new content");
+        Files.setLastModifiedTime(seen.temporary(), FileTime.fromMillis(1_700_000_000_000L));
+        assertEquals(before, OutputFiles.identity(seen.temporary(), false));
+        Files.delete(target);
+        Files.writeString(target, "initial");
+        fails(Code.STATE_CONFLICT, output.publish(session, seen.temporary(), seen, true));
+        Files.delete(seen.temporary());
+        Files.writeString(seen.temporary(), "new content");
+        fails(Code.STATE_CONFLICT, output.abandon(session, seen));
+        assertEquals("new content", Files.readString(seen.temporary()));
+    }
+
     @Test void secondProjectCannotRecoverAnActiveGrantInSharedDirectory() throws Exception {
         var otherProject = Files.createDirectory(root.resolve("新项目"));
         var other = new Session(new ProjectId(randomUUID()), new SessionId(randomUUID()));
@@ -154,6 +260,46 @@ class OutputPlatformTest {
             assertEquals("concurrent", Files.readString(unknown.path()));
             assertTrue(Files.exists(unknown.temporary()));
             assertTrue(Files.exists(journal(unknown)));
+        }
+    }
+
+    @Test void interruptedPublisherReleasesOnlyTheLockAttestedInItsJournal() throws Exception {
+        value(output.authorizeDirectory(session, external));
+        var target = external.resolve("恢复.png");
+        var grant = value(output.inspectOutput(session, target));
+        makeReady(grant);
+        var lock = OutputLock.Publication.acquire(target, OutputFiles.identity(external, true), grant.stamp());
+        try (var channel = lock.channel()) {
+            var facts = new Properties();
+            try (var in = Files.newInputStream(journal(grant))) { facts.load(in); }
+            facts.setProperty("publication", lock.identity());
+            try (var out = Files.newOutputStream(journal(grant))) { facts.store(out, null); }
+        }
+        output.close();
+        assertTrue(Files.exists(lock.marker()));
+        try (var reopened = platform(session, project)) {
+            value(reopened.authorizeDirectory(session, external));
+            assertFalse(Files.exists(lock.marker()));
+            assertFalse(Files.exists(grant.temporary()));
+            assertFalse(Files.exists(target));
+            var next = value(reopened.inspectOutput(session, target));
+            Files.writeString(next.temporary(), "complete");
+            value(reopened.publish(session, next.temporary(), next, false));
+            assertEquals("complete", Files.readString(target));
+            assertFalse(Files.exists(lock.marker()));
+        }
+    }
+
+    @Test void afterAnInterruptionInodeReuseAloneNeverAuthorizesDeletingAnUnrelatedFile() throws Exception {
+        value(output.authorizeDirectory(session, external));
+        var seen = value(output.inspectOutput(session, external.resolve("待核对.png")));
+        output.close();
+        Files.delete(seen.temporary());
+        Files.writeString(seen.temporary(), "unrelated");
+        try (var reopened = platform(session, project)) {
+            value(reopened.authorizeDirectory(session, external));
+            assertEquals("unrelated", Files.readString(seen.temporary()));
+            assertTrue(Files.exists(journal(seen)));
         }
     }
 

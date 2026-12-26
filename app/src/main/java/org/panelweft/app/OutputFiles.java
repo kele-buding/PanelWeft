@@ -5,14 +5,18 @@ import com.sun.jna.win32.StdCallLibrary;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.UserDefinedFileAttributeView;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.Normalizer;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.UUID;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
@@ -21,6 +25,34 @@ final class OutputFiles {
     private OutputFiles() {}
 
     record Evidence(String identity, long length, String digest) {}
+    private static final String TEMPORARY_STAMP = "org.panelweft.output-stamp";
+
+    /** A Unix inode can be reused after a crash. Only recognize unfinished files with a matching stamp. */
+    static void tagTemporary(Path path, UUID stamp) {
+        if (Platform.isWindows()) return;
+        try {
+            var attributes = Files.getFileAttributeView(path, UserDefinedFileAttributeView.class, NOFOLLOW_LINKS);
+            if (attributes != null) attributes.write(TEMPORARY_STAMP, StandardCharsets.US_ASCII.encode(stamp.toString()));
+        } catch (IOException | UnsupportedOperationException unsupported) {
+            // Without tags, publication still works. Unsealed files are retained on restart.
+        }
+    }
+
+    static boolean tagged(Path path, UUID stamp, boolean remove) throws IOException {
+        if (Platform.isWindows()) return true; // NTFS file IDs include the record sequence.
+        var attributes = Files.getFileAttributeView(path, UserDefinedFileAttributeView.class, NOFOLLOW_LINKS);
+        if (attributes == null) return false;
+        try {
+            if (attributes.size(TEMPORARY_STAMP) != 36) return false;
+            var value = ByteBuffer.allocate(36);
+            attributes.read(TEMPORARY_STAMP, value);
+            if (!StandardCharsets.US_ASCII.decode(value.flip()).toString().equals(stamp.toString())) return false;
+        } catch (IOException | UnsupportedOperationException unavailable) {
+            return false;
+        }
+        if (remove) attributes.delete(TEMPORARY_STAMP);
+        return true;
+    }
 
     static String spelling(Path path) {
         String name = path.toString();
@@ -31,6 +63,19 @@ final class OutputFiles {
         if (value == null || value.startsWith(".") || value.contains(":") || value.contains("/")
                 || value.contains("\\") || !value.toLowerCase(Locale.ROOT).endsWith(".png")) return false;
         return !Platform.isWindows() || !value.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\\..*");
+    }
+
+    static Path publicationMarker(Path target, String directoryId) {
+        // Equivalent spellings on case-insensitive and normalization-insensitive volumes must contend.
+        String name = Normalizer.normalize(target.getFileName().toString(), Normalizer.Form.NFC)
+                .toUpperCase(Locale.ROOT);
+        try {
+            var bytes = (directoryId + "\n" + name).getBytes(StandardCharsets.UTF_8);
+            var key = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            return target.resolveSibling(".panelweft-" + key + ".publishing");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     static String identity(Path path, boolean directory) throws IOException {
@@ -49,7 +94,9 @@ final class OutputFiles {
                 && (int) Files.getAttribute(path, "unix:nlink", NOFOLLOW_LINKS) != links)) {
             throw new AccessDeniedException("unverified identity or link count");
         }
-        return info.fileKey() + "/" + info.creationTime();
+        // Linux can report mtime as creationTime(), and macOS can adjust birth time on backdating.
+        // Live grants additionally keep their files open to prevent reuse of a deleted inode.
+        return info.fileKey().toString();
     }
 
     static Evidence evidence(Path path) throws IOException { return evidence(path, false); }

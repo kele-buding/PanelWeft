@@ -114,11 +114,14 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
             var stamp = UUID.randomUUID();
             var owner = OutputLock.acquire(journalDirectory(), stamp, true);
             try {
+                if (previous != null) owner.retain(target, previous.identity());
                 var temp = Files.createFile(parent.resolve(".panelweft-" + stamp + ".part"));
                 var seen = new OutputTarget(target, previous != null, stamp, temp);
                 var grant = new Grant(session, seen, directories.get(parent), identity(temp, false), previous, owner);
                 try {
-                    saveJournal(grant, null);
+                    owner.retain(temp, grant.temporary());
+                    tagTemporary(temp, stamp);
+                    saveJournal(grant, null, null);
                 } catch (IOException failure) {
                     removeTemporary(grant, false);
                     throw failure;
@@ -144,37 +147,58 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
             if (prepared == null || !prepared.identity().equals(grant.temporary()) || prepared.length() == 0) {
                 return fail(Code.STATE_CONFLICT);
             }
-            saveJournal(grant, prepared);
-            if (!prepared.equals(evidence(temporary)) || !Objects.equals(evidence(seen.path()), grant.previous())
-                    || !grant.directory().equals(identity(temporary.getParent(), true))) return fail(Code.STATE_CONFLICT);
+            OutputLock.Publication lock;
             try {
-                if (seen.exists()) {
-                    Files.move(temporary, seen.path(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } else {
-                    // Atomic create-if-absent. ATOMIC_MOVE alone can overwrite a concurrent creator on POSIX.
-                    Files.createLink(seen.path(), temporary);
-                }
-            } catch (FileAlreadyExistsException changed) {
-                return fail(Code.STATE_CONFLICT);
-            } catch (AtomicMoveNotSupportedException | UnsupportedOperationException unsupported) {
-                return fail(Code.FORBIDDEN);
-            } catch (IOException uncertain) {
-                grants.remove(seen.stamp());
-                grant.owner().close();
-                return fail(Code.PENDING);
+                lock = OutputLock.Publication.acquire(seen.path(), grant.directory(), seen.stamp());
+            } catch (FileAlreadyExistsException competing) {
+                return fail(Code.RESOURCE_BUSY);
             }
+            Result<Unit> outcome = null;
+            try (lock) {
+                saveJournal(grant, prepared, lock.identity());
+                outcome = publishLocked(grant, prepared, lock);
+            } catch (IOException cleanup) {
+                if (outcome == null || outcome.status() == Status.FAILED) throw cleanup;
+                outcome = fail(Code.PENDING);
+            }
+            if (outcome.status() == Status.FAILED) return outcome;
             grants.remove(seen.stamp());
-            try {
-                if (!prepared.equals(evidence(seen.path(), !seen.exists()))
-                        || !removeTemporary(grant, !seen.exists())) return fail(Code.PENDING);
-                Files.deleteIfExists(record(seen.stamp()));
-                return ok(Unit.DONE);
+            try (var owner = grant.owner()) {
+                if (outcome.status() == Status.OK) Files.deleteIfExists(record(seen.stamp()));
+                return outcome;
             } catch (IOException uncertain) {
                 return fail(Code.PENDING);
-            } finally {
-                grant.owner().close();
             }
         });
+    }
+
+    private Result<Unit> publishLocked(Grant grant, Evidence prepared, OutputLock.Publication lock) throws IOException {
+        var seen = grant.target();
+        var temporary = seen.temporary();
+        if (!lock.owned() || !prepared.equals(evidence(temporary)) || !Objects.equals(evidence(seen.path()), grant.previous())
+                || !grant.directory().equals(identity(temporary.getParent(), true))) return fail(Code.STATE_CONFLICT);
+        tagged(temporary, seen.stamp(), true);
+        try {
+            if (seen.exists()) {
+                Files.move(temporary, seen.path(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                // Atomic create-if-absent. ATOMIC_MOVE alone can overwrite a concurrent creator on POSIX.
+                Files.createLink(seen.path(), temporary);
+            }
+        } catch (FileAlreadyExistsException changed) {
+            return fail(Code.STATE_CONFLICT);
+        } catch (AtomicMoveNotSupportedException | UnsupportedOperationException unsupported) {
+            return fail(Code.FORBIDDEN);
+        } catch (IOException uncertain) {
+            return fail(Code.PENDING);
+        }
+        try {
+            if (!prepared.equals(evidence(seen.path(), !seen.exists()))
+                    || !removeTemporary(grant, !seen.exists())) return fail(Code.PENDING);
+            return ok(Unit.DONE);
+        } catch (IOException | SecurityException uncertain) {
+            return fail(Code.PENDING);
+        }
     }
 
     @Override public CompletionStage<Result<Unit>> abandon(Session session, OutputTarget seen) {
@@ -209,7 +233,7 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
 
     private Path record(UUID stamp) throws IOException { return journalDirectory().resolve(stamp + ".grant"); }
 
-    private void saveJournal(Grant grant, Evidence prepared) throws IOException {
+    private void saveJournal(Grant grant, Evidence prepared, String publication) throws IOException {
         var target = grant.target();
         var facts = new Properties();
         facts.setProperty("parent", spelling(target.path().getParent()));
@@ -218,6 +242,7 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
         facts.setProperty("name", target.path().getFileName().toString());
         if (grant.previous() != null) facts.setProperty("previous", grant.previous().toString());
         if (prepared != null) facts.setProperty("ready", prepared.toString());
+        if (publication != null) facts.setProperty("publication", publication);
         Path staging = Files.createTempFile(journalDirectory(), "writing-", ".tmp");
         try {
             try (var channel = FileChannel.open(staging, StandardOpenOption.WRITE, NOFOLLOW_LINKS)) {
@@ -238,20 +263,22 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
             for (var file : entries) {
                 var facts = new Properties();
                 try {
-                    identity(file, false);
-                    if (Files.size(file) > 65536) continue;
-                    try (var in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
-                        facts.load(in);
-                    }
-                    if (!spelling(directory).equals(facts.getProperty("parent"))
-                            || !validName(facts.getProperty("name"))
-                            || !id.equals(facts.getProperty("directory"))) continue;
                     var stamp = UUID.fromString(file.getFileName().toString().replace(".grant", ""));
                     if (!file.equals(record(stamp))) continue;
                     try (var ownership = OutputLock.acquire(file.getParent(), stamp, false)) {
+                        identity(file, false);
+                        if (Files.size(file) > 65536) continue;
+                        try (var in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
+                            facts.load(in);
+                        }
+                        if (!spelling(directory).equals(facts.getProperty("parent"))
+                                || !validName(facts.getProperty("name"))
+                                || !id.equals(facts.getProperty("directory"))) continue;
                         if (!id.equals(identity(directory, true))) continue;
                         var temp = directory.resolve(".panelweft-" + stamp + ".part");
                         var target = directory.resolve(facts.getProperty("name"));
+                        OutputLock.Publication.removeOwned(publicationMarker(target, id),
+                                facts.getProperty("publication"), stamp);
                         String ready = facts.getProperty("ready");
                         boolean staged = Files.exists(temp, NOFOLLOW_LINKS);
                         boolean pair = ready != null && staged && Files.exists(target, NOFOLLOW_LINKS)
@@ -263,6 +290,7 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
                         }
                         if (staged) {
                             if (!identity(temp, false, pair).equals(facts.getProperty("temporary"))) continue;
+                            if (ready == null && !tagged(temp, stamp, false)) continue;
                             Files.delete(temp);
                         }
                         Files.delete(file);

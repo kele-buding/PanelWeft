@@ -1,10 +1,17 @@
 package org.panelweft.app;
 
+import com.sun.jna.Platform;
+
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,12 +27,63 @@ final class OutputLock implements AutoCloseable {
     private final FileChannel channel;
     private final Path marker;
     private final String identity;
+    private final List<FileChannel> retained = new ArrayList<>();
 
     private OutputLock(UUID stamp, FileChannel channel, Path marker, String identity) {
         this.stamp = stamp;
         this.channel = channel;
         this.marker = marker;
         this.identity = identity;
+    }
+
+    void retain(Path path, String expected) throws IOException {
+        if (Platform.isWindows()) return;
+        retained.add(FileChannel.open(path, READ, NOFOLLOW_LINKS));
+        if (!expected.equals(OutputFiles.identity(path, false))) throw new IOException("Output changed");
+    }
+
+    /** CREATE_NEW is the mutex. An existing marker is never opened for writing or reused. */
+    record Publication(Path marker, String identity, UUID stamp, FileChannel channel) implements AutoCloseable {
+        static Publication acquire(Path target, String directory, UUID stamp) throws IOException {
+            var marker = OutputFiles.publicationMarker(target, directory);
+            var channel = FileChannel.open(marker, CREATE_NEW, WRITE, NOFOLLOW_LINKS);
+            try {
+                var id = OutputFiles.identity(marker, false);
+                var bytes = ByteBuffer.wrap(token(stamp));
+                while (bytes.hasRemaining()) channel.write(bytes);
+                channel.force(true);
+                return new Publication(marker, id, stamp, channel);
+            } catch (IOException | RuntimeException error) {
+                channel.close();
+                throw error;
+            }
+        }
+
+        private static byte[] token(UUID stamp) {
+            return ("PanelWeft output " + stamp).getBytes(StandardCharsets.US_ASCII);
+        }
+
+        boolean owned() throws IOException { return owned(marker, identity, stamp); }
+
+        private static boolean owned(Path marker, String expected, UUID stamp) throws IOException {
+            if (expected == null || Files.notExists(marker, NOFOLLOW_LINKS)
+                    || !expected.equals(OutputFiles.identity(marker, false))) return false;
+            var token = token(stamp);
+            try (var in = Files.newInputStream(marker, NOFOLLOW_LINKS)) {
+                if (!Arrays.equals(token, in.readNBytes(token.length + 1))) return false;
+            }
+            return expected.equals(OutputFiles.identity(marker, false));
+        }
+
+        static void removeOwned(Path marker, String expected, UUID stamp) throws IOException {
+            if (owned(marker, expected, stamp)) Files.delete(marker);
+        }
+
+        @Override public void close() throws IOException {
+            try (channel) {
+                removeOwned(marker, identity, stamp);
+            }
+        }
     }
 
     static OutputLock acquire(Path journal, UUID stamp, boolean create) throws IOException {
@@ -57,6 +115,9 @@ final class OutputLock implements AutoCloseable {
 
     @Override public synchronized void close() {
         if (!channel.isOpen()) return;
+        for (var held : retained) {
+            try { held.close(); } catch (IOException ignored) {}
+        }
         try {
             channel.close();
             if (Files.notExists(marker.resolveSibling(stamp + ".grant"), NOFOLLOW_LINKS)
