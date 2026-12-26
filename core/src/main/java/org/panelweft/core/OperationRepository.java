@@ -89,6 +89,18 @@ final class OperationRepository {
         return sql().query("SELECT last_insert_rowid()", row -> row.getLong(1)).getFirst();
     }
 
+    static void locate(long seq, OpKey key, Object intent) {
+        UUID subject = switch (key.action()) {
+            case SAVE_NOVEL, SAVE_SHOTS, ORDER_PAGES -> key.project().value();
+            case REVIEW -> ((Decision) intent).issue();
+            case RECHECK -> (UUID) ((List<?>) intent).getFirst();
+            default -> null;
+        };
+        if (subject != null) {
+            sql().update("UPDATE operation SET subject_id=? WHERE seq=?", subject.toString(), seq);
+        }
+    }
+
     static void commit(long seq, Receipt receipt) {
         sql().update("""
                 INSERT INTO receipt(op,recorded,structure_rev,affected,changed,diagnostic)
@@ -108,10 +120,12 @@ final class OperationRepository {
         for (var id : receipt.objects()) {
             sql().update("INSERT INTO op_object(op,ordinal,object_id) VALUES(?,?,?)", seq, index++, id.toString());
         }
+        if (receipt.key().action() != Action.CREATE_PROJECT) ResourceOperations.finish(seq, Status.OK);
         finish(seq, Status.OK, null);
     }
 
     static void finish(long seq, Status status, Problem problem) {
+        if (status != Status.OK) ResourceOperations.finish(seq, status);
         int count = sql().update("""
                 UPDATE operation SET phase='FINAL',status=?,problem=?,ended=?
                 WHERE seq=? AND phase='ACCEPTED'""", status.name(), problem == null ? null : encode(problem),
@@ -136,13 +150,15 @@ final class OperationRepository {
 
     static List<PendingOperation> pending(ProjectId project) {
         return sql().query("""
-                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded
+                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded,batch_id,resource_id,subject_id
                 FROM operation WHERE delivered=0 AND action<>'CREATE_PROJECT' AND project_id=?
                 ORDER BY recorded,operation_id""", r -> {
             var key = new OpKey(project, Action.valueOf(r.getString(1)), new OperationId(uuid(r, 2)));
             var mark = r.getString(3) == null ? null : new DraftMark(draft(r.getString(3)), r.getLong(4));
             var asset = r.getString(5) == null ? null : new AssetId(uuid(r, 5));
-            return new PendingOperation(key, mark, asset, null, null, null, null, null,
+            return new PendingOperation(key, mark, asset, r.getString(8) == null ? null : uuid(r, 8),
+                    r.getString(9) == null ? null : new ResourceId(uuid(r, 9)), null,
+                    r.getString(10) == null ? null : uuid(r, 10), null,
                     Status.valueOf(r.getString(6)), Instant.parse(r.getString(7)));
         }, project.value().toString());
     }
@@ -171,26 +187,38 @@ final class OperationRepository {
                    OR (o.status<>'OK' AND h.op IS NOT NULL)
                    OR (o.action='CREATE_PROJECT' AND (p.object_id IS NOT o.project_id OR b.op IS NOT NULL
                        OR EXISTS(SELECT 1 FROM op_object WHERE op=o.seq AND ordinal<>0)))
-                   OR (o.status='OK' AND o.action<>'CREATE_PROJECT' AND
+                   OR (o.status='OK' AND o.action IN
+                       ('SAVE_ASSET','SET_ACTIVE','RESTORE_VERSION','SWITCH_VERSION','IMPORT_IMAGE',
+                        'SAVE_PAGE','REPLACE_SLOTS') AND
                        (b.op IS NULL OR o.draft_id IS NOT b.local_id
                         OR (o.asset_id IS NOT NULL AND o.asset_id<>v.asset_id)
                         OR r.changed<>(h.op IS NOT NULL)
                         OR (r.changed=1 AND h.after_id IS NOT b.version_id)
                         OR EXISTS(SELECT 1 FROM op_binding WHERE op=o.seq AND ordinal<>0)))
                 UNION ALL
+                SELECT 1 FROM operation o LEFT JOIN receipt r ON r.op=o.seq
+                WHERE o.status='OK' AND (
+                   (o.action='SAVE_NOVEL' AND NOT EXISTS (
+                       SELECT 1 FROM op_binding b WHERE b.op=o.seq AND b.ordinal=0 AND b.local_id=o.draft_id))
+                   OR (o.action IN ('SAVE_SHOTS','ORDER_PAGES') AND r.structure_rev IS NULL)
+                   OR (o.action IN ('SAVE_NOVEL','SAVE_SHOTS') AND EXISTS (
+                       SELECT 1 FROM asset_history h WHERE h.op=o.seq AND NOT EXISTS (
+                           SELECT 1 FROM op_binding b WHERE b.op=o.seq AND b.version_id=h.after_id))))
+                UNION ALL
                 SELECT 1 FROM draft_floor d JOIN operation o ON d.last_op=o.seq
-                LEFT JOIN op_binding b ON b.op=d.last_op AND b.ordinal=0
-                WHERE o.status<>'OK' OR d.id IS NOT b.local_id OR d.through_seq IS NOT o.edit_seq
+                LEFT JOIN op_binding b ON b.op=d.last_op AND b.local_id=d.id
+                WHERE o.status<>'OK' OR d.id IS NOT o.draft_id OR d.through_seq IS NOT o.edit_seq
                    OR d.bound_id IS NOT b.version_id
                 LIMIT 1""", row -> true);
         if (!invalid.isEmpty()) throw new IllegalStateException("Inconsistent operation history");
     }
 
-    /** No automatic recovery of file, candidate, or external operations from a missing receipt. */
+    /** Only local atomic operations with a known journal format can be proven rolled back. */
     static void recover(ProjectId project) {
         var incomplete = sql().query("""
                 SELECT seq FROM operation WHERE project_id=? AND phase='ACCEPTED' AND step_id IS NULL
-                AND action IN ('SAVE_ASSET','SWITCH_VERSION','RESTORE_VERSION','SET_ACTIVE')
+                AND action IN ('SAVE_ASSET','SWITCH_VERSION','RESTORE_VERSION','SET_ACTIVE','IMPORT_IMAGE',
+                       'SAVE_NOVEL','SAVE_SHOTS','ORDER_PAGES','SAVE_PAGE','REPLACE_SLOTS','CORRECT','REVIEW','RECHECK')
                 AND basis LIKE 'text-v1:%'""", row -> row.getLong(1), project.value().toString());
         for (long op : incomplete) {
             finish(op, Status.FAILED, Results.fail(Code.PERSISTENCE_ERROR).problem());

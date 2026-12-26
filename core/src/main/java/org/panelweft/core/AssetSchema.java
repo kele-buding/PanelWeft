@@ -1,6 +1,6 @@
 package org.panelweft.core;
 
-import org.panelweft.api.Kind;
+import org.panelweft.api.*;
 
 import java.time.Instant;
 import java.util.List;
@@ -71,7 +71,7 @@ final class AssetSchema {
     }
 
     // Run under the project lock, before admitting the first request in a new session.
-    static void verify() {
+    static void verify(boolean legacy) {
         rejectRows("""
                 SELECT 1 FROM asset a LEFT JOIN asset_history h
                   ON h.seq=(SELECT MAX(seq) FROM asset_history WHERE asset_id=a.id)
@@ -91,11 +91,12 @@ final class AssetSchema {
         rejectRows("""
                 SELECT 1 FROM asset_version v LEFT JOIN (
                     SELECT h.after_id AS id,count(*) AS n FROM asset_history h
-                      JOIN operation o ON h.op=o.seq WHERE o.action IN ('SAVE_ASSET','RESTORE_VERSION')
+                      JOIN operation o ON h.op=o.seq WHERE o.action IN
+                        ('SAVE_ASSET','RESTORE_VERSION','SAVE_NOVEL','SAVE_SHOTS','IMPORT_IMAGE','SAVE_PAGE','REPLACE_SLOTS')
                      GROUP BY h.after_id
                 ) creation ON v.id=creation.id WHERE creation.n IS NOT 1 LIMIT 1
                 """);
-        rejectRows("""
+        if (legacy) rejectRows("""
                 SELECT 1 FROM version_link l
                   JOIN asset_version v ON v.id=l.output_id JOIN asset a ON a.id=v.asset_id
                   JOIN asset i ON i.id=l.input_asset_id
@@ -103,18 +104,23 @@ final class AssetSchema {
                       OR l.revision<>0 OR length(trim(l.position))=0 LIMIT 1
                 """);
         sql().query("""
-                SELECT a.kind,a.id AS asset_id,v.id,v.saved,v.name,v.name_key,v.content,v.link_rev FROM asset_version v
+                SELECT a.kind,a.id AS asset_id,v.id,v.saved,v.name,v.name_key,v.content,v.link_rev,%s AS resource FROM asset_version v
                   JOIN asset a ON a.id=v.asset_id
-                """, row -> {
-            UUID.fromString(row.getString("asset_id"));
-            UUID.fromString(row.getString("id"));
+                """.formatted(legacy ? "NULL" : "v.resource_id"), row -> {
+            var exact = new Ref(new AssetId(UUID.fromString(row.getString("asset_id"))),
+                    new VersionId(UUID.fromString(row.getString("id"))));
             Instant.parse(row.getString("saved"));
             var name = row.getString("name");
             var kind = Kind.valueOf(row.getString("kind"));
             if (name.isBlank() || !name.equals(name.strip()) || !AssetRepository.normalize(name).equals(
-                    row.getString("name_key")) || row.getLong("link_rev") != 0
-                    || !TextSnapshot.accepts(kind, TextSnapshot.decode(row.getString("content")))) {
+                    row.getString("name_key")) || legacy && (row.getLong("link_rev") != 0
+                    || !java.util.Set.of(Kind.CHARACTER, Kind.SCENE, Kind.PROP, Kind.SCRIPT).contains(kind))) {
                 throw new IllegalStateException("Invalid asset snapshot");
+            }
+            var content = VersionContent.read(kind, exact, row.getString("content"), row.getString("resource"));
+            if (content instanceof PageLayout layout
+                    && !LinkRepository.panels(layout).equals(LinkRepository.links(exact, 0))) {
+                throw new IllegalStateException("Layout does not match archived panel references");
             }
             return true;
         });

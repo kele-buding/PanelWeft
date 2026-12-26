@@ -33,8 +33,9 @@ record TextSnapshot(int format, TextContent content) {
 
     static boolean accepts(Kind kind, TextContent text) {
         return switch (kind) {
-            case CHARACTER, SCENE, PROP -> text.action().isEmpty() && text.dialogue().isEmpty();
+            case CHARACTER, SCENE, PROP, CHAPTER -> text.action().isEmpty() && text.dialogue().isEmpty();
             case SCRIPT -> !text.text().isBlank() || !text.action().isBlank() || !text.dialogue().isBlank();
+            case SHOT -> true;
             default -> false;
         };
     }

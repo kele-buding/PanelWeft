@@ -6,23 +6,34 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 
-import static java.util.concurrent.CompletableFuture.completedFuture;
 
 /** Project-scoped asset and version services. No repository work runs on the calling view thread. */
 public final class AssetOperations implements AssetCommandService, AssetQueryService, VersionService,
         DependencyService {
     private final WriteCoordinator writes;
+    private final DependencyOperations dependencies;
+    private final PageOperations pages;
 
     public AssetOperations(WriteCoordinator writes) {
+        this(writes, null);
+    }
+
+    public AssetOperations(WriteCoordinator writes, ResourceOperations resources) {
         this.writes = writes;
+        this.dependencies = new DependencyOperations(writes);
+        this.pages = new PageOperations(writes, resources);
+    }
+
+    /** Internal display projection for the core workbench. Never loads an asset body. */
+    public record Caption(Ref ref, Kind kind, String name, long number, boolean current, boolean active) {}
+
+    public CompletionStage<Result<java.util.Map<Ref, Caption>>> captions(Query query, java.util.Set<Ref> exact) {
+        var requested = java.util.Set.copyOf(exact);
+        return writes.read(query, () -> Results.ok(AssetRepository.captions(requested)));
     }
 
     static List<String> schema() {
         return AssetSchema.statements();
-    }
-
-    static void verify() {
-        AssetSchema.verify();
     }
 
     @Override
@@ -57,7 +68,7 @@ public final class AssetOperations implements AssetCommandService, AssetQuerySer
 
     @Override
     public CompletionStage<Result<Usage>> usage(Query query, AssetId asset) {
-        return writes.read(query, () -> AssetRepository.usage(asset));
+        return dependencies.usage(query, asset);
     }
 
     @Override
@@ -91,40 +102,35 @@ public final class AssetOperations implements AssetCommandService, AssetQuerySer
                 op -> VersionWriter.setActive(op, write, current, expected, active, usageRevision));
     }
 
-    // Later-stage services must fail explicitly until their storage and transaction preconditions exist.
-    private static <T> CompletionStage<Result<T>> unavailable() {
-        return completedFuture(Results.fail(Code.STATE_CONFLICT));
-    }
-
     @Override public CompletionStage<Result<Receipt>> importImage(Write w, ImportImage image) {
-        return unavailable();
+        return writes.execute(w, Action.IMPORT_IMAGE, null, image, op -> VersionWriter.importImage(op, w, image));
     }
     @Override public CompletionStage<Result<Receipt>> savePage(Write w, PageEdit page) {
-        return unavailable();
+        return pages.save(w, page);
     }
     @Override public CompletionStage<Result<Receipt>> replaceSlots(Write w, Swap change) {
-        return unavailable();
+        return pages.replace(w, change);
     }
     @Override public CompletionStage<Result<ExportSnapshot>> freezeExport(Query q, PageRange range) {
-        return unavailable();
+        return pages.freeze(q, range);
     }
     @Override public CompletionStage<Result<Batch<Trace>>> trace(Window w, Ref start, Direction direction) {
-        return unavailable();
+        return dependencies.trace(w, start, direction);
     }
     @Override public CompletionStage<Result<Batch<Impact>>> impacts(Window w, Ref output) {
-        return unavailable();
+        return dependencies.impacts(w, output);
     }
     @Override public CompletionStage<Result<Batch<Trace>>> paths(Window w, UUID issue) {
-        return unavailable();
+        return dependencies.paths(w, issue);
     }
     @Override public CompletionStage<Result<Receipt>> correct(Write w, Ref output, long revision,
                                                                List<Link> verified, String reason) {
-        return unavailable();
+        return dependencies.correct(w, output, revision, verified, reason);
     }
     @Override public CompletionStage<Result<Receipt>> review(Write w, Decision decision) {
-        return unavailable();
+        return dependencies.review(w, decision);
     }
     @Override public CompletionStage<Result<Receipt>> recheck(Write w, UUID issue, long revision) {
-        return unavailable();
+        return dependencies.recheck(w, issue, revision);
     }
 }

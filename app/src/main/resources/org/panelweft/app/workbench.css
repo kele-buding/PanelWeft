@@ -126,3 +126,30 @@
 }
 .projects .list-cell:filled:hover { -fx-background-color: #f2f6f5; }
 .projects .project-name { -fx-font-weight: bold; -fx-text-fill: #20333c; }
+.evidence { -fx-padding: 20 22 16 22; -fx-background-color: #fafbfc; }
+.evidence > .v-box { -fx-padding: 0 0 10 0; }
+.evidence > .h-box { -fx-padding: 10 0 0 0; }
+.evidence-title { -fx-font-size: 21px; -fx-font-weight: bold; -fx-text-fill: #20333c; }
+.evidence .split-pane { -fx-background-color: transparent; -fx-padding: 12 0; }
+.evidence .split-pane-divider { -fx-background-color: #dfe7e8; -fx-padding: 2; }
+.evidence .split-pane .v-box { -fx-padding: 12 0 0 0; }
+.evidence .button, .evidence .toggle-button, .evidence .combo-box, .evidence .text-field {
+    -fx-background-color: white; -fx-border-color: #cdd9db; -fx-border-radius: 5; -fx-background-radius: 5;
+    -fx-padding: 6 10;
+}
+.evidence .combo-box { -fx-padding: 2; }
+.evidence .button:hover, .evidence .toggle-button:hover { -fx-background-color: #e6f4f1; }
+.evidence .toggle-button:selected { -fx-background-color: #16796c; -fx-text-fill: white; }
+.evidence .table-view, .evidence .list-view, .tool-panel .list-view {
+    -fx-background-color: white; -fx-border-color: #dde6e7; -fx-border-radius: 5;
+}
+.evidence .column-header, .evidence .filler { -fx-background-color: #eaf1f2; -fx-size: 38; }
+.evidence .column-header .label { -fx-alignment: center-left; -fx-padding: 0 8; -fx-text-fill: #4c626a; }
+.evidence .table-row-cell, .evidence .list-cell { -fx-cell-size: 39; -fx-background-color: white; }
+.evidence .table-cell { -fx-alignment: center-left; -fx-padding: 0 8; -fx-border-width: 0; }
+.evidence .table-row-cell:filled:odd { -fx-background-color: #f6f9f9; }
+.evidence .table-row-cell:filled:selected, .evidence .list-cell:filled:selected,
+.tool-panel .list-cell:filled:selected { -fx-background-color: #d8efe9; -fx-text-fill: #13564e; }
+.evidence .table-row-cell:filled:selected .table-cell { -fx-text-fill: #13564e; }
+.evidence .correction { -fx-padding: 0 0 0 14; }
+.tool-panel .list-cell { -fx-padding: 8; }
