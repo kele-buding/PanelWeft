@@ -3,7 +3,11 @@ package org.panelweft.app;
 import java.nio.file.*;
 import java.util.*;
 import javafx.application.Platform;
+import javafx.event.Event;
+import javafx.scene.control.Tab;
+import javafx.scene.paint.Color;
 import org.panelweft.api.*;
+import org.panelweft.ui.Theme;
 import org.panelweft.ui.View;
 
 import static org.panelweft.app.EvidenceProbe.*;
@@ -27,13 +31,13 @@ public final class GraphProbe {
             window.host.graph(center, issue);
             return (GraphTab) window.active();
         });
-        until(tab::ready);
+        until(() -> tab.ready() && tab.canvas.previewsReady());
         return tab;
     }
 
     private void configure(GraphTab tab, int direction, int depth, int limit) throws Exception {
         fx(() -> { tab.configure(direction, depth, limit); return null; });
-        until(tab::ready);
+        until(() -> tab.ready() && tab.canvas.previewsReady());
     }
 
     private void click(GraphTab tab, Ref ref) throws Exception {
@@ -58,6 +62,10 @@ public final class GraphProbe {
         window.capture(out.resolve("overview.png"));
         var page = graph(story.page(), null);
         check(fx(() -> page.scene.nodes().get(story.role()) != null), "Missing old version");
+        check(fx(() -> page.canvas.loadedImages() == 3 && page.canvas.previewNanos() > 0),
+                "Both original frames and the real page preview must load");
+        System.out.printf(Locale.ROOT, "pageVisibleThumbnails=3 requestToCanvasCommandsMs=%.3f%n",
+                fx(page.canvas::previewNanos) / 1e6);
         window.capture(out.resolve("convergence.png"));
         int count = fx(() -> window.tabs().getTabs().size());
         window.open(EvidenceViews.at(View.IMPACT, session, null));
@@ -65,6 +73,7 @@ public final class GraphProbe {
         check(marked == page && count + 1 == fx(() -> window.tabs().getTabs().size()), "Duplicate diagram");
         check(fx(() -> page.marked.size() == 4 && page.scene.edges().containsAll(page.marked)), "Incomplete diamond");
         window.capture(out.resolve("highlight.png"));
+        verifyThemes(page);
         click(page, story.role());
         window.capture(out.resolve("detail.png"));
         var offline = graph(disabled.output(), disabled);
@@ -91,6 +100,7 @@ public final class GraphProbe {
         fx(() -> { selected.collapse(); return null; });
         until(selected::ready);
         check(fx(() -> selected.scene.nodes().size()) == 3, "Collapse");
+        reopen(story.page());
         var after = ok(runtime.dependencies().impacts(new Window(all.query(), 0, 100, null), null));
         check(all.equals(after), "Graph changed the review history");
         check(ok(runtime.pending(runtime.session())).isEmpty(), "Graph created journal entries");
@@ -98,6 +108,86 @@ public final class GraphProbe {
         until(() -> window.tabs().getTabs().isEmpty());
         check(fx(() -> selected.scene == null && selected.geometry == null), "Graph not released");
         System.out.println("Read-only, selection, drill-down, two paths, collapse, tab reuse and disposal passed");
+    }
+
+    private static boolean same(Color actual, Color expected) {
+        return Math.abs(actual.getRed() - expected.getRed()) < .02
+                && Math.abs(actual.getGreen() - expected.getGreen()) < .02
+                && Math.abs(actual.getBlue() - expected.getBlue()) < .02;
+    }
+
+    private void verifyThemes(GraphTab tab) throws Exception {
+        fx(() -> {
+            var themes = window.host.themes();
+            var initial = themes.current();
+            var geometry = tab.geometry;
+            var selected = tab.selected;
+            var canvas = tab.canvas;
+            canvas.dots(false);
+            try {
+                for (var theme : List.of(initial == Theme.DARK ? Theme.LIGHT : Theme.DARK, initial)) {
+                    long start = System.nanoTime();
+                    themes.set(theme);
+                    var shot = canvas.snapshot(null, null);
+                    long elapsed = System.nanoTime() - start;
+                    check(same(shot.getPixelReader().getColor(3, 3), theme.canvas), "Stale Canvas palette");
+                    check(tab.geometry == geometry && selected.equals(tab.selected), "Theme changed graph selection");
+                    check(canvas.loadedImages() == 3, "Theme invalidated visible thumbnails");
+                    System.out.printf(Locale.ROOT, "theme=%s switchAndCanvasSnapshotMs=%.3f%n", theme, elapsed / 1e6);
+                }
+            } finally {
+                themes.set(initial);
+                canvas.dots(true);
+            }
+            return null;
+        });
+    }
+
+    private void reopen(Ref page) throws Exception {
+        long start = System.nanoTime();
+        for (int i = 0; i < 3; i++) {
+            var diagram = graph(page, null);
+            fx(() -> {
+                var tab = window.tabs().getSelectionModel().getSelectedItem();
+                check(tab.getUserData() == diagram && diagram.canvas.loadedImages() > 0, "Missing reopened diagram");
+                tab.getOnCloseRequest().handle(new Event(tab, tab, Tab.TAB_CLOSE_REQUEST_EVENT));
+                return null;
+            });
+            until(() -> window.tabs().getTabs().stream().noneMatch(tab -> tab.getUserData() == diagram));
+            check(fx(() -> diagram.scene == null && diagram.geometry == null && diagram.canvas.retainedPreviews() == 0),
+                    "Closed diagram retained content");
+        }
+        System.out.printf(Locale.ROOT, "graphOpenCloseCycles=3 elapsedWithUiPollingMs=%.3f%n",
+                (System.nanoTime() - start) / 1e6);
+    }
+
+    private void continuousInteraction(GraphTab tab, int size) throws Exception {
+        var canvas = tab.canvas;
+        var selected = fx(() -> tab.selected);
+        double beforeX = fx(() -> canvas.screenX(0)), beforeY = fx(() -> canvas.screenY(0));
+        double scale = fx(canvas::scale);
+        long dispatch = 0, slowest = 0;
+        for (int i = 0; i < 24; i++) {
+            boolean forward = (i % 2) == 0;
+            long elapsed = fx(() -> {
+                long start = System.nanoTime();
+                if (forward) {
+                    canvas.zoomAt(1.08, 140, 110);
+                    canvas.pan(12, -6);
+                } else {
+                    canvas.pan(-12, 6);
+                    canvas.zoomAt(1 / 1.08, 140, 110);
+                }
+                return System.nanoTime() - start;
+            });
+            dispatch += elapsed;
+            slowest = Math.max(slowest, elapsed);
+        }
+        check(fx(() -> Math.abs(canvas.screenX(0) - beforeX) < .01
+                && Math.abs(canvas.screenY(0) - beforeY) < .01 && Math.abs(canvas.scale() - scale) < 1e-6
+                && tab.selected.equals(selected)), "Pan/zoom drifted or changed selection");
+        System.out.printf(Locale.ROOT, "nodes=%d zoomPanPairs=24 meanFxDispatchMs=%.3f maxFxDispatchMs=%.3f%n",
+                size, dispatch / 24e6, slowest / 1e6);
     }
 
     private void measure(Path base, int size) throws Exception {
@@ -110,6 +200,7 @@ public final class GraphProbe {
                 && !tab.scene.truncated()), "Unexpected network size");
         var leaf = fx(() -> tab.scene.edges().getLast().output());
         click(tab, leaf);
+        continuousInteraction(tab, size);
         fx(() -> {
             long start = System.nanoTime();
             var canvas = tab.canvas;

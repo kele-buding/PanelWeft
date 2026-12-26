@@ -63,8 +63,12 @@ public final class EvidenceProbe {
     }
 
     void capture(Path file) throws Exception {
+        capture(fx(stage::getScene), file);
+    }
+
+    void capture(Scene scene, Path file) throws Exception {
         var image = fx(() -> {
-            var shot = stage.getScene().snapshot(null);
+            var shot = scene.snapshot(null);
             int w = (int) shot.getWidth(), h = (int) shot.getHeight();
             var data = new int[w * h];
             shot.getPixelReader().getPixels(0, 0, w, h, PixelFormat.getIntArgbInstance(), data, 0, w);
