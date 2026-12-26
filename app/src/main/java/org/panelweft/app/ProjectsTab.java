@@ -24,6 +24,7 @@ final class ProjectsTab implements WorkspaceTab {
     private final TextField name = new TextField();
     private final Label current = label("", "subtitle");
     private final ListView<ProjectInfo> recent = new ListView<>();
+    private final MenuButton drafts = new MenuButton("恢复草稿");
     private final Button close = new Button("关闭项目");
     private final Button create = new Button("选择空目录并创建…");
     private OpKey unresolved;
@@ -48,9 +49,23 @@ final class ProjectsTab implements WorkspaceTab {
                     finish(result, error, "项目已关闭"), Platform::runLater);
         }));
         close.managedProperty().bind(close.visibleProperty());
+        drafts.visibleProperty().bind(close.visibleProperty());
+        drafts.managedProperty().bind(close.visibleProperty());
+        drafts.getItems().add(new MenuItem("正在查询…"));
+        drafts.setOnShowing(e -> runtime.session().ifPresent(this::showDrafts));
+        var output = new Button("授权输出目录…");
+        output.visibleProperty().bind(close.visibleProperty());
+        output.managedProperty().bind(close.visibleProperty());
+        output.setOnAction(event -> runtime.session().ifPresent(session -> {
+            var dir = choose("选择允许发布 PNG 的目录");
+            if (dir == null) return;
+            begin();
+            runtime.authorizeOutput(session, dir).whenCompleteAsync((result, error) ->
+                    finish(result, error, "本次会话已授权输出到 " + dir.getFileName()), Platform::runLater);
+        }));
         var spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
-        var bar = new HBox(10, label("最近项目", "tool-title"), spacer, close, open);
+        var bar = new HBox(10, label("最近项目", "tool-title"), spacer, drafts, output, close, open);
         bar.setAlignment(Pos.CENTER_LEFT);
         name.setPromptText("项目名称");
         HBox.setHgrow(name, Priority.ALWAYS);
@@ -95,6 +110,50 @@ final class ProjectsTab implements WorkspaceTab {
         picker.setTitle(title);
         var folder = picker.showDialog(root.getScene().getWindow());
         return folder == null ? null : folder.toPath();
+    }
+
+    private void showDrafts(Session session) {
+        drafts.getItems().setAll(new MenuItem("正在核对待交付操作…"));
+        runtime.pending(Optional.of(session)).thenAcceptAsync(pending -> {
+            if (disposed || !runtime.session().equals(Optional.of(session))) return;
+            if (pending.status() != Status.OK || !pending.value().isEmpty()) {
+                drafts.getItems().setAll(new MenuItem("请先完成「核对操作」"));
+                return;
+            }
+            draftPage(new Window(new Query(session, UUID.randomUUID()), 0, 20, null));
+        }, Platform::runLater);
+    }
+
+    private void draftPage(Window window) {
+        var session = window.query().session();
+        runtime.drafts().list(window, null).thenAcceptAsync(result -> {
+            if (disposed || !runtime.session().equals(Optional.of(session))) return;
+            drafts.getItems().clear();
+            if (result.status() != Status.OK) {
+                drafts.getItems().add(new MenuItem(Feedback.describe(result.problem().code())));
+                return;
+            }
+            var batch = result.value();
+            for (var head : batch.items()) {
+                var item = new MenuItem(EvidenceViews.kind(head.kind()) + " · 第 " + head.sequence()
+                        + " 次编辑 · " + head.id().value().toString().substring(0, 8));
+                var view = head.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
+                item.setOnAction(e -> workbench.open(new Location(view, session,
+                        head.base() == null ? null : head.base().asset(), null, null, head.id(),
+                        null, null, null, null, null, null)).thenAccept(opened -> {
+                    if (opened.status() != Status.OK) {
+                        workbench.notifyUser("对应编辑器尚未接入，暂存内容已保留", Optional.empty());
+                    }
+                }));
+                drafts.getItems().add(item);
+            }
+            if (batch.items().isEmpty()) drafts.getItems().add(new MenuItem("没有可恢复的草稿"));
+            if (batch.nextOffset() != null) {
+                var more = new CustomMenuItem(new Label("下一批…"), false);
+                more.setOnAction(e -> draftPage(new Window(batch.query(), batch.nextOffset(), 20, batch.revision())));
+                drafts.getItems().add(more);
+            }
+        }, Platform::runLater);
     }
 
     private void create() {

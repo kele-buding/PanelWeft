@@ -48,6 +48,7 @@ import org.panelweft.ui.TabAction;
 import org.panelweft.ui.TabProvider;
 import org.panelweft.ui.ToolPaneProvider;
 import org.panelweft.ui.Workbench;
+import org.panelweft.ui.View;
 import org.panelweft.ui.WorkspaceTab;
 
 /** One window. Registration, tab lifecycle and UI callbacks belong to the FX thread. */
@@ -106,8 +107,19 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     Parent root() { return root; }
     TaskManager tasks() { return tasks; }
 
+    void title(WorkspaceTab page, String text) {
+        for (var tab : tabs.getTabs()) {
+            if (tab.getUserData() == page) {
+                tab.setText(text.length() > 32 ? text.substring(0, 31) + "…" : text);
+                tab.setTooltip(new javafx.scene.control.Tooltip(text));
+                return;
+            }
+        }
+    }
+
     private boolean hasEditor(PendingOperation operation) {
-        return tabs.getTabs().stream().map(tab -> page(tab).location()).anyMatch(location ->
+        return tabs.getTabs().stream().map(tab -> page(tab).location())
+                .filter(l -> l.view() == View.EDIT || l.view() == View.PAGE).anyMatch(location ->
                 operation.submitted() != null && operation.submitted().draft().equals(location.draft())
                 || operation.asset() != null && operation.asset().equals(location.asset()));
     }
@@ -155,6 +167,11 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                     if (result.status() == Status.OK) result.value().forEach(this::showJob);
                 }));
         status.setText(active.isPresent() ? "项目已打开" : "未打开项目");
+        active.ifPresent(owner -> runtime.current().thenAcceptAsync(result -> {
+            if (result.status() == Status.OK && session.get().equals(active)) {
+                result.value().ifPresent(c -> status.setText("当前项目  ·  " + c.project().name()));
+            }
+        }, Platform::runLater));
         navigation();
         updateCommands();
         refreshPending();
@@ -248,6 +265,9 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         if (closed || (target.session() != null && !session.get().equals(Optional.of(target.session())))) {
             return failure(Code.SESSION_INVALID, "项目会话已失效");
         }
+        if (target.view() == View.TRACE && target.exact() == null) {
+            return failure(Code.INVALID_ARGUMENT, "请指定需要追溯的资产版本");
+        }
         var provider = registry.provider(target.view());
         if (provider == null) return failure(Code.STATE_CONFLICT, "该视图尚未接入");
         for (var tab : tabs.getTabs()) {
@@ -274,6 +294,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             var title = switch (target.view()) {
                 case PROJECTS -> "项目";
                 case SETTINGS -> "服务设置";
+                case IMPACT -> target.exact() == null ? "影响清单" : "复核记录";
+                case TRACE -> "依赖追溯";
                 default -> target.view().name();
             };
             var tab = new Tab(title, created.content());
