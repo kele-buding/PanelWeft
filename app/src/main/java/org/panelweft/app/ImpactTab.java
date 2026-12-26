@@ -22,7 +22,8 @@ final class ImpactTab extends EvidenceTab {
     private final Button recheck = button("重新核实", this::recheck);
     private final Button trace = button("追溯成稿", () -> open(View.TRACE, selected().output()));
     private final Button source = button("实际输入", () -> open(View.TRACE, selected().actual()));
-    private final HBox controls = new HBox(8, trace, source, nextPath, recheck);
+    private final HBox controls = new HBox(8, trace, source, button("高亮路径", () -> host.graph(selected().output(), selected())),
+            nextPath, recheck);
     private final HBox choices = new HBox(8, decision, reason, submit);
     private final Map<UUID, String> notes = new HashMap<>();
     private Window cursor;

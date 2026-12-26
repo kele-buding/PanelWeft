@@ -85,6 +85,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
 
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
+    org.panelweft.core.GraphQuery graph() { return new org.panelweft.core.GraphQuery(writes); }
     AssetOperations display() { return assets; }
     AssetQueryService queries() { return assets; }
     ResourceService resources() { return resources; }

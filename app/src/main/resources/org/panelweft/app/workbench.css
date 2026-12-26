@@ -153,3 +153,12 @@
 .evidence .table-row-cell:filled:selected .table-cell { -fx-text-fill: #13564e; }
 .evidence .correction { -fx-padding: 0 0 0 14; }
 .tool-panel .list-cell { -fx-padding: 8; }
+.graph-inspector .node-name { -fx-font-size: 19px; -fx-font-weight: bold; -fx-text-fill: #174d50; }
+.graph-inspector .button { -fx-opacity: 1; -fx-padding: 7 9; }
+.graph-inspector .button:disabled { -fx-opacity: .52; }
+.graph-inspector .button:hover { -fx-background-color: #e0f1ef; }
+.graph-inspector .section { -fx-padding: 6 0 0 0; }
+.graph-banner {
+    -fx-background-color: #fff1db; -fx-padding: 7 12; -fx-text-fill: #874208;
+    -fx-background-radius: 5; -fx-max-width: infinity;
+}
