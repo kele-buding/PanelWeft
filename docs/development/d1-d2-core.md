@@ -23,6 +23,8 @@ java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar a
 
 两轮各 99 项，失败、错误、跳过均为 0。core-api 12、persistence 12、test-support 25、core 15、ui-common 2、asset-editor 1、generation 3、app 29。冻结声明 158 项、模块边界、Result 配对通过，jdeps 仅 `java.base`，运行目录无测试构件。打包入口在独立目录中通过窗口、标签、面板、SQLite 创建、打开、关闭及释放自检。
 
+[PR #12](https://github.com/kele-buding/PanelWeft/pull/12) [首次构建](https://github.com/kele-buding/PanelWeft/actions/runs/51912539939)中 Ubuntu 通过，Windows 的第二个 JVM 将路径中的中文读成问号，在抢锁前抛出 InvalidPathException。测试进程改用 ASCII 文件 URI 传参，还原原路径后仍要求第二个 JVM 得到 RESOURCE_BUSY 对应的 BUSY。保留中文、空格与井号样本，复验见 [PR 检查记录](https://github.com/kele-buding/PanelWeft/pull/12/checks)。
+
 ### 工作台与真实存储
 
 1. 在「项目」页为两个空目录分别创建同名项目。创建后当前项目不变，最近项目按目录和编号区分。打开其中一个，再开第二个实例尝试打开同目录，应提示占用。关闭原项目后再试可打开。

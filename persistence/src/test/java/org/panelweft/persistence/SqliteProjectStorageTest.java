@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -162,8 +163,11 @@ class SqliteProjectStorageTest {
             assertEquals(BUSY, failure(second.openExclusive(project, dir())));
             String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             String java = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+            // The Windows launcher can replace non-ASCII command-line characters in the child JVM.
+            String directory = dir().toUri().toASCIIString();
+            assertEquals(dir(), Path.of(URI.create(directory)));
             var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", java).toString(),
-                    "-cp", classpath, SqliteProjectStorageTest.class.getName(), project.toString(), dir().toString())
+                    "-cp", classpath, SqliteProjectStorageTest.class.getName(), project.toString(), directory)
                     .inheritIO().start();
             try {
                 assertTrue(process.waitFor(15, TimeUnit.SECONDS));
@@ -180,7 +184,7 @@ class SqliteProjectStorageTest {
 
     public static void main(String[] args) {
         try (var second = storage()) {
-            assertEquals(BUSY, failure(second.openExclusive(UUID.fromString(args[0]), Path.of(args[1]))));
+            assertEquals(BUSY, failure(second.openExclusive(UUID.fromString(args[0]), Path.of(URI.create(args[1])))));
         }
     }
 
