@@ -171,6 +171,15 @@ public final class GenerationRepository {
                 GenerationRepository::readTask, session.project().value().toString());
     }
 
+    /** The first release has one local execution slot; a CLOSED attempt releases it. */
+    public boolean hasOpenAttempt(Session session) {
+        Objects.requireNonNull(session, "session");
+        return !sql().query("""
+                SELECT 1 FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
+                 WHERE t.project_id=? AND a.phase<>'CLOSED' LIMIT 1
+                """, row -> 1, session.project().value().toString()).isEmpty();
+    }
+
     public List<TaskInputRecord> findInputs(Session session, TaskId taskId) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");

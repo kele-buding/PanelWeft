@@ -40,8 +40,8 @@ public record ProviderCapabilities(
     }
 
     public static ProviderCapabilities mock() {
-        return new ProviderCapabilities(Support.YES, Support.YES, Support.NO, Support.NO,
-                Support.NO, Support.UNKNOWN, Support.UNKNOWN, Support.UNKNOWN,
+        return new ProviderCapabilities(Support.YES, Support.YES, Support.YES, Support.YES,
+                Support.YES, Support.UNKNOWN, Support.UNKNOWN, Support.UNKNOWN,
                 Support.UNKNOWN, Support.UNKNOWN);
     }
 }
