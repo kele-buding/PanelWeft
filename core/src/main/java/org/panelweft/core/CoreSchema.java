@@ -62,7 +62,14 @@ public final class CoreSchema {
                     op INTEGER NOT NULL REFERENCES receipt(op), ordinal INTEGER NOT NULL,
                     local_id TEXT, version_id TEXT NOT NULL REFERENCES asset_version(id),
                     PRIMARY KEY(op, ordinal)
-                ) STRICT""")));
+                ) STRICT""")),
+                new Migration("core", 4, ResourceOperations.schema()),
+                new Migration("core", 5, StructureOperations.schema()),
+                new Migration("core", 6, DependencySchema.statements()),
+                new Migration("core", 7, List.of(
+                        "ALTER TABLE operation ADD COLUMN subject_id TEXT",
+                        "CREATE INDEX binding_version ON op_binding(version_id)"
+                )));
     }
 
     /** Called exclusively inside the create transaction, after the catalog enters ENTERING. */
@@ -101,18 +108,22 @@ public final class CoreSchema {
     public static void verifyExisting(Map<String, Integer> versions) {
         int core = versions.getOrDefault("core", 0);
         if (core == 0) throw new IllegalStateException("Not a Core project");
-        if (core >= 2) AssetOperations.verify();
+        if (core >= 2) AssetSchema.verify(core < 4);
         if (core >= 3) OperationRepository.verify();
     }
 
     /** Validate the locked, migrated database under a read snapshot before admitting requests. */
     public static void verify() {
-        AssetOperations.verify();
+        AssetSchema.verify(false);
         OperationRepository.verify();
+        ResourceOperations.verify();
+        StructureOperations.verify();
+        DependencySchema.verify();
     }
 
     /** Only run in a new, exclusive writer before publishing the session. */
     public static void recover(ProjectId project) {
         OperationRepository.recover(project);
+        DependencySchema.recover();
     }
 }
