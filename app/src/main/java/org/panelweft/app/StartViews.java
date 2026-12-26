@@ -24,10 +24,17 @@ import org.panelweft.ui.ToolPaneProvider;
 import org.panelweft.ui.View;
 import org.panelweft.ui.WorkspaceTab;
 
-/** Replace these two read-only routes when the project and settings providers arrive. */
+/** The app owns these global routes until the editor and platform providers register. */
 final class StartViews implements TabProvider {
     static final Location HOME = location(View.PROJECTS);
     static final Location SETTINGS = location(View.SETTINGS);
+    private final ProjectRuntime runtime;
+    private final FxWorkbench workbench;
+
+    StartViews(ProjectRuntime runtime, FxWorkbench workbench) {
+        this.runtime = runtime;
+        this.workbench = workbench;
+    }
 
     private static Location location(View view) {
         return new Location(view, null, null, null, null, null, null, null, null, null, null, null);
@@ -39,19 +46,17 @@ final class StartViews implements TabProvider {
     }
 
     record Entry(String key, String label, Location target) implements NavigationContribution {
-        @Override public boolean visible(Optional<Session> session) { return session.isEmpty(); }
+        @Override public boolean visible(Optional<Session> session) { return true; }
         @Override public Location destination(Optional<Session> session) { return target; }
     }
 
     @Override public Set<View> views() { return Set.of(View.PROJECTS, View.SETTINGS); }
 
     @Override public WorkspaceTab create(Location target) {
-        var title = label(target.view() == View.PROJECTS ? "PanelWeft" : "服务设置", "headline");
-        var sub = label(target.view() == View.PROJECTS
-                ? "小说改编漫画工作台" : "模型配置与连接测试尚未接入", "subtitle");
-        var hint = label(target.view() == View.PROJECTS
-                ? "项目服务尚未接入，暂时无法新建或打开项目。"
-                : "当前版本不会读取密钥或调用外部服务。", "hint");
+        if (target.view() == View.PROJECTS) return new ProjectsTab(runtime, workbench);
+        var title = label("服务设置", "headline");
+        var sub = label("模型配置与连接测试尚未接入", "subtitle");
+        var hint = label("当前版本不会读取密钥或调用外部服务。", "hint");
         var content = new VBox(10, mark(), title, sub, hint);
         content.setAlignment(Pos.CENTER);
         content.getStyleClass().add("start");
@@ -81,7 +86,7 @@ final class StartViews implements TabProvider {
         return label;
     }
 
-    private static Node mark() {
+    static Node mark() {
         // A small comic page with one diagonal gutter.
         var image = new SVGPath();
         image.setContent("M0 0 H54 L22 30 H0 Z M60 0 V30 H28 Z M0 35 H19 V58 H0 Z M24 35 H60 V58 H24 Z");
@@ -104,13 +109,24 @@ final class StartViews implements TabProvider {
             var panel = new VBox(10);
             panel.getStyleClass().add("tool-panel");
             if (target.view() == View.PROJECTS) {
-                panel.getChildren().addAll(label("项目", "tool-title"), unavailable("新建项目"),
-                        unavailable("打开项目"), label("最近打开", "section"), label("暂无可用项目", "muted"));
+                panel.getChildren().addAll(label("项目目录", "tool-title"),
+                        tip("创建项目时，请选择一个空文件夹。创建完成后可从最近项目中打开。"),
+                        label("打开已有项目", "section"),
+                        tip("选择包含 panelweft.sqlite 的文件夹。同名项目可以通过目录和编号区分。"),
+                        label("未收到保存结果", "section"),
+                        tip("点击右下角的「核对操作」，按原操作号查询。"));
             } else {
                 panel.getChildren().addAll(label("服务设置", "tool-title"), unavailable("模型配置"),
                         unavailable("连接测试"));
             }
             return new StartPane(panel);
+        }
+
+        private static Label tip(String text) {
+            var note = label(text, "muted");
+            note.setWrapText(true);
+            note.setMaxWidth(176);
+            return note;
         }
     }
 
