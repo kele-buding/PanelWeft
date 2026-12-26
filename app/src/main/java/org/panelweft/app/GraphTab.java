@@ -23,18 +23,13 @@ final class GraphTab extends EvidenceTab {
     private final Spinner<Integer> depth = new Spinner<>(1, 12, 2);
     private final Label scale = StartViews.label("100%", "muted");
     private final Label count = StartViews.label("", "muted");
-    private final Label selectedName = StartViews.label("", "node-name");
-    private final Label selectedKind = StartViews.label("", "muted");
-    private final Label flags = new Label();
-    private final Label identity = StartViews.label("", "muted");
-    private final ListView<Edge> neighbors = new ListView<>();
-    private final Button expand = button("展开相邻", this::expand);
-    private final Button collapse = button("收起", this::collapse);
-    private final Button more = button("增加上限", this::increase);
-    private final Button clear = button("清除高亮", this::clearHighlight);
-    private final VBox inspector = new VBox(10);
-    private final Label banner = new Label();
-    final GraphCanvas canvas = new GraphCanvas(this::select, n -> scale.setText(Math.round(n * 100) + "%"));
+    private final MenuItem more = new MenuItem("增加上限", Icon.PLUS.node());
+    private final Button clear = Ui.button("清除高亮", Icon.CLOSE, this::clearHighlight);
+    private final CheckMenuItem dots = new CheckMenuItem("显示画布点阵");
+    private final GraphDetails inspector = new GraphDetails(this);
+    private final GraphStrip pictures = new GraphStrip(this);
+    final GraphCanvas canvas = new GraphCanvas(this::select, n -> scale.setText(Math.round(n * 100) + "%"),
+            host.thumbnails(), session, host.themes());
     GraphQuery.Scene scene;
     GraphLayout geometry;
     Set<Edge> marked = Set.of();
@@ -53,74 +48,70 @@ final class GraphTab extends EvidenceTab {
         direction.getItems().setAll("双向关系", "上游来源", "下游使用");
         direction.getSelectionModel().selectFirst();
         direction.setOnAction(event -> restart());
-        depth.setPrefWidth(76);
+        depth.setPrefWidth(58);
+        depth.setAccessibleText("展示深度");
+        direction.setAccessibleText("依赖方向");
+        direction.setPrefWidth(100);
         depth.valueProperty().addListener((p, before, value) -> restart());
-        scale.setMinWidth(46);
-        var toolbar = new FlowPane(7, 6, direction, new Label("深度"), depth,
-                button("−", () -> zoom(.8)), scale, button("＋", () -> zoom(1.25)),
-                button("适应窗口", canvas::fit), button("回到中心", () -> {
-                    select(exact, false);
-                    canvas.center(exact);
-                }), button("自动布局", this::restart), button("刷新", this::refresh), more, clear);
-        toolbar.setAlignment(Pos.CENTER_LEFT);
-        clear.managedProperty().bind(clear.visibleProperty());
-        more.managedProperty().bind(more.visibleProperty());
+        var home = new MenuItem("回到中心", Icon.LOCATE.node());
+        home.setOnAction(e -> {
+            if (ready()) { select(exact, false); canvas.center(exact); }
+        });
+        dots.setOnAction(e -> {
+            host.panes().dots(dots.isSelected());
+            canvas.dots(dots.isSelected());
+        });
+        more.setOnAction(e -> increase());
         more.setVisible(false);
-        banner.getStyleClass().add("graph-banner");
-        banner.managedProperty().bind(banner.visibleProperty());
-        banner.setVisible(false);
-        var title = new HBox(14, heading, count);
-        title.setAlignment(Pos.BASELINE_LEFT);
-        heading.setText("资产依赖图");
-        root.setTop(new VBox(10, title, toolbar, banner));
-        var legend = StartViews.label("取材  →  成稿      ┄  旧版引用      ×  停用      !  直接影响      ↳  间接影响      ✓  已复核", "muted");
-        var body = new VBox(8, canvas, legend);
-        VBox.setVgrow(canvas, Priority.ALWAYS);
-        root.setCenter(body);
-        BorderPane.setMargin(body, new Insets(12, 0, 8, 0));
-        buildInspector();
-    }
-
-    private void buildInspector() {
-        inspector.getStyleClass().addAll("tool-panel", "graph-inspector");
-        inspector.setPrefWidth(212);
-        inspector.setMaxWidth(212);
-        selectedName.setWrapText(true);
-        flags.setWrapText(true);
-        var trace = button("定位到追溯页", () -> open(View.TRACE, selected));
-        var recenter = button("以此版本为中心", () -> host.graph(selected, null));
-        var impact = button("查看影响与复核", () -> open(View.IMPACT, selected));
-        for (var button : List.of(trace, recenter, impact)) button.setMaxWidth(Double.MAX_VALUE);
-        neighbors.setPrefWidth(174);
-        neighbors.setMinHeight(54);
-        neighbors.setPlaceholder(new Label("没有可见连线"));
-        neighbors.setCellFactory(v -> new ListCell<>() {
-            @Override protected void updateItem(Edge edge, boolean empty) {
-                super.updateItem(edge, empty);
-                setText(null);
-                if (empty) { setGraphic(null); return; }
-                var input = edge.output().equals(selected);
-                var label = new Label(name(input ? edge.link().input() : edge.output()));
-                label.setMaxWidth(148);
-                setGraphic(new VBox(4, label, StartViews.label((input ? "上游" : "下游")
-                        + " · " + EvidenceViews.position(edge.link().position()), "muted")));
-            }
-        });
-        neighbors.setOnMouseClicked(e -> {
-            var edge = neighbors.getSelectionModel().getSelectedItem();
-            if (edge == null) return;
-            Ref other = edge.output().equals(selected) ? edge.link().input() : edge.output();
-            select(other, false);
-            canvas.center(other);
-        });
-        VBox.setVgrow(neighbors, Priority.ALWAYS);
-        inspector.getChildren().setAll(StartViews.label("节点详情", "tool-title"), selectedName, selectedKind,
-                flags, identity, new HBox(6, expand, collapse), trace, recenter, impact,
-                StartViews.label("相邻版本与位置", "section"), neighbors);
-        inspector.setDisable(true);
+        var menu = Ui.describe(new MenuButton("", Icon.MORE.node(), home, more, dots), "更多图谱操作");
+        menu.setOnShowing(e -> dots.setSelected(host.panes().dots()));
+        menu.getStyleClass().add("graph-menu");
+        clear.getStyleClass().add("soft");
+        clear.managedProperty().bind(clear.visibleProperty());
+        var path = Ui.icon(Icon.GRAPH, "在影响清单中选择路径高亮", () -> open(View.IMPACT, selected));
+        path.visibleProperty().bind(clear.visibleProperty().not());
+        path.managedProperty().bind(path.visibleProperty());
+        var toolbar = new ToolBar(direction, new Label("深度"), depth, count, Ui.spacer(), clear, path,
+                Ui.icon(Icon.LAYOUT, "自动布局", this::restart),
+                Ui.icon(Icon.LOCATE, "定位所选", () -> canvas.center(selected)),
+                Ui.icon(Icon.REFRESH, "刷新", this::reload), menu);
+        toolbar.getStyleClass().add("toolbar");
+        root.setTop(toolbar);
+        scale.setMinWidth(40);
+        scale.setAlignment(Pos.CENTER);
+        var zoom = Ui.row(2, Ui.icon(Icon.MINUS, "缩小", () -> zoom(.8)), scale,
+                Ui.icon(Icon.PLUS, "放大", () -> zoom(1.25)), Ui.icon(Icon.FIT, "适应窗口", canvas::fit));
+        zoom.getStyleClass().add("zoom");
+        zoom.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+        StackPane.setAlignment(zoom, Pos.BOTTOM_RIGHT);
+        StackPane.setMargin(zoom, new Insets(12));
+        var legend = Ui.row(6, text("来源", "muted"), Icon.ARROW.node(14), text("成稿", "muted"),
+                text("    版本变化", "muted", "warning"), text("  停用", "muted", "danger"));
+        legend.setMouseTransparent(true);
+        legend.visibleProperty().bind(root.widthProperty().greaterThan(445));
+        legend.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+        StackPane.setAlignment(legend, Pos.BOTTOM_LEFT);
+        StackPane.setMargin(legend, new Insets(0, 0, 20, 18));
+        root.setCenter(new StackPane(canvas, legend, zoom));
+        root.getBottom().visibleProperty().bind(status.textProperty().isNotEmpty());
+        root.getBottom().managedProperty().bind(root.getBottom().visibleProperty());
     }
 
     Node inspector() { return inspector; }
+    Node strip() { return pictures.empty() ? null : pictures; }
+    boolean collapsed(Ref ref) { return collapsed.contains(ref); }
+    boolean expandable(GraphQuery.Node node) { return node.hasMore() || collapsed.contains(selected); }
+
+    @Override public void activate(Location target) {
+        host.thumbnails().invalidateCache();
+        canvas.dots(host.panes().dots());
+        super.activate(target);
+    }
+
+    private void reload() {
+        host.thumbnails().invalidateCache();
+        refresh();
+    }
 
     void focus(Issue issue) {
         this.issue = issue;
@@ -187,7 +178,7 @@ final class GraphTab extends EvidenceTab {
         status.setText("正在读取依赖图…");
         inspector.setDisable(true);
         clear.setVisible(issue != null);
-        banner.setVisible(false);
+        clear.setText("清除高亮");
         var directions = switch (direction.getSelectionModel().getSelectedIndex()) {
             case 1 -> Set.of(Direction.INPUTS);
             case 2 -> Set.of(Direction.USERS);
@@ -225,7 +216,7 @@ final class GraphTab extends EvidenceTab {
         work.add(layoutWorker.submit(() -> {
             try {
                 long start = System.nanoTime();
-                var arranged = GraphLayout.compute(exact, view.nodes().keySet(), view.edges());
+                var arranged = GraphLayout.compute(exact, view.nodes(), view.edges());
                 long duration = System.nanoTime() - start;
                 Platform.runLater(() -> {
                     if (alive() && ticket == generation) {
@@ -246,6 +237,11 @@ final class GraphTab extends EvidenceTab {
         scene = null;
         geometry = null;
         canvas.clear();
+        pictures.clear();
+        inspector.clear();
+        host.docks();
+        more.setVisible(false);
+        marked = Set.of();
         count.setText("加载失败");
         status.setText(Feedback.describe(code) + (issue == null ? "" : "，请在影响清单重新选择问题"));
     }
@@ -256,18 +252,18 @@ final class GraphTab extends EvidenceTab {
         labels.clear();
         view.nodes().forEach((ref, data) -> labels.put(ref, data.caption()));
         if (!view.nodes().containsKey(selected)) selected = exact;
-        heading.setText("资产依赖图   /   " + name(exact));
         host.title(this, name(exact) + " · 图谱");
         count.setText(scene.nodes().size() + " 个版本    " + scene.edges().size() + " 处引用");
         more.setVisible(view.truncated() && limit < 1000);
-        banner.setVisible(issue != null);
         if (issue != null) {
             long visible = view.edges().stream().filter(highlight::contains).count();
-            banner.setText("高亮路径    " + ImpactTab.kind(issue.kind()) + "    ·    " + name(exact)
-                    + "    /    显示 " + visible + " 处，共 " + highlight.size() + " 处"
+            clear.setText("高亮路径  " + visible + (visible == highlight.size() ? "" : "/" + highlight.size()));
+            Ui.describe(clear, "清除高亮  ·  " + ImpactTab.kind(issue.kind()) + "  ·  " + name(exact)
                     + (visible < highlight.size() ? "，可增加深度或展开相邻节点" : ""));
         }
         inspector.setDisable(false);
+        pictures.display();
+        host.docks();
         canvas.display(view, geometry, selected, highlight, reset);
         reset = false;
         select(selected, false);
@@ -278,31 +274,30 @@ final class GraphTab extends EvidenceTab {
         selected = ref;
         var node = scene.nodes().get(ref);
         var data = node.caption();
-        selectedName.setText(data.name());
-        selectedKind.setText(EvidenceViews.kind(data.kind()) + " · V" + data.number()
-                + (data.current() ? " · 当前" : " · 历史"));
-        flags.setText(GraphCanvas.state(node));
-        identity.setText("版本  " + ref.version().value().toString().substring(0, 8));
-        identity.setTooltip(new Tooltip(ref.version().value().toString()));
-        expand.setDisable(!node.hasMore() && !collapsed.contains(ref));
-        collapse.setDisable(collapsed.contains(ref));
-        neighbors.getItems().setAll(scene.edges().stream().filter(e -> e.output().equals(ref)
-                || e.link().input().equals(ref)).toList());
+        inspector.select(ref, node);
+        pictures.select(ref);
+        host.highlight(ref);
         canvas.selected(ref);
         status.setText(scene.truncated() ? "已达 " + limit + " 节点，请缩小深度或切换中心"
-                : scene.edges().isEmpty() ? "当前范围没有可见引用"
-                : "拖动平移  ·  滚轮缩放  ·  双击打开资产  ·  图谱只读");
+                : scene.edges().isEmpty() ? "当前范围没有可见引用" : "");
         if (openEditor) open(data.kind() == Kind.PAGE ? View.PAGE : View.EDIT, ref);
     }
 
-    @Override public void deactivate() { cancel(); }
+    @Override public void deactivate() {
+        cancel();
+        canvas.suspend();
+        inspector.clear();
+        inspector.setDisable(true);
+        pictures.clear();
+    }
 
     @Override public void close() {
         super.close();
         cancel();
         layoutWorker.shutdownNow();
-        canvas.clear();
-        neighbors.getItems().clear();
+        canvas.dispose();
+        inspector.clear();
+        pictures.clear();
         scene = null;
         geometry = null;
         marked = Set.of();

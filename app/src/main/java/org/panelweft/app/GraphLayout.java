@@ -2,17 +2,63 @@ package org.panelweft.app;
 
 import org.panelweft.api.Edge;
 import org.panelweft.api.Ref;
+import org.panelweft.api.Use;
+import org.panelweft.core.GraphQuery;
 
 import java.util.*;
 import java.util.concurrent.CancellationException;
 
 /** Geometry only. The view keeps the original edges, including distinct uses of the same version. */
-record GraphLayout(Map<Ref, Point> positions, double width, double height) {
-    static final double WIDTH = 190, HEIGHT = 88, GAP_X = 78, GAP_Y = 24;
-    record Point(double x, double y) {}
+record GraphLayout(Map<Ref, Point> positions, double width, double height, Map<Pair, Double> lanes) {
+    static final double WIDTH = 168, HEIGHT = 58, GAP_X = 116, GAP_Y = 24;
+    static final double PREVIEW = 88, EXTRA_LINE = 18;
+
+    record Point(double x, double y, double width, double height) {
+        Point(double x, double y) { this(x, y, WIDTH, HEIGHT); }
+        double right() { return x + width; }
+        double bottom() { return y + height; }
+        double centerX() { return x + width / 2; }
+        double centerY() { return y + height / 2; }
+        boolean contains(double px, double py) {
+            return px >= x && px <= right() && py >= y && py <= bottom();
+        }
+        boolean intersects(double left, double top, double right, double bottom) {
+            return x <= right && y <= bottom && right() >= left && bottom() >= top;
+        }
+    }
+
+    record Pair(Ref input, Ref output) {
+        Pair(Edge edge) { this(edge.link().input(), edge.output()); }
+    }
+
+    GraphLayout(Map<Ref, Point> positions, double width, double height) {
+        this(positions, width, height, Map.of());
+    }
 
     GraphLayout {
         positions = Collections.unmodifiableMap(new LinkedHashMap<>(positions));
+        lanes = Map.copyOf(lanes);
+    }
+
+    static boolean illustrated(GraphQuery.Node node) {
+        return switch (node.caption().kind()) {
+            case FRAME, IMAGE, PAGE -> true;
+            default -> false;
+        };
+    }
+
+    static double height(GraphQuery.Node node) {
+        if (node == null) return HEIGHT;
+        int facts = (node.caption().current() ? 0 : 1) + (node.caption().active() ? 0 : 1)
+                + (node.direct() ? 1 : 0) + (node.indirect() ? 1 : 0) + (node.reviewed() ? 1 : 0);
+        return HEIGHT + (illustrated(node) ? PREVIEW : 0) + (facts > 1 ? EXTRA_LINE : 0);
+    }
+
+    Ref hit(double x, double y) {
+        for (var entry : positions.entrySet()) {
+            if (entry.getValue().contains(x, y)) return entry.getKey();
+        }
+        return null;
     }
 
     private static final class Vertex {
@@ -20,8 +66,9 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height) {
         final Set<Vertex> inputs = new LinkedHashSet<>();
         final Set<Vertex> outputs = new LinkedHashSet<>();
         Group group;
-        int row;
+        int row, panel;
         double mean;
+        double height;
         Vertex(Ref ref) { this.ref = ref; }
     }
 
@@ -30,32 +77,47 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height) {
         int rank;
     }
 
+    static GraphLayout compute(Ref center, Map<Ref, GraphQuery.Node> nodes, List<Edge> edges) {
+        return compute(center, nodes.keySet(), nodes, edges);
+    }
+
     static GraphLayout compute(Ref center, Collection<Ref> nodes, List<Edge> edges) {
+        return compute(center, nodes, Map.of(), edges);
+    }
+
+    private static GraphLayout compute(Ref center, Collection<Ref> nodes, Map<Ref, GraphQuery.Node> details,
+                                       List<Edge> edges) {
         checkCancelled();
         var vertices = new TreeMap<Ref, Vertex>(Comparator.comparing((Ref r) -> r.asset().value())
                 .thenComparing(r -> r.version().value()));
         for (var ref : nodes) {
             checkCancelled();
-            vertices.computeIfAbsent(ref, Vertex::new);
+            vertices.computeIfAbsent(ref, Vertex::new).height = height(details.get(ref));
         }
         if (vertices.isEmpty()) return new GraphLayout(Map.of(), 0, 0);
         for (var edge : edges) {
             checkCancelled();
             var input = vertices.get(edge.link().input());
             var output = vertices.get(edge.output());
-            if (input != null && output != null && output.inputs.add(input)) input.outputs.add(output);
+            if (input == null || output == null) continue;
+            if (output.inputs.add(input)) input.outputs.add(output);
+            if (edge.link().use() == Use.PANEL) {
+                if (edge.link().position().equals("TOP")) input.panel--;
+                if (edge.link().position().equals("BOTTOM")) input.panel++;
+            }
         }
         var focus = center == null ? null : vertices.get(center);
         var layers = layers(vertices.values(), focus);
         for (var layer : layers) {
             if (layer.remove(focus)) layer.add(layer.size() / 2, focus);
+            layer.sort(Comparator.comparingInt(v -> v.panel));
             numberRows(layer);
         }
         for (int pass = 0; pass < 3; pass++) {
             order(layers, true);
             order(layers.reversed(), false);
         }
-        return place(layers, vertices.size());
+        return place(layers, vertices.size(), !details.isEmpty());
     }
 
     private static void checkCancelled() {
@@ -151,12 +213,12 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height) {
                 vertex.mean = count == 0 ? vertex.row : (double) sum / count;
             }
             // Stable sort preserves the preceding sweep's order for symmetric branches.
-            layer.sort(Comparator.comparingDouble(vertex -> vertex.mean));
+            layer.sort(Comparator.comparingDouble((Vertex v) -> v.mean).thenComparingInt(v -> v.panel));
             numberRows(layer);
         }
     }
 
-    private static GraphLayout place(List<List<Vertex>> layers, int count) {
+    private static GraphLayout place(List<List<Vertex>> layers, int count, boolean illustrated) {
         int rowLimit = Math.max(8, (int) Math.ceil(1.2 * Math.sqrt(count)));
         var columns = new ArrayList<List<Vertex>>();
         int tallest = 0;
@@ -171,15 +233,73 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height) {
                 tallest = Math.max(tallest, column.size());
             }
         }
+        double required = 0;
+        for (var column : columns) required = Math.max(required, columnHeight(column, GAP_Y));
+        // On small diagrams spread the short text nodes alongside their taller neighbours.
+        if (illustrated && count <= 12) required += Math.min(60, (tallest - 1) * 30);
         var points = new LinkedHashMap<Ref, Point>();
         for (int x = 0; x < columns.size(); x++) {
             checkCancelled();
             var column = columns.get(x);
-            double top = (tallest - column.size()) * (HEIGHT + GAP_Y) / 2;
-            for (int y = 0; y < column.size(); y++) {
-                points.put(column.get(y).ref, new Point(x * (WIDTH + GAP_X), top + y * (HEIGHT + GAP_Y)));
+            double gap = column.size() < 2 ? 0 : (required - columnHeight(column, 0)) / (column.size() - 1);
+            if (illustrated) {
+                double maximum = column.stream().anyMatch(v -> v.height >= HEIGHT + PREVIEW) ? 56 : 100;
+                gap = Math.min(maximum, gap);
+            }
+            double top = (required - columnHeight(column, gap)) / 2;
+            for (var vertex : column) {
+                points.put(vertex.ref, new Point(x * (WIDTH + GAP_X), top, WIDTH, vertex.height));
+                top += vertex.height + gap;
             }
         }
-        return new GraphLayout(points, columns.size() * (WIDTH + GAP_X) - GAP_X, tallest * (HEIGHT + GAP_Y) - GAP_Y);
+        var lanes = new HashMap<Pair, Double>();
+        var bySpan = new HashMap<Span, List<Band>>();
+        for (var column : columns) for (var from : column) {
+            checkCancelled();
+            var source = points.get(from.ref);
+            for (var to : from.outputs) {
+                var target = points.get(to.ref);
+                if (target.x() == source.right() + GAP_X) continue;
+                var span = new Span(source.x(), target.x());
+                var bands = bySpan.computeIfAbsent(span, s -> s.blocked(points.values()));
+                double middle = (source.centerY() + target.centerY()) / 2;
+                for (var band : bands) {
+                    if (middle < band.top) break;
+                    if (middle <= band.bottom) {
+                        middle = middle - band.top < band.bottom - middle ? band.top : band.bottom;
+                        break;
+                    }
+                }
+                lanes.put(new Pair(from.ref, to.ref), middle);
+            }
+        }
+        return new GraphLayout(points, columns.size() * (WIDTH + GAP_X) - GAP_X, required, lanes);
+    }
+
+    private static double columnHeight(List<Vertex> column, double gap) {
+        return column.stream().mapToDouble(v -> v.height).sum() + (column.size() - 1) * gap;
+    }
+
+    private record Band(double top, double bottom) {}
+
+    /** A skipped column needs a free horizontal corridor. Merge its occupied intervals once per span. */
+    private record Span(double from, double to) {
+        List<Band> blocked(Collection<Point> points) {
+            var bands = new ArrayList<Band>();
+            for (var point : points) {
+                boolean crosses = from < to ? from < point.x() && point.x() < to
+                        : to <= point.x() && point.x() <= from;
+                if (crosses) bands.add(new Band(point.y() - 10, point.bottom() + 10));
+            }
+            bands.sort(Comparator.comparingDouble(Band::top));
+            var merged = new ArrayList<Band>();
+            for (var band : bands) {
+                if (!merged.isEmpty() && merged.getLast().bottom > band.top) {
+                    var previous = merged.removeLast();
+                    merged.add(new Band(previous.top, Math.max(previous.bottom, band.bottom)));
+                } else merged.add(band);
+            }
+            return merged;
+        }
     }
 }
