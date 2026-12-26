@@ -15,6 +15,9 @@ import java.util.function.Supplier;
 import javafx.application.Platform;
 import org.panelweft.api.*;
 import org.panelweft.core.AssetOperations;
+import org.panelweft.core.ResourceOperations;
+import org.panelweft.core.StructureOperations;
+import org.panelweft.core.DraftOperations;
 import org.panelweft.core.CoreSchema;
 import org.panelweft.core.Results;
 import org.panelweft.core.WriteCoordinator;
@@ -34,6 +37,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private final SqliteProjectStorage storage;
     private final WriteCoordinator writes;
     private final AssetOperations assets;
+    private final ResourceOperations resources;
+    private final DraftService drafts;
+    private final StructureService structures;
+    private final OutputPlatform outputs;
     private final Path home;
     private ProjectCatalog catalog;
     private volatile Context active;
@@ -52,8 +59,12 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             migrations.add(migration);
         }
         storage = new SqliteProjectStorage(migrations, CoreSchema::verifyExisting);
-        writes = new WriteCoordinator(storage, this::session, events);
-        assets = new AssetOperations(writes);
+        resources = new ResourceOperations(storage, () -> Optional.ofNullable(active), events, OutputFiles::identity);
+        writes = new WriteCoordinator(storage, this::session, events, resources);
+        assets = new AssetOperations(writes, resources);
+        drafts = new DraftOperations(writes);
+        structures = new StructureOperations(writes);
+        outputs = new OutputPlatform(home, () -> Optional.ofNullable(active));
     }
 
     private static Path userDirectory() {
@@ -74,9 +85,18 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
 
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
+    AssetOperations display() { return assets; }
     AssetQueryService queries() { return assets; }
+    ResourceService resources() { return resources; }
+    DraftService drafts() { return drafts; }
+    StructureService structures() { return structures; }
     VersionService versions() { return assets; }
     DependencyService dependencies() { return assets; }
+    PlatformService platform() { return outputs; }
+    CompletionStage<Result<Path>> authorizeOutput(Session session, Path directory) {
+        return outputs.authorizeDirectory(session, directory);
+    }
+    CredentialStore credentials() { return outputs.credentials(); }
     EventBus events() { return events; }
     Optional<Session> session() { return Optional.ofNullable(active).map(Context::session); }
 
@@ -232,7 +252,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 storage.bind(id, next.id().value());
                 ProjectInfo verified = verifyAndRecover(next, path);
                 catalog.remember(verified.id(), path);
-                if (previous != null) storage.close(previous.project().value()).toCompletableFuture().join();
+                if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);
                 return ok(active);
@@ -246,11 +266,22 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     @Override public CompletionStage<Result<Unit>> close(Session expected) {
         if (expected == null) return completedFuture(fail(Code.SESSION_INVALID));
         return transition(expected, () -> ok(Optional.empty()), preflight -> {
-            storage.close(expected.project().value()).toCompletableFuture().join();
+            closeStorage(expected);
             active = null;
             events.change(null);
             return ok(Unit.DONE);
         });
+    }
+
+    private void closeStorage(Session previous) {
+        try {
+            resources.detach(previous);
+            storage.close(previous.project().value()).toCompletableFuture().join();
+            outputs.forget(previous);
+        } catch (RuntimeException failure) {
+            resources.resume(previous);
+            throw failure;
+        }
     }
 
     private ProjectInfo verifyAndRecover(Session session, Path path) {
@@ -262,6 +293,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         if (!verified.id().equals(session.project())) throw new IllegalStateException("Project mismatch");
         storage.write(id, session.id().value(), () -> {
             CoreSchema.recover(session.project());
+            ResourceOperations.recover(session);
             return Unit.DONE;
         }, ignored -> true).toCompletableFuture().join();
         return verified;
@@ -283,7 +315,14 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
 
     private <T> CompletionStage<Result<T>> whileIdle(Supplier<Result<T>> task) {
         if (!writes.pauseIfIdle()) return completedFuture(fail(Code.RESOURCE_BUSY));
-        return background(task).whenComplete((result, error) -> writes.resume());
+        if (!outputs.pauseIfIdle()) {
+            writes.resume();
+            return completedFuture(fail(Code.RESOURCE_BUSY));
+        }
+        return background(task).whenComplete((result, error) -> {
+            outputs.resume();
+            writes.resume();
+        });
     }
 
     private <T> CompletionStage<Result<T>> transition(Session previous,
@@ -315,7 +354,12 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         worker.close();
         try {
-            storage.close();
+            try {
+                outputs.close();
+            } finally {
+                try { resources.close(); }
+                finally { storage.close(); }
+            }
         } finally {
             active = null;
             events.close();
