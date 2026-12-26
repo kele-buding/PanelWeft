@@ -132,8 +132,14 @@ final class ProjectsTab implements WorkspaceTab {
             return;
         }
         if (result.status() == Status.OK) name.clear();
-        runtime.projects().acknowledge(Optional.empty(), key, result.status())
-                .whenCompleteAsync((ack, failure) -> workbench.refreshPending(), Platform::runLater);
+        ReceiptDelivery.confirmDisplayed(runtime.projects(), runtime.commands(), Optional.empty(), key, result)
+                .whenCompleteAsync((ack, failure) -> {
+                    if (disposed) return;
+                    if (failure != null || !Boolean.TRUE.equals(ack)) {
+                        workbench.notifyUser("创建结果交付失败，请在「核对操作」重试", Optional.empty());
+                    }
+                    workbench.refreshPending();
+                }, Platform::runLater);
     }
 
     private void open(ProjectId id, Path path) {

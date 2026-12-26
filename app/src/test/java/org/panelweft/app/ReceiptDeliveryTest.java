@@ -31,6 +31,17 @@ class ReceiptDeliveryTest {
                 Runnable::run, () -> true);
     }
 
+    @Test void preAcceptanceRejectionsReleaseEditorWithoutAcknowledgingMissingOperation() {
+        for (var code : List.of(Code.RESOURCE_BUSY, Code.STATE_CONFLICT, Code.SESSION_INVALID)) {
+            var delivery = editor(write);
+            var rejected = await(delivery.submit(() -> FxWorkbench.failure(code, "尚未受理")));
+            assertEquals(code, rejected.orElseThrow().problem().code());
+            assertTrue(await(delivery.deliver(result -> assertEquals(rejected.get(), result))), code.name());
+            assertFalse(delivery.unresolved());
+            assertTrue(await(delivery.deliver(result -> fail("duplicate display"))));
+        }
+    }
+
     @Test void editorRecoversOriginalBindingAfterLostReplyWithoutSubmittingAgain() {
         var before = fixture.inspect(session.project());
         var delivery = editor(write);

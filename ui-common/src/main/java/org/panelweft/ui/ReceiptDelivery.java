@@ -36,6 +36,7 @@ public final class ReceiptDelivery {
     private CompletionStage<Optional<Result<Receipt>>> attempt;
     private Result<Receipt> terminal;
     private boolean applied;
+    private boolean fromLookup;
     private CompletionStage<Boolean> acknowledgement;
     private Write reconfirmed;
 
@@ -61,6 +62,7 @@ public final class ReceiptDelivery {
 
     public CompletionStage<Optional<Result<Receipt>>> lookup() {
         if (attempt == null || terminal == null && attempt.toCompletableFuture().isDone()) {
+            fromLookup = true;
             read(() -> {
                 var lookup = scope.isEmpty() ? projects.creation(key)
                         : commands.receipt(new Query(scope.get(), UUID.randomUUID()), key);
@@ -110,8 +112,10 @@ public final class ReceiptDelivery {
         var stage = answer.minimalCompletionStage();
         acknowledgement = stage;
         try {
-            projects.acknowledge(scope, key, terminal.status()).whenCompleteAsync((result, error) -> {
-                boolean ok = error == null && result != null && result.status() == Status.OK;
+            var sent = fromLookup ? acknowledge(projects, scope, key, terminal.status())
+                    : confirmDisplayed(projects, commands, scope, key, terminal);
+            sent.whenCompleteAsync((result, error) -> {
+                boolean ok = error == null && Boolean.TRUE.equals(result);
                 if (!ok) acknowledgement = null;
                 answer.complete(ok);
             }, ui);
@@ -120,6 +124,32 @@ public final class ReceiptDelivery {
             answer.complete(false);
         }
         return stage;
+    }
+
+    /**
+     * A definitive rejection may precede registration. Only the original durable
+     * problem (including its diagnostic id) can authorize a FAILED acknowledgement.
+     * A failed lookup is inconclusive and leaves delivery retryable. A different
+     * outcome, including PENDING for an absent key, belongs to no such rejection.
+     */
+    public static CompletionStage<Boolean> confirmDisplayed(ProjectService projects, AssetCommandService commands,
+            Optional<Session> scope, OpKey key, Result<?> displayed) {
+        if (displayed.status() == Status.UNKNOWN) return CompletableFuture.completedFuture(false);
+        if (displayed.status() != Status.FAILED) return acknowledge(projects, scope, key, displayed.status());
+        var lookup = scope.isEmpty() ? projects.creation(key)
+                : commands.receipt(new Query(scope.get(), UUID.randomUUID()), key);
+        return lookup.thenCompose(read -> {
+            if (read.status() != Status.OK || !key.equals(read.value().key())) {
+                return CompletableFuture.completedFuture(false);
+            }
+            if (!displayed.equals(read.value().outcome())) return CompletableFuture.completedFuture(true);
+            return acknowledge(projects, scope, key, Status.FAILED);
+        });
+    }
+
+    private static CompletionStage<Boolean> acknowledge(ProjectService projects, Optional<Session> scope,
+                                                         OpKey key, Status status) {
+        return projects.acknowledge(scope, key, status).thenApply(ack -> ack.status() == Status.OK);
     }
 
     /** Call only after displaying the CHECK and getting explicit confirmation of the unchanged snapshot. */

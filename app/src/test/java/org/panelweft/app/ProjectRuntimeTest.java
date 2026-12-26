@@ -57,6 +57,71 @@ class ProjectRuntimeTest {
                 List.of(), null, null, null);
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void mismatchedRequestNeverDeliversOriginalEvenForTwoFailures(boolean success) {
+        var p = project("交付 异内容");
+        try (var runtime = start()) {
+            value(runtime.create(p));
+            var session = value(runtime.open(null, p.id(), p.directory())).session();
+            var w = first(session);
+            var key = new OpKey(p.id(), Action.SAVE_ASSET, w.id());
+            var invalid = new AssetEdit(Kind.CHARACTER, null, null, " ", hero().content(),
+                    List.of(), null, null, null);
+            var original = await(runtime.commands().save(w, success ? hero() : invalid));
+            assertEquals(success ? Status.OK : Status.FAILED, original.status());
+            var wrong = new org.panelweft.ui.ReceiptDelivery(runtime.session(), key, runtime,
+                    runtime.commands(), Runnable::run, () -> true);
+            assertEquals(Code.OPERATION_MISMATCH, await(wrong.submit(() ->
+                    runtime.commands().save(w, success ? invalid : hero()))).orElseThrow().problem().code());
+            assertTrue(await(wrong.deliver(result -> assertEquals(Status.FAILED, result.status()))));
+            assertFalse(wrong.unresolved());
+            assertEquals(key, value(runtime.pending(runtime.session())).getFirst().key());
+        }
+        try (var again = start()) {
+            value(again.open(null, p.id(), p.directory()));
+            var item = value(again.pending(again.session())).getFirst();
+            var delivery = new org.panelweft.ui.ReceiptDelivery(again.session(), item.key(), again,
+                    again.commands(), Runnable::run, () -> true);
+            assertEquals(success ? Status.OK : Status.FAILED, await(delivery.lookup()).orElseThrow().status());
+            assertTrue(await(delivery.deliver(outcome -> assertEquals(item.status(), outcome.status()))));
+            assertTrue(value(again.pending(again.session())).isEmpty());
+        }
+    }
+
+    @Test void registeredFailureIsAppliedAndAcknowledgedOnFirstDelivery() {
+        var p = project("正式失败");
+        try (var runtime = start()) {
+            value(runtime.create(p));
+            var w = first(value(runtime.open(null, p.id(), p.directory())).session());
+            var delivery = new org.panelweft.ui.ReceiptDelivery(runtime.session(),
+                    new OpKey(p.id(), Action.SAVE_ASSET, w.id()), runtime, runtime.commands(), Runnable::run, () -> true);
+            var edit = new AssetEdit(Kind.CHARACTER, null, null, "", hero().content(), List.of(), null, null, null);
+            var failed = await(delivery.submit(() -> runtime.commands().save(w, edit))).orElseThrow();
+            assertEquals(Status.FAILED, failed.status());
+            assertEquals(1, value(runtime.pending(runtime.session())).size());
+            assertTrue(await(delivery.deliver(r -> assertEquals(failed, r))));
+            assertTrue(value(runtime.pending(runtime.session())).isEmpty());
+        }
+    }
+
+    @Test void creationRejectionCannotClearEarlierFailureForTheSameKey() throws IOException {
+        var p = project("目录非空");
+        Files.createDirectories(p.directory());
+        Files.writeString(p.directory().resolve("keep"), "preserved");
+        try (var runtime = start()) {
+            var first = await(runtime.create(p));
+            assertEquals(Status.FAILED, first.status());
+            var changed = await(runtime.create(new CreateProject(p.id(), p.operation(), p.directory(), "另一名称", null)));
+            assertEquals(Code.OPERATION_MISMATCH, changed.problem().code());
+            assertTrue(await(org.panelweft.ui.ReceiptDelivery.confirmDisplayed(runtime, runtime.commands(),
+                    Optional.empty(), key(p), changed)));
+            assertEquals(1, value(runtime.pending(Optional.empty())).size());
+            assertTrue(await(org.panelweft.ui.ReceiptDelivery.confirmDisplayed(runtime, runtime.commands(),
+                    Optional.empty(), key(p), first)));
+            assertTrue(value(runtime.pending(Optional.empty())).isEmpty());
+        }
+    }
+
     @Test void k09CreateDoesNotSwitchAndOnlyTheCurrentSessionCanHandOver() {
         var p = project("甲 #1");
         var q = project("乙");
