@@ -23,6 +23,7 @@ Core 第 4 版迁移由 `ResourceLedger` 增加 `resource`、`preparation`、`im
 - `OutputPlatform` 只接受项目导出区或主窗口显式授权的外部目录，拒绝项目内部、其他项目、链接别名和非 PNG 目标。B 写入本次空暂存文件，负责 PNG 回读和覆盖确认。平台复核授权目录、目标与暂存文件的身份和摘要，已有文件采用同卷原子替换，新文件采用硬链接的排他创建。文件系统能力不足时拒写或保留待核对结果。
 - `OutputFiles` 同样用于应用中的受管原件。macOS 对路径拼写统一 NFC。Windows 使用 [GetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle) 返回的[卷序列号、文件索引、属性和链接数](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information)，拒绝重解析点。目标为本地 NTFS，网络卷和不提供稳定文件标识的卷尚未验证。
 - 每项输出在本机索引目录的 `output-recovery` 下留有授权记录和独占标记。重开并再次授权目录后，`OutputLock` 跳过其他实例仍持有的记录，清理经核实的中断暂存。证据损坏、身份变化或目标不明时保留现场，恢复过程不会自动发布。外部进程刻意在最后一次检查和系统替换调用之间更换目标的竞态仍需平台专项验证。
+- 发布时按目录身份和规范化名称在目标旁排他创建标记，取得后重验覆盖条件。多个工作台即使索引不同也互斥。恢复时只移除日志中的身份和随机标识均匹配的标记。创建后、日志落盘前强杀可能遗留无法证明归属的标记，此时停止发布并保留现场。Unix 在授权期保留只读文件句柄以避免 inode 重用。重开后未封存的暂存需要匹配文件身份及扩展属性，卷不支持时保留待核对。
 - app 通过 JNA 5.17.0 直接调用 [Windows Credential Manager](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew) 与 [macOS Keychain](https://developer.apple.com/documentation/security/keychain-services)。沿用 Java 21，避免命令行传密钥。按 [JNA 许可](https://github.com/java-native-access/jna/blob/5.17.0/LICENSE) 选择 Apache-2.0，打包时保留许可声明。凭据按服务 ID 和 HTTPS 接收端隔离，接管或借用的字符数组在结束时清零。不可用时禁止明文回退。此次只试装端口，服务配置与真实外发未启用。
 
 ## 可重复验证
@@ -34,14 +35,14 @@ Core 第 4 版迁移由 `ResourceLedger` 增加 `resource`、`preparation`、`im
   -Dtest=ResourceOperationsTest,NativeCredentialStoreTest,OutputPlatformTest,PageOutputTest test
 ```
 
-2026-12-26 在 macOS 27.2.1 arm64、Microsoft JDK 21.0.12 上执行，以下 22 项均通过，0 跳过。计数包含与页版任务共享的测试。
+2026-12-26 在 macOS 27.2.1 arm64、Microsoft JDK 21.0.12 上执行，以下 29 项均通过，0 跳过。计数包含与页版任务共享的测试。
 
 | 测试类 | 项数 | 核实内容 |
 | --- | ---: | --- |
 | ResourceOperationsTest | 8 | 并发同图、独立准备、原键重放、事务回滚、受理中断、草稿手修、历史读、损坏与超限、额度归还、批量导入 |
 | NativeCredentialStoreTest | 3 | 本机动态符号解析、隔离、借用清零、失效和不可用处理。读写只用测试范围内的内存后端 |
-| OutputPlatformTest | 5 | 他项目与硬链接、同名换件、跨实例占用、损坏记录、中断发布后的双链接 |
-| PageOutputTest | 6 | 正式工作台运行时、页号与格位快照、问题复核、缺图、输出授权、重开恢复 |
+| OutputPlatformTest | 11 | 他项目与硬链接、同名换件、跨实例占用、损坏记录、中断发布后的双链接、双 JVM 互斥、陌生标记、时间变化及身份重用 |
+| PageOutputTest | 7 | 正式工作台运行时、页号与格位快照、问题复核、缺图、输出授权、重开恢复、关闭失败后的旧会话可用性 |
 
 `fiftyImageBatchCreatesIndependentVersionsAndDeduplicatesOnlyTheFiles` 预先生成 50 张 40×20 PNG，首像素以序号模 10 赋色。计时包括串行准备和正式提交，排除样本生成。一轮实测 366.85 ms，逻辑预留峰值 8,401,578 字节，10 个资源、50 个版本、50 份已消费准备、0 个残留临时占用。小图样本用于复现去重和记账行为，不代表大图或整机性能验收。
 
