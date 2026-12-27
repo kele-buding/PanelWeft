@@ -7,7 +7,9 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -24,6 +26,7 @@ import org.panelweft.api.Endpoint;
 import org.panelweft.api.Filter;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Link;
+import org.panelweft.api.Media;
 import org.panelweft.api.Mode;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.OutputTarget;
@@ -49,11 +52,20 @@ import org.panelweft.generation.provider.ConnectionService;
 import org.panelweft.generation.provider.CredentialGuard;
 import org.panelweft.generation.provider.EndpointCapabilityCache;
 import org.panelweft.generation.provider.ProviderCapabilities;
+import org.panelweft.generation.provider.ImageProviderAdapter;
+import org.panelweft.generation.provider.MockImageProvider;
+import org.panelweft.generation.provider.ProviderCallException;
 import org.panelweft.generation.provider.ProviderProbe;
+import org.panelweft.generation.provider.ProviderRequest;
+import org.panelweft.generation.provider.ProviderResult;
+import org.panelweft.generation.provider.RawImage;
 import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CallRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.SendIntentRecord;
+import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
 import org.panelweft.persistence.SqliteProjectStorage;
 import org.panelweft.testing.InMemoryContractFixture;
@@ -247,6 +259,252 @@ class PreviewSubmissionTest {
         }
     }
 
+    @Test
+    void mockDispatchRecordsOneMockCallButDoesNotReportTaskSuccessBeforeCandidateRetention() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-success")) {
+            var mock = new MockImageProvider();
+            var coordinator = coordinator(rig, db, mock);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "雨夜电影感",
+                    new Parameters(1, 1024, 1024, "1:1"));
+            var submitted = await(coordinator.submit(preview, new OperationId(UUID.randomUUID())));
+            assertEquals(Status.OK, submitted.status());
+
+            var dispatched = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.OK, dispatched.status());
+            assertEquals(1, dispatched.value().images().size());
+            byte[] png = dispatched.value().images().getFirst().bytes();
+            assertTrue(png.length > 8);
+            assertEquals((byte) 0x89, png[0]);
+            assertEquals((byte) 'P', png[1]);
+            assertEquals(TaskState.RUNNING, dispatched.value().view().state());
+            assertEquals(0, dispatched.value().view().available());
+            assertEquals(TaskState.RUNNING, db.task(taskId).state());
+            assertEquals(0, db.task(taskId).availableCount());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.RESPONSE_RECEIVED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, attempt.remoteOutcome());
+            assertEquals(AttemptRecord.DeliveryState.RETRIEVING, attempt.deliveryState());
+            assertNull(attempt.finishedAt());
+            List<SendIntentRecord> intents = db.intents(taskId);
+            assertEquals(1, intents.size());
+            assertEquals(SendIntentRecord.State.CONFIRMED_SENT, intents.getFirst().state());
+            assertEquals(SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                    intents.getFirst().sendEvidence());
+            CallRecord call = db.call(intents.getFirst().intentId());
+            assertNotNull(call);
+            assertEquals(Mode.MOCK, call.mode());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, call.remoteOutcome());
+            assertEquals(1, call.reportedImageCount());
+            assertEquals("MOCK", call.usageSource());
+            assertEquals(1, mock.calls());
+            assertEquals(1, db.count("gen_call"));
+            assertEquals(0, db.count("gen_candidate"));
+
+            var replay = await(coordinator.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, replay.status());
+            assertEquals(Code.STATE_CONFLICT, replay.problem().code());
+            assertEquals(1, mock.calls());
+            assertEquals(1, db.count("gen_call"));
+            var status = await(coordinator.status(rig.session, taskId));
+            assertEquals(Status.OK, status.status());
+            assertEquals(TaskState.RUNNING, status.value().state());
+        }
+    }
+
+    @Test
+    void changedServiceRevisionBlocksProviderAndRecordsConfirmedNotSent() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-stale")) {
+            var mock = new MockImageProvider();
+            var coordinator = coordinator(rig, db, mock);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview, new OperationId(UUID.randomUUID()))).status());
+            rig.platform.settings = List.of(new ServiceSetting(rig.endpoint, true, 2));
+
+            var result = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STALE_QUERY, result.problem().code());
+            assertEquals(0, mock.calls());
+            assertEquals(0, db.count("gen_call"));
+            TaskRecord task = db.task(taskId);
+            assertEquals(TaskState.FAILED, task.state());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.CLOSED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.NOT_SENT, attempt.remoteOutcome());
+            var intents = db.intents(taskId);
+            assertEquals(1, intents.size());
+            assertEquals(SendIntentRecord.State.CONFIRMED_NOT_SENT, intents.getFirst().state());
+            assertEquals(SendIntentRecord.SendEvidence.TRANSPORT_NOT_CALLED,
+                    intents.getFirst().sendEvidence());
+            assertEquals(TaskState.FAILED,
+                    await(coordinator.status(rig.session, taskId)).value().state());
+        }
+    }
+
+    @Test
+    void providerBoundaryFailureIsUnknownAndNeverResent() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-unknown")) {
+            var provider = new FailingProvider(true);
+            var coordinator = coordinator(rig, db, provider);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview, new OperationId(UUID.randomUUID()))).status());
+
+            var result = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.UNKNOWN, result.status());
+            assertEquals(Code.PENDING, result.problem().code());
+            assertEquals(1, provider.calls.get());
+            assertEquals(0, db.count("gen_call"));
+            assertEquals(TaskState.UNCERTAIN, db.task(taskId).state());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.CLOSED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.UNKNOWN, attempt.remoteOutcome());
+            assertEquals(SendIntentRecord.State.UNKNOWN, db.intents(taskId).getFirst().state());
+            assertEquals(SendIntentRecord.SendEvidence.UNKNOWN,
+                    db.intents(taskId).getFirst().sendEvidence());
+
+            var again = await(coordinator.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, again.status());
+            assertEquals(Code.STATE_CONFLICT, again.problem().code());
+            assertEquals(1, provider.calls.get());
+            assertEquals(0, db.count("gen_call"));
+            assertEquals(TaskState.UNCERTAIN,
+                    await(coordinator.status(rig.session, taskId)).value().state());
+        }
+    }
+
+    @Test
+    void definiteProviderFailureBeforeTransportIsConfirmedNotSentWithoutCall() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-not-sent")) {
+            var provider = new FailingProvider(false);
+            var coordinator = coordinator(rig, db, provider);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview, new OperationId(UUID.randomUUID()))).status());
+
+            var result = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.PROVIDER_UNAVAILABLE, result.problem().code());
+            assertEquals(0, db.count("gen_call"));
+            assertEquals(1, provider.calls.get());
+            assertEquals(TaskState.FAILED, db.task(taskId).state());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.CLOSED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.NOT_SENT, attempt.remoteOutcome());
+            SendIntentRecord intent = db.intents(taskId).getFirst();
+            assertEquals(SendIntentRecord.State.CONFIRMED_NOT_SENT, intent.state());
+            assertEquals(SendIntentRecord.SendEvidence.TRANSPORT_NOT_CALLED,
+                    intent.sendEvidence());
+
+            var again = await(coordinator.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, again.status());
+            assertEquals(1, provider.calls.get());
+            assertEquals(0, db.count("gen_call"));
+        }
+    }
+
+    @Test
+    void delayedProviderKeepsSingleFlightAndStillRecordsOnlyOneCall() throws Exception {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-delay")) {
+            var provider = new GateProvider();
+            var coordinator = coordinator(rig, db, provider);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview, new OperationId(UUID.randomUUID()))).status());
+
+            CompletableFuture<Result<DispatchOutcome>> pending =
+                    coordinator.dispatch(rig.session, taskId).toCompletableFuture();
+            provider.entered.get(5, TimeUnit.SECONDS);
+            assertEquals(1, provider.calls.get());
+            assertEquals(TaskState.RUNNING, db.task(taskId).state());
+            assertEquals(SendIntentRecord.State.SENDING, db.intents(taskId).getFirst().state());
+
+            var busy = await(coordinator.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, busy.status());
+            assertEquals(Code.RESOURCE_BUSY, busy.problem().code());
+            assertEquals(1, provider.calls.get());
+
+            provider.pending.complete(successfulProviderResult());
+            var completed = pending.get(5, TimeUnit.SECONDS);
+            assertEquals(Status.OK, completed.status());
+            assertEquals(1, completed.value().images().size());
+            assertEquals(1, provider.calls.get());
+            assertEquals(1, db.count("gen_call"));
+            assertEquals(SendIntentRecord.State.CONFIRMED_SENT,
+                    db.intents(taskId).getFirst().state());
+        }
+    }
+
+    @Test
+    void sendingWithoutEvidenceIsRecoveredOnRestartWithoutResending() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-recover")) {
+            var first = coordinator(rig, db, new MockImageProvider());
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(first.submit(preview, new OperationId(UUID.randomUUID()))).status());
+            TaskRecord task = db.task(taskId);
+            UUID intentId = UUID.randomUUID();
+            var prepared = new SendIntentRecord(intentId, false, taskId, 1, 1, Mode.MOCK,
+                    rig.endpoint.id(), "mock-image", task.configRevision(), "manual-digest",
+                    SendIntentRecord.State.PREPARED, SendIntentRecord.SendEvidence.NOT_STARTED,
+                    NOW, null, null, null, null);
+            await(db.support.write(rig.session, () -> {
+                assertTrue(db.repository.insertIntent(rig.session, prepared));
+                assertTrue(db.repository.claimSending(rig.session, intentId, taskId, 1, NOW));
+                return new Result<>(Status.OK, Unit.DONE, null);
+            }, result -> result.status() == Status.OK));
+
+            var restartedProvider = new MockImageProvider();
+            var restarted = coordinator(rig, db, restartedProvider);
+            var result = await(restarted.dispatch(rig.session, taskId));
+
+            assertEquals(Status.UNKNOWN, result.status());
+            assertEquals(Code.PENDING, result.problem().code());
+            assertEquals(0, restartedProvider.calls());
+            assertEquals(0, db.count("gen_call"));
+            assertEquals(TaskState.UNCERTAIN, db.task(taskId).state());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.CLOSED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.UNKNOWN, attempt.remoteOutcome());
+            assertEquals(SendIntentRecord.State.UNKNOWN, db.intents(taskId).getFirst().state());
+            var again = await(restarted.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, again.status());
+            assertEquals(0, restartedProvider.calls());
+        }
+    }
+
+    private TaskCoordinator coordinator(Rig rig, Db db, ImageProviderAdapter provider) {
+        GenerationRepository repository = new GenerationRepository();
+        var sends = new SendIntentCoordinator(repository, db.support, rig.platform,
+                rig.fixture.queries(), rig.connections, rig.guard, provider, CLOCK);
+        var submissions = new SubmissionService(repository, db.support, rig.contexts,
+                rig.previews, CLOCK);
+        return new TaskCoordinator(submissions, sends, repository, db.support);
+    }
+
+    private static ProviderResult successfulProviderResult() {
+        byte[] png = {(byte) 0x89, (byte) 0x50, (byte) 0x4e, (byte) 0x47, 13, 10, 26, 10};
+        return new ProviderResult(SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                AttemptRecord.RemoteOutcome.SUCCEEDED, List.of(new RawImage(Media.PNG, png)),
+                "gate-request", null, 200, null, null, null, null, null, 1, null, null, "MOCK");
+    }
+
     private GenerationPreview preview(Rig rig, TaskId taskId, Location location, String userPrompt,
                                       Parameters parameters) {
         var draft = new GenerationDraft(taskId,
@@ -276,6 +534,7 @@ class PreviewSubmissionTest {
         final FakeCredentials credentials = new FakeCredentials();
         final CountingProbe probe = new CountingProbe();
         final EndpointCapabilityCache cache = new EndpointCapabilityCache();
+        final CredentialGuard guard;
         final PreviewRegistry previews = new PreviewRegistry();
         final ConnectionService connections;
         final ContextDraftService contexts;
@@ -287,8 +546,8 @@ class PreviewSubmissionTest {
             scene = createScene();
             endpoint = new Endpoint(UUID.randomUUID(), Mode.MOCK, null, "mock-image");
             platform = new FakePlatform(new ServiceSetting(endpoint, true, 1));
-            connections = new ConnectionService(cache,
-                    new CredentialGuard(credentials, cache), probe, CLOCK);
+            guard = new CredentialGuard(credentials, cache);
+            connections = new ConnectionService(cache, guard, probe, CLOCK);
             contexts = new ContextDraftService(fixture.queries(), platform, connections,
                     new PromptComposer(promptLimit), previews);
         }
@@ -349,6 +608,22 @@ class PreviewSubmissionTest {
         int count(String table) {
             return await(support.read(session, () -> sql().query(
                     "SELECT count(*) FROM " + table, row -> row.getInt(1)).getFirst()));
+        }
+
+        TaskRecord task(TaskId taskId) {
+            return await(support.read(session, () -> repository.findTask(session, taskId)));
+        }
+
+        AttemptRecord attempt(TaskId taskId) {
+            return await(support.read(session, () -> repository.findAttempt(session, taskId, 1)));
+        }
+
+        List<SendIntentRecord> intents(TaskId taskId) {
+            return await(support.read(session, () -> repository.listIntents(session, taskId, 1)));
+        }
+
+        CallRecord call(UUID intentId) {
+            return await(support.read(session, () -> repository.findCallByIntent(session, intentId)));
         }
 
         @Override
@@ -438,6 +713,47 @@ class PreviewSubmissionTest {
             calls.incrementAndGet();
             return java.util.concurrent.CompletableFuture.completedFuture(
                     new Result<>(Status.OK, ProviderCapabilities.mock(), null));
+        }
+    }
+
+    private static final class FailingProvider implements ImageProviderAdapter {
+        final AtomicInteger calls = new AtomicInteger();
+        private final boolean maybeAccepted;
+
+        FailingProvider(boolean maybeAccepted) {
+            this.maybeAccepted = maybeAccepted;
+        }
+
+        @Override
+        public Mode mode() {
+            return Mode.MOCK;
+        }
+
+        @Override
+        public CompletionStage<ProviderResult> submit(ProviderRequest request,
+                                                      CredentialGuard credentials) {
+            calls.incrementAndGet();
+            return CompletableFuture.failedFuture(new ProviderCallException(maybeAccepted,
+                    Code.PROVIDER_UNAVAILABLE, 503, "TIMEOUT", "controlled provider failure"));
+        }
+    }
+
+    private static final class GateProvider implements ImageProviderAdapter {
+        final AtomicInteger calls = new AtomicInteger();
+        final CompletableFuture<ProviderResult> pending = new CompletableFuture<>();
+        final CompletableFuture<Void> entered = new CompletableFuture<>();
+
+        @Override
+        public Mode mode() {
+            return Mode.MOCK;
+        }
+
+        @Override
+        public CompletionStage<ProviderResult> submit(ProviderRequest request,
+                                                      CredentialGuard credentials) {
+            calls.incrementAndGet();
+            entered.complete(null);
+            return pending;
         }
     }
 }
