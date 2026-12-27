@@ -61,6 +61,7 @@ import org.panelweft.generation.provider.ProviderResult;
 import org.panelweft.generation.provider.RawImage;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.CallRecord;
+import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
@@ -301,7 +302,10 @@ class PreviewSubmissionTest {
             assertEquals("MOCK", call.usageSource());
             assertEquals(1, mock.calls());
             assertEquals(1, db.count("gen_call"));
-            assertEquals(0, db.count("gen_candidate"));
+            assertEquals(1, db.count("gen_candidate"));
+            CandidateRecord candidate = db.candidate(taskId);
+            assertEquals(CandidateRecord.State.EXPECTED, candidate.state());
+            assertTrue(candidate.tempRef().startsWith("response-"));
 
             var replay = await(coordinator.dispatch(rig.session, taskId));
             assertEquals(Status.FAILED, replay.status());
@@ -624,6 +628,11 @@ class PreviewSubmissionTest {
 
         CallRecord call(UUID intentId) {
             return await(support.read(session, () -> repository.findCallByIntent(session, intentId)));
+        }
+
+        CandidateRecord candidate(TaskId taskId) {
+            return await(support.read(session,
+                    () -> repository.findCandidate(session, taskId, 1, 1)));
         }
 
         @Override

@@ -38,6 +38,7 @@ import org.panelweft.generation.provider.ProviderCallException;
 import org.panelweft.generation.provider.ProviderRequest;
 import org.panelweft.generation.provider.ProviderResult;
 import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.CallRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
@@ -348,7 +349,14 @@ public final class SendIntentCoordinator {
     private CompletionStage<Result<DispatchOutcome>> prepareAndSend(Session session,
                                                                     AttemptContext context) {
         UUID intentId = UUID.randomUUID();
+        UUID candidateId = UUID.randomUUID();
         Instant createdAt = clock.instant();
+        CandidateRecord expected = new CandidateRecord(
+                new org.panelweft.api.CandidateId(candidateId),
+                context.task().taskId(), context.attempt().attemptNo(), 1,
+                CandidateRecord.State.EXPECTED, null, "response-" + candidateId + ".part",
+                null, null, 0, null, null, null, null, null, null, null, 0,
+                null, null, null, null, null, createdAt, null, null, null, null);
         SendIntentRecord prepared = new SendIntentRecord(intentId, false,
                 context.task().taskId(), context.attempt().attemptNo(), 1,
                 context.task().endpoint().mode(), context.task().endpoint().id(),
@@ -359,6 +367,10 @@ public final class SendIntentCoordinator {
         return transactions.write(session, () -> {
                     if (!repository.insertIntent(session, prepared)) {
                         return TaskResults.failed(Code.STATE_CONFLICT, "发送意图已存在");
+                    }
+                    if (!repository.insertCandidate(session, expected)) {
+                        return TaskResults.failed(Code.STATE_CONFLICT,
+                                "候选预登记已存在");
                     }
                     return TaskResults.ok(Unit.DONE);
                 }, result -> result.status() == Status.OK)

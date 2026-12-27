@@ -11,7 +11,7 @@
 | B-S1-01 | `feature/B-S1-01-02` / `020bda6` | 六张 `gen_*` 表迁移、类型化读写、唯一键与回滚、失败迁移拒绝绑定 | [GenerationPersistenceTest](../../generation/src/test/java/org/panelweft/generation/GenerationPersistenceTest.java) |
 | B-S1-02 | `feature/B-S1-01-02` / `68194f3` | 临时凭据借用与清零、凭据/配置修订缓存失效、未知能力阻断、安全探针边界、R-B-01 候选和授权缺口 | [ProviderBoundaryTest](../../generation/src/test/java/org/panelweft/generation/provider/ProviderBoundaryTest.java)、[R-B-01](generation-r-b-01.md) |
 | B-S1-03 服务层 | `feature/B-S1-03-04` / `beb785b` | 已保存分镜与精确文字版本的不可变预览；来源追踪；超限不截断；同确认号幂等；同号异内容拒绝；忙时拒绝；换 revision / 新预览使旧确认失效 | [PreviewSubmissionTest](../../generation/src/test/java/org/panelweft/generation/task/PreviewSubmissionTest.java) |
-| B-S1-04 外发后台 | `feature/B-S1-03-04` / B-S1-04 提交 | 出队复验配置、凭据与当前输入；先意图后外发；mock 单图与延迟；换配置零调用；未知不重发；执行位忙拒绝；重启后 SENDING 无证据不重发 | [MockImageProvider](../../generation/src/main/java/org/panelweft/generation/provider/MockImageProvider.java)、[SendIntentCoordinator](../../generation/src/main/java/org/panelweft/generation/task/SendIntentCoordinator.java)、[PreviewSubmissionTest](../../generation/src/test/java/org/panelweft/generation/task/PreviewSubmissionTest.java) |
+| B-S1-04 外发后台 | `feature/B-S1-03-04` / B-S1-04 提交 | 出队复验配置、凭据与当前输入；发送意图前预登记 EXPECTED 候选行与受限 temp_ref；先意图后外发；mock 单图与延迟；换配置零调用；未知不重发；执行位忙拒绝；重启后 SENDING 无证据不重发 | [MockImageProvider](../../generation/src/main/java/org/panelweft/generation/provider/MockImageProvider.java)、[SendIntentCoordinator](../../generation/src/main/java/org/panelweft/generation/task/SendIntentCoordinator.java)、[PreviewSubmissionTest](../../generation/src/test/java/org/panelweft/generation/task/PreviewSubmissionTest.java) |
 
 ## 当前行为边界
 
