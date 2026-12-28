@@ -21,6 +21,9 @@ final class ResourcesTree implements PaneHandle {
     private final TextField filter = new TextField();
     private final Label status = Ui.label("", "muted");
     private final Button next = new Button("加载更多");
+    private final Button category = Ui.button("", Icon.CLOSE, () -> showCategory(null));
+    private final HBox picker = Ui.row(4);
+    private Kind kind;
     private final VBox root = new VBox(8);
     private final Map<Kind, TreeItem<Row>> groups = new EnumMap<>(Kind.class);
     private final Map<AssetId, TreeItem<Row>> entries = new HashMap<>();
@@ -36,11 +39,11 @@ final class ResourcesTree implements PaneHandle {
 
     private record Row(String title, Icon icon, Summary asset) {}
 
-    ResourcesTree(ProjectRuntime runtime, FxWorkbench host, Session session, Ref focus) {
+    ResourcesTree(ProjectRuntime runtime, FxWorkbench host, Session session, Ref initialFocus) {
         this.runtime = runtime;
         this.host = host;
         this.session = session;
-        this.focus = focus;
+        this.focus = initialFocus;
         query = new EvidenceRead(session, runtime::session, Platform::runLater);
         locate = new EvidenceRead(session, runtime::session, Platform::runLater);
         root.getStyleClass().addAll("tool-panel", "explorer");
@@ -64,6 +67,19 @@ final class ResourcesTree implements PaneHandle {
             pause.playFromStart();
         });
         filter.setOnAction(e -> { pause.stop(); read(true); });
+        filter.setOnKeyPressed(e -> {
+            if (e.getCode() == KeyCode.DOWN && !entries.isEmpty()) {
+                tree.requestFocus();
+                for (int i = 0; i < tree.getExpandedItemCount(); i++) {
+                    var row = tree.getTreeItem(i);
+                    if (row != null && row.getValue().asset() != null) {
+                        tree.getSelectionModel().select(row);
+                        break;
+                    }
+                }
+                e.consume();
+            }
+        });
         project.setValue(new Row("项目", Icon.FOLDER, null));
         project.setExpanded(true);
         runtime.current().thenAcceptAsync(result -> {
@@ -90,7 +106,26 @@ final class ResourcesTree implements PaneHandle {
         next.getStyleClass().add("flat");
         next.managedProperty().bind(next.visibleProperty());
         next.setOnAction(e -> read(cursor == null));
-        root.getChildren().addAll(header, search, tree, Ui.row(4, status, Ui.spacer(), next));
+        category.getStyleClass().add("soft");
+        category.setContentDisplay(ContentDisplay.RIGHT);
+        category.setVisible(false);
+        category.managedProperty().bind(category.visibleProperty());
+        category.setMaxWidth(Double.MAX_VALUE);
+        var graph = Ui.button("打开依赖图", Icon.GRAPH, () -> {
+            if (this.focus != null) host.graph(this.focus, null);
+        });
+        graph.getStyleClass().add("primary");
+        graph.setMinWidth(0);
+        graph.setMaxWidth(Double.MAX_VALUE);
+        var chosen = tree.getSelectionModel().selectedItemProperty();
+        graph.disableProperty().bind(javafx.beans.binding.Bindings.createBooleanBinding(
+                () -> chosen.get() == null || chosen.get().getValue().asset() == null, chosen));
+        HBox.setHgrow(graph, Priority.ALWAYS);
+        picker.getChildren().addAll(graph, Ui.icon(Icon.CLOSE, "取消选择依赖图目标", this::cancelPicker));
+        picker.setVisible(false);
+        picker.managedProperty().bind(picker.visibleProperty());
+        status.setMinWidth(0);
+        root.getChildren().addAll(header, search, category, tree, picker, Ui.row(4, status, Ui.spacer(), next));
         events = runtime.events().subscribe(Optional.of(session),
                 EnumSet.of(Topic.VERSION_CREATED, Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED,
                         Topic.ISSUES_CHANGED, Topic.LINKS_CHANGED), e -> Platform.runLater(() -> {
@@ -101,8 +136,36 @@ final class ResourcesTree implements PaneHandle {
 
     void search() { filter.requestFocus(); filter.selectAll(); }
 
+    void showCategory(Kind selected) {
+        cancelPicker();
+        kind = selected;
+        category.setVisible(kind != null);
+        if (kind != null) {
+            category.setText("仅看" + EvidenceViews.kind(kind));
+            Ui.describe(category, "清除类型筛选，查看全部资产");
+        }
+        filter.clear();
+        pause.stop();
+        locate.invalidate();
+        read(true);
+    }
+
+    void chooseGraph() {
+        if (kind != null) showCategory(null);
+        filter.setPromptText("搜索并选择资产");
+        picker.setVisible(true);
+        search();
+    }
+
+    void cancelPicker() {
+        host.pickerClosed();
+        picker.setVisible(false);
+        filter.setPromptText("搜索项目资源");
+    }
+
     void select(Ref ref) {
-        if (Objects.equals(focus, ref) && tree.getSelectionModel().getSelectedItem() != null) return;
+        var selected = tree.getSelectionModel().getSelectedItem();
+        if (ref != null && Objects.equals(focus, ref) && selected != null && selected == entries.get(ref.asset())) return;
         focus = ref;
         syncing = true;
         try {
@@ -113,8 +176,7 @@ final class ResourcesTree implements PaneHandle {
     }
 
     private void selectAsset(Ref ref) {
-        if (ref == null) return;
-        var match = entries.get(ref.asset());
+        var match = ref == null ? null : entries.get(ref.asset());
         if (match == null) { tree.getSelectionModel().clearSelection(); return; }
         match.getParent().setExpanded(true);
         project.setExpanded(true);
@@ -132,11 +194,7 @@ final class ResourcesTree implements PaneHandle {
             var ref = focus;
             locate.start(q -> runtime.queries().summary(q, ref.asset()), data -> {
                 if (!ref.equals(focus)) return;
-                if (!filter.getText().isBlank()) {
-                    filter.clear();
-                    pause.stop();
-                    read(true);
-                }
+                if (!filter.getText().isBlank() || kind != null) showCategory(null);
                 add(data);
                 select(ref);
                 tree.scrollTo(tree.getRow(entries.get(ref.asset())));
@@ -162,7 +220,7 @@ final class ResourcesTree implements PaneHandle {
         status.setText("正在查询…");
         next.setVisible(false);
         query.start(q -> runtime.queries().search(cursor == null ? new Window(q, 0, 80, null) : cursor,
-                new Filter(null, term, Purpose.TRACE, true)), page -> {
+                new Filter(kind, term, Purpose.TRACE, true)), page -> {
             page.items().forEach(this::add);
             cursor = page.nextOffset() == null ? null : new Window(page.query(), page.nextOffset(), 80, page.revision());
             status.setText(entries.isEmpty() ? "没有匹配的资源" : entries.size() + " 项资源");
@@ -184,7 +242,7 @@ final class ResourcesTree implements PaneHandle {
         if (entries.containsKey(data.id())) { entries.get(data.id()).setValue(entry); return; }
         var folder = groups.computeIfAbsent(data.kind(), kind -> {
             var group = new TreeItem<>(new Row(EvidenceViews.kind(kind), Icon.kind(kind), null));
-            group.setExpanded(!term.isEmpty() || switch (kind) {
+            group.setExpanded(this.kind != null || !term.isEmpty() || switch (kind) {
                 case FRAME, SHOT, PAGE -> true;
                 default -> false;
             });
@@ -197,13 +255,22 @@ final class ResourcesTree implements PaneHandle {
     }
 
     private void open(Summary item) {
-        var view = item.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-        host.open(EvidenceViews.at(view, session, item.current())).thenAccept(answer -> {
-            if (answer.status() != Status.OK && !closed && !host.registered(view)) {
-                host.open(EvidenceViews.at(View.TRACE, session, item.current()));
-                host.notifyUser("编辑器尚未接入，已打开对应版本的依赖追溯", Optional.empty());
-            } else if (answer.status() != Status.OK && !closed && answer.problem().code() != Code.STALE_QUERY) {
-                host.notifyUser("打开失败，请核对原有选择", Optional.of(answer.problem()));
+        if (picker.isVisible()) {
+            host.graph(item.current(), null);
+            return;
+        }
+        var editor = item.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
+        boolean fallback = !host.registered(editor);
+        navigate(fallback ? View.TRACE : editor, item.current(), fallback);
+    }
+
+    private void navigate(View view, Ref ref, boolean fallback) {
+        host.open(EvidenceViews.at(view, session, ref)).thenAccept(reply -> {
+            if (closed) return;
+            if (reply.status() == Status.OK) {
+                if (fallback) host.notifyUser("编辑器尚未接入，已打开对应版本的依赖追溯", Optional.empty());
+            } else if (reply.problem().code() != Code.STALE_QUERY) {
+                host.notifyUser("打开失败，请核对原有选择", Optional.of(reply.problem()));
             }
         });
     }
@@ -255,13 +322,13 @@ final class ResourcesTree implements PaneHandle {
             box.getChildren().add(version);
             setTooltip(new Tooltip(row.title() + "  V" + asset.currentVersionNumber() + "  " + state));
             var trace = new MenuItem("查看依赖", Icon.HISTORY.node());
-            trace.setOnAction(e -> host.open(EvidenceViews.at(View.TRACE, session, exact)));
+            trace.setOnAction(e -> navigate(View.TRACE, exact, false));
             var graph = new MenuItem("打开依赖图", Icon.GRAPH.node());
             graph.setOnAction(e -> host.graph(exact, null));
             var issues = new MenuItem("查看影响", Icon.WARNING.node());
-            issues.setOnAction(e -> host.open(EvidenceViews.at(View.IMPACT, session, exact)));
+            issues.setOnAction(e -> navigate(View.IMPACT, exact, false));
             var history = new MenuItem("版本历史与对照", Icon.HISTORY.node());
-            history.setOnAction(e -> host.open(EvidenceViews.at(View.HISTORY, session, exact)));
+            history.setOnAction(e -> navigate(View.HISTORY, exact, false));
             setContextMenu(new ContextMenu(graph, trace, issues, history));
         }
     }

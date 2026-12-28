@@ -331,6 +331,11 @@ final class ImpactTab extends EvidenceTab {
         };
     }
 
+    void setFilter(IssueKind type) {
+        if (type == null) filter.getSelectionModel().selectFirst();
+        else filter.getSelectionModel().select(kind(type));
+    }
+
     private Issue selected() { return table.getSelectionModel().getSelectedItem(); }
     @Override void refresh() { read(true); }
 
@@ -396,7 +401,7 @@ final class ImpactTab extends EvidenceTab {
             heading.setTooltip(new Tooltip(name(exact) + "  ·  复核记录"));
         }
         totals.setText((list.more() ? "已加载 " : "") + count + " 份成稿  /  " + items.size() + " 个原因");
-        table.setPlaceholder(text("当前范围内没有匹配的问题", "muted"));
+        table.setPlaceholder(text(list.more() ? "已加载的记录中暂无匹配项，请加载更多" : "当前范围内没有匹配的问题", "muted"));
         // Replacing TableView items can emit transient null/first-item selections. Preserve a still
         // visible detail and its paths, including the user's in-progress decision and path cursor.
         var row = items.stream().filter(i -> i.id().equals(focused)).findFirst()
@@ -421,6 +426,7 @@ final class ImpactTab extends EvidenceTab {
 
         // The immutable row already contains the complete issue history. Only its paths need a query.
         detail = issue;
+        if (visible && alive()) host.highlight(issue == null ? null : issue.output());
         pathPages.clear();
         pathStatus = "";
         controls.setVisible(issue != null);

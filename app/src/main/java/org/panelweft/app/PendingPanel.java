@@ -29,12 +29,18 @@ import org.panelweft.ui.ReceiptDelivery;
 final class PendingPanel extends ScrollPane {
     private final ProjectRuntime runtime;
     private final Predicate<PendingOperation> hasEditor;
+    private final Runnable delivered;
     private final VBox rows = new VBox(4);
     private long generation;
 
     PendingPanel(ProjectRuntime runtime, Predicate<PendingOperation> hasEditor) {
+        this(runtime, hasEditor, () -> {});
+    }
+
+    PendingPanel(ProjectRuntime runtime, Predicate<PendingOperation> hasEditor, Runnable delivered) {
         this.runtime = runtime;
         this.hasEditor = hasEditor;
+        this.delivered = delivered;
         var heading = Ui.label("待核对操作", "tool-title");
         heading.setGraphic(Icon.HISTORY.node());
         var body = new VBox(4, heading, rows);
@@ -65,9 +71,8 @@ final class PendingPanel extends ScrollPane {
         clear();
         long ticket = generation;
         var session = runtime.session();
-        var loading = load(Optional.empty(), ticket, unresolved);
-        if (session.isPresent()) loading = loading.thenCombine(load(session, ticket, unresolved), (a, b) -> null);
-        loading.thenRun(() -> {
+        // Creation receipts belong to the launcher. A project can only deliver its own results.
+        load(session, ticket, unresolved).thenRun(() -> {
             if (valid(session, ticket) && rows.getChildren().isEmpty()) empty.run();
         });
     }
@@ -177,6 +182,7 @@ final class PendingPanel extends ScrollPane {
                 if (ok) {
                     rows.getChildren().remove(row);
                     setVisible(!rows.getChildren().isEmpty());
+                    delivered.run();
                 } else {
                     button.setText("重试确认");
                     button.setGraphic(Icon.REFRESH.node());

@@ -1,49 +1,72 @@
-/* Global pages use the same list density, toolbar order and palette as the project editors. */
-.projects, .workspace-settings { -fx-background-color: -pw-paper; }
-.projects .project-title {
-    -fx-padding: 12 16;
-    -fx-border-color: transparent transparent -pw-line transparent;
-    -fx-border-width: 0 0 1 0;
-}
-.projects .project-title .headline { -fx-font-size: 17px; }
-.projects .project-create, .projects .project-actions {
-    -fx-padding: 8 16;
+/* Independent launcher. Owned sheets use the same typography and palette as the workbench. */
+.welcome, .welcome-projects, .workspace-settings { -fx-background-color: -pw-paper; }
+.welcome .launcher-scroll, .welcome .launcher {
     -fx-background-color: -pw-panel;
+}
+.welcome .launcher-scroll {
+    -fx-border-color: transparent -pw-line transparent transparent;
+    -fx-border-width: 0 1 0 0;
+}
+.welcome .launcher { -fx-padding: 32 24 18 24; }
+.welcome.narrow .launcher { -fx-padding: 22 14 12 14; }
+.welcome .welcome-brand { -fx-padding: 0 0 22 2; }
+.welcome .brand {
+    -fx-text-fill: -pw-ink; -fx-font-weight: bold; -fx-font-size: 24px;
+    -fx-graphic-text-gap: 9; -fx-padding: 0;
+}
+.welcome .brand .glyph { -fx-stroke: -pw-accent; }
+.welcome .welcome-brand .subtitle { -fx-padding: 0 0 0 44; -fx-font-size: 13px; }
+.welcome .launcher-action {
+    -fx-alignment: center-left; -fx-font-size: 14px; -fx-min-height: 37;
+    -fx-graphic-text-gap: 10; -fx-padding: 6 12;
+}
+.welcome .launcher-action.flat { -fx-padding: 4 12; }
+.welcome .sample-hint { -fx-font-size: 12px; -fx-padding: 0 4 4 13; -fx-text-fill: -pw-muted; }
+.welcome .launcher .separator { -fx-padding: 4 0; }
+.welcome .welcome-projects { -fx-padding: 32 30 22 30; }
+.welcome.narrow .welcome-projects { -fx-padding: 22 16 12 16; }
+.welcome .welcome-search {
+    -fx-border-color: -pw-line; -fx-border-radius: 5; -fx-padding: 1 8;
+}
+.welcome .welcome-search:contains-focus { -fx-border-color: -pw-accent; }
+.welcome .welcome-search .text-field {
+    -fx-background-color: transparent; -fx-border-color: transparent; -fx-padding: 4;
+}
+.welcome .recent-projects .list-cell {
+    -fx-padding: 8 10; -fx-graphic-text-gap: 0;
+}
+.welcome .recent-projects .list-cell:filled {
     -fx-border-color: transparent transparent -pw-line transparent;
     -fx-border-width: 0 0 1 0;
 }
-.projects .project-actions .tool-title { -fx-font-size: 13px; }
-.projects .project-actions .menu-button {
-    -fx-border-color: transparent;
-    -fx-background-color: transparent;
+.welcome .recent-projects:focused .list-cell:filled:selected {
+    -fx-border-color: transparent transparent -pw-line -pw-accent;
+    -fx-border-width: 0 0 1 2; -fx-padding: 8 10 8 8;
 }
-.projects .project-actions .menu-button:hover { -fx-background-color: -pw-hover; }
-.projects .recent-projects .list-cell {
-    -fx-padding: 10 16;
-    -fx-graphic-text-gap: 0;
-}
-.projects .recent-projects .list-cell:filled {
-    -fx-border-color: transparent transparent -pw-line transparent;
-    -fx-border-width: 0 0 1 0;
-}
-.projects .recent-projects .list-cell:empty { -fx-padding: 0; -fx-pref-height: 56; }
-.projects .recent-projects .current-project {
-    -fx-opacity: 1;
-    -fx-text-fill: -pw-accent;
-    -fx-background-color: transparent;
-    -fx-cursor: default;
-}
-.projects .recent-projects .current-project .glyph { -fx-stroke: -pw-accent; }
-.projects .recent-projects .list-cell:selected .muted { -fx-text-fill: -pw-muted; }
+.welcome .recent-projects .list-cell:empty { -fx-padding: 0; -fx-pref-height: 66; }
+.welcome .recent-projects .list-cell:selected .muted { -fx-text-fill: -pw-muted; }
+.welcome .recent-projects .list-cell .label.warning { -fx-text-fill: -pw-warning; }
+.welcome .recent-projects .list-cell .button.flat { -fx-padding: 1 6; -fx-text-fill: -pw-accent; }
+.welcome .welcome-notice { -fx-text-fill: -pw-ink; -fx-padding: 4 0; }
 
-.start-tools.tool-panel { -fx-padding: 8; -fx-background-color: -pw-panel; }
-.start-tools .tool-title { -fx-padding: 4 8 8 8; }
-.start-tools .button.flat {
-    -fx-alignment: center-left;
-    -fx-padding: 6 8;
-    -fx-graphic-text-gap: 10;
+.create-dialog, .create-dialog .create-form { -fx-background-color: -pw-paper; }
+.create-dialog .create-form { -fx-padding: 18 22 8 22; }
+.create-dialog .create-footer {
+    -fx-padding: 12 22; -fx-background-color: -pw-panel;
+    -fx-border-color: -pw-line transparent transparent transparent; -fx-border-width: 1 0 0 0;
 }
-.start-tools .separator { -fx-padding: 6 8; }
+.create-dialog .create-caption { -fx-font-weight: bold; }
+.create-dialog .text-input:invalid { -fx-border-color: -pw-danger; }
+.create-dialog .text-input:disabled { -fx-opacity: .75; }
+.create-dialog .create-message { -fx-font-size: 12px; }
+.welcome .button.primary:focused, .create-dialog .button.primary:focused {
+    -fx-border-color: -pw-ink;
+}
+.welcome .button.primary:armed, .create-dialog .button.primary:armed {
+    -fx-background-color: derive(-pw-accent, -18%); -fx-opacity: 1;
+}
+.welcome .button:disabled, .create-dialog .button:disabled { -fx-opacity: .5; }
+
 .workspace-settings { -fx-padding: 20; }
 .workspace-settings .toggle-button { -fx-padding: 5 12; }
 

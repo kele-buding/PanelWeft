@@ -16,23 +16,41 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
         navigation.add(3, new ProjectEntry("app.plan", "更新计划", View.PLAN));
         navigation.add(4, new ProjectEntry("generation.tasks", "AI 生成", View.TASK));
         navigation.add(5, new ProjectEntry("generation.pages", "漫画排版", View.PAGE));
-        host.register(navigation, List.of(new StartViews.Tools(host), evidence.picker()),
+        host.register(navigation, List.of(evidence.picker()),
                 List.of(new StartViews(runtime, host), evidence));
     }
 
-    /** Full assembly replaces the local project, settings and missing-module shortcuts in one registration. */
+    /** Keep the legacy module bundle signature. Only the application owns project entry. */
     static void install(ProjectRuntime runtime, FxWorkbench host, NavigationContribution projects,
                         NavigationContribution library, NavigationContribution tasks, NavigationContribution pages,
                         NavigationContribution settings, List<ToolPaneProvider> tools, List<TabProvider> providers) {
         var evidence = new EvidenceViews(runtime, host);
-        var navigation = List.of(projects, library, evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
+        var navigation = List.of(library, evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
                 tasks, pages, settings);
         var panes = new ArrayList<>(tools);
         panes.addFirst(evidence.picker());
-        var tabs = new ArrayList<>(providers);
-        tabs.addFirst(evidence);
+        var tabs = new ArrayList<TabProvider>();
+        var start = new StartViews(runtime, host);
+        tabs.add(evidence);
+        tabs.add(restrict(start, Set.of(View.PROJECTS)));
+        for (var provider : providers) {
+            var views = EnumSet.noneOf(View.class);
+            views.addAll(provider.views());
+            views.remove(View.PROJECTS);
+            if (!views.isEmpty()) tabs.add(restrict(provider, Set.copyOf(views)));
+        }
         requireAllViews(tabs);
         host.register(navigation, panes, tabs);
+    }
+
+    static TabProvider restrict(TabProvider delegate, Set<View> routes) {
+        return new TabProvider() {
+            @Override public Set<View> views() { return routes; }
+            @Override public WorkspaceTab create(Location target) {
+                if (!routes.contains(target.view())) throw new IllegalArgumentException("未注册的视图");
+                return delegate.create(target);
+            }
+        };
     }
 
     static void requireAllViews(List<TabProvider> providers) {

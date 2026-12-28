@@ -43,6 +43,10 @@ final class HistoryTab extends VersionTab {
     private Detail detail;
     private String message = "";
 
+    Location resumeAt() {
+        return selected == null ? location() : EvidenceViews.at(View.HISTORY, session, selected);
+    }
+
     HistoryTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
         selected = exact;
@@ -241,6 +245,8 @@ final class HistoryTab extends VersionTab {
 
     private void select(VersionInfo row) {
         selected = row.ref();
+        // Use the exact selected row immediately. A slow preview must not overwrite a newer tree pick.
+        if (showing()) host.highlight(selected);
         status.setText("正在读取原快照…");
         title.setText("V" + row.versionNumber());
         detail = null;
@@ -256,7 +262,6 @@ final class HistoryTab extends VersionTab {
             }
             retried = false;
             detail = value;
-            host.highlight(row.ref());
             host.title(this, detail.name() + " V" + row.versionNumber() + " · 历史");
             title.setText(detail.name() + "  ·  " + version(row));
             title.setTooltip(new Tooltip(title.getText()));

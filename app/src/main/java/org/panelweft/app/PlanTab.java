@@ -36,6 +36,8 @@ final class PlanTab extends EvidenceTab {
     private long leaving;
     private long routing;
 
+    Location resumeAt() { return EvidenceViews.plan(session, id, focus); }
+
     PlanTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
         id = target.plan();

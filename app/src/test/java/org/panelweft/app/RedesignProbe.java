@@ -54,7 +54,7 @@ public final class RedesignProbe {
     private void pair(String view) throws Exception {
         for (Theme theme : Theme.values()) {
             change(() -> window.host.themes().set(theme));
-            Thread.sleep(125);
+            Thread.sleep(235);
             window.capture(out.resolve(theme.name().toLowerCase(Locale.ROOT) + "-" + view + ".png"));
         }
     }
@@ -108,8 +108,10 @@ public final class RedesignProbe {
         var issue = causes.stream().filter(i -> i.id().equals(story.issue())).findFirst().orElseThrow();
         var disabled = causes.stream().filter(i -> i.kind() == IssueKind.DISABLED).findFirst().orElseThrow();
         size(1280, 800);
-        ok(fx(() -> window.host.open(StartViews.HOME)));
-        until(() -> !((ListView<?>) window.host.root().lookup(".recent-projects")).getItems().isEmpty());
+        ok(fx(() -> window.host.open(StartViews.overview(session))));
+        until(() -> window.host.root().lookup(".overview-picture") != null);
+        check(fx(() -> window.host.root().lookup(".recent-projects") == null
+                && window.tabs().getTabs().size() == 1), "Project launcher leaked into the workspace");
         pair("home");
         change(() -> {
             var font = ((Label) window.host.root().lookup(".brand")).getFont();
