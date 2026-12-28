@@ -17,25 +17,37 @@ final class AssetRepository {
     private AssetRepository() {}
 
     private static final String SUMMARIES = """
-            SELECT a.id,a.kind,a.active,a.current_id,v.version_number,v.name,
+            SELECT a.id,a.kind,a.active,a.current_id,v.version_number,v.name,CASE WHEN v.content_access<>'AVAILABLE' THEN v.content_access ELSE coalesce(r.access,'AVAILABLE') END AS access,
                    (SELECT count(*) FROM asset_version WHERE asset_id=a.id) AS total
-              FROM asset a JOIN asset_version v ON a.current_id=v.id
+              FROM asset a JOIN asset_version v ON a.current_id=v.id LEFT JOIN resource r ON r.id=v.resource_id
             """;
 
-    // In this migration the only allowed edges are script -> setting (one hop).
-    private static final String VERSIONS = """
+    private static final String VERSIONS = LinkRepository.LIVE + """
             SELECT a.kind,a.active,a.current_id,c.version_number AS current_number,
                    v.asset_id,v.id,v.version_number,v.origin,v.saved,v.source_note,v.change_note,v.restored_from,
-                   ((a.active AND a.current_id=v.id) OR EXISTS(
-                       SELECT 1 FROM version_link l JOIN asset_version o ON o.id=l.output_id
-                         JOIN asset root ON root.current_id=o.id
-                        WHERE l.input_id=v.id AND l.revision=o.link_rev AND root.active
-                   )) AS in_use
+                   CASE WHEN v.content_access<>'AVAILABLE' THEN v.content_access ELSE coalesce(r.access,'AVAILABLE') END AS access, EXISTS(SELECT 1 FROM live WHERE id=v.id) AS in_use
             """;
     private static final String VERSION_TABLES = """
               FROM asset a JOIN asset_version v ON v.asset_id=a.id
-                JOIN asset_version c ON c.id=a.current_id
+                JOIN asset_version c ON c.id=a.current_id LEFT JOIN resource r ON r.id=v.resource_id
             """;
+
+    static Map<Ref, AssetOperations.Caption> captions(Set<Ref> exact) {
+        var result = new HashMap<Ref, AssetOperations.Caption>();
+        var ids = exact.stream().map(r -> r.version().value().toString()).toList();
+        for (int start = 0; start < ids.size(); start += 400) {
+            var part = ids.subList(start, Math.min(start + 400, ids.size()));
+            String params = String.join(",", Collections.nCopies(part.size(), "?"));
+            var rows = sql().query("""
+                    SELECT v.asset_id,v.id,a.kind,v.name,v.version_number,v.id=a.current_id,a.active
+                    FROM asset_version v JOIN asset a ON v.asset_id=a.id WHERE v.id IN (%s)
+                    """.formatted(params), r -> new AssetOperations.Caption(ref(r.getString(1), r.getString(2)),
+                    Kind.valueOf(r.getString(3)), r.getString(4), r.getLong(5), r.getBoolean(6), r.getBoolean(7)),
+                    part.toArray());
+            for (var row : rows) if (exact.contains(row.ref())) result.put(row.ref(), row);
+        }
+        return Map.copyOf(result);
+    }
 
     static String normalize(String name) {
         return name.strip().toLowerCase(Locale.ROOT);
@@ -49,13 +61,14 @@ final class AssetRepository {
         return ref(new AssetId(UUID.fromString(asset)), version);
     }
 
-    private static Ability ability(Kind kind, boolean active, Purpose purpose) {
+    private static Ability ability(Kind kind, boolean active, Purpose purpose, Access access) {
         boolean eligible = switch (purpose) {
             case GENERATE -> kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.SHOT;
             case LAYOUT -> kind == Kind.FRAME;
             default -> true;
         };
-        return new Ability(true, true, active && eligible);
+        boolean readable = access == Access.AVAILABLE;
+        return new Ability(readable, true, readable && active && eligible);
     }
 
     static long graphRevision() {
@@ -96,8 +109,8 @@ final class AssetRepository {
         Kind kind = Kind.valueOf(row.getString("kind"));
         boolean active = row.getBoolean("active");
         return new Summary(current.asset(), kind, row.getString("name"), active, current,
-                row.getLong("version_number"), row.getLong("total"), Access.AVAILABLE,
-                ability(kind, active, purpose), Set.of());
+                row.getLong("version_number"), row.getLong("total"), Access.valueOf(row.getString("access")),
+                ability(kind, active, purpose, Access.valueOf(row.getString("access"))), LinkRepository.problems(current));
     }
 
     static List<Ref> matches(Kind kind, String name, AssetId excluded) {
@@ -136,45 +149,24 @@ final class AssetRepository {
         return new VersionInfo(exact, row.getLong("version_number"), current, row.getLong("current_number"),
                 row.getBoolean("in_use"), Origin.valueOf(row.getString("origin")),
                 Instant.parse(row.getString("saved")), row.getString("source_note"), row.getString("change_note"),
-                restored == null ? null : ref(exact.asset(), restored), Access.AVAILABLE,
-                ability(kind, row.getBoolean("active"), purpose));
+                restored == null ? null : ref(exact.asset(), restored), Access.valueOf(row.getString("access")),
+                ability(kind, row.getBoolean("active"), purpose, Access.valueOf(row.getString("access"))));
     }
 
     static Result<Detail> detail(Ref exact) {
         if (!exists(exact.asset())) return fail(Code.ASSET_MISSING);
         String id = exact.version().value().toString();
-        var links = sql().query("""
-                SELECT input_asset_id,input_id,use_kind,position,note FROM version_link
-                WHERE output_id=? AND revision=0 ORDER BY ordinal
-                """, AssetRepository::link, id);
-        var found = sql().query(VERSIONS + ",v.name,v.content,v.link_rev " + VERSION_TABLES
-                + "WHERE a.id=? AND v.id=?", row -> new Detail(version(row, Purpose.MANAGE),
-                Kind.valueOf(row.getString("kind")), row.getString("name"),
-                TextSnapshot.decode(row.getString("content")), links, links, List.of(), null,
-                row.getLong("link_rev")), exact.asset().value().toString(), id);
+        var found = sql().query(VERSIONS + ",v.name,v.content,v.resource_id,v.link_rev " + VERSION_TABLES
+                + "WHERE a.id=? AND v.id=?", row -> {
+            var kind = Kind.valueOf(row.getString("kind"));
+            long revision = row.getLong("link_rev");
+            var original = LinkRepository.links(exact, 0);
+            return new Detail(version(row, Purpose.MANAGE), kind, row.getString("name"),
+                    VersionContent.read(kind, exact, row.getString("content"), row.getString("resource_id")),
+                    original, revision == 0 ? original : LinkRepository.links(exact, revision),
+                    revision == 0 ? List.of() : LinkRepository.corrections(exact), null, revision);
+        }, exact.asset().value().toString(), id);
         return found.isEmpty() ? fail(Code.VERSION_MISSING) : ok(found.getFirst());
-    }
-
-    private static Link link(ResultSet row) throws SQLException {
-        return new Link(ref(row.getString("input_asset_id"), row.getString("input_id")),
-                Use.valueOf(row.getString("use_kind")), row.getString("position"), row.getString("note"),
-                null, null);
-    }
-
-    static Result<Usage> usage(AssetId asset) {
-        if (!exists(asset)) return fail(Code.ASSET_MISSING);
-        var users = sql().query("""
-                SELECT l.*,v.asset_id AS output_asset,i.version_number,c.id AS current_id,
-                       c.version_number AS current_number,(a.active AND a.current_id=v.id) AS in_use
-                  FROM version_link l JOIN asset_version v ON v.id=l.output_id AND v.link_rev=l.revision
-                  JOIN asset a ON a.id=v.asset_id JOIN asset_version i ON i.id=l.input_id
-                  JOIN asset source ON source.id=i.asset_id JOIN asset_version c ON c.id=source.current_id
-                 WHERE l.input_asset_id=? ORDER BY v.asset_id,v.version_number,l.ordinal
-                """, row -> new Edge(ref(row.getString("output_asset"), row.getString("output_id")),
-                link(row), row.getLong("version_number"), ref(asset, row.getString("current_id")),
-                row.getLong("current_number"), row.getBoolean("in_use"), Access.AVAILABLE),
-                asset.value().toString());
-        return ok(new Usage(asset, graphRevision(), users));
     }
 
     static Result<Batch<HistoryEntry>> history(Window window, AssetId asset) {
@@ -188,7 +180,10 @@ final class AssetRepository {
                 """, row -> {
             String before = row.getString("before_id");
             var action = Action.valueOf(row.getString("action"));
-            boolean created = action == Action.SAVE_ASSET || action == Action.RESTORE_VERSION;
+            boolean created = switch (action) {
+                case SAVE_ASSET, IMPORT_IMAGE, SAVE_NOVEL, SAVE_SHOTS, SAVE_PAGE, REPLACE_SLOTS, RESTORE_VERSION -> true;
+                default -> false;
+            };
             return new HistoryEntry(Instant.parse(row.getString("at")), action,
                     before == null ? null : ref(asset, before), before == null ? null : row.getLong("before_no"),
                     ref(asset, row.getString("after_id")), row.getLong("version_number"),

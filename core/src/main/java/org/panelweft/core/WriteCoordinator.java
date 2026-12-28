@@ -1,8 +1,6 @@
 package org.panelweft.core;
 
-import java.util.List;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -15,19 +13,27 @@ import static org.panelweft.core.Results.*;
 
 /** Separate acceptance from business commit so an interrupted command is always discoverable. */
 public final class WriteCoordinator {
+    final DraftOperations.InFlight drafts = new DraftOperations.InFlight();
     private final ProjectTransactions transactions;
     private final Supplier<Optional<Session>> active;
     private final EventBus events;
+    private final ResourceOperations resources;
     private int submitting;
     private boolean paused;
 
     public WriteCoordinator(ProjectTransactions transactions, Supplier<Optional<Session>> active, EventBus events) {
+        this(transactions, active, events, null);
+    }
+
+    public WriteCoordinator(ProjectTransactions transactions, Supplier<Optional<Session>> active, EventBus events,
+                            ResourceOperations resources) {
+        this.resources = resources;
         this.transactions = transactions;
         this.active = active;
         this.events = events;
     }
 
-    private boolean current(Session session) {
+    boolean current(Session session) {
         return active.get().filter(session::equals).isPresent();
     }
 
@@ -53,6 +59,23 @@ public final class WriteCoordinator {
                 .exceptionally(Results::storageFailure);
     }
 
+    /** Short, non-journalled writes (draft and lease changes) also guard session handover. */
+    <T> CompletionStage<Result<T>> mutate(Session session, Supplier<Result<T>> work) {
+        synchronized (this) {
+            if (!current(session)) return completedFuture(fail(Code.SESSION_INVALID));
+            if (paused) return completedFuture(fail(Code.RESOURCE_BUSY));
+            submitting++;
+        }
+        try {
+            return transactions.write(session.project().value(), session.id().value(), work,
+                    result -> result.status() == Status.OK).exceptionally(Results::storageFailure)
+                    .whenComplete((ignored, error) -> completed());
+        } catch (RuntimeException error) {
+            completed();
+            return completedFuture(storageFailure(error));
+        }
+    }
+
     public CompletionStage<Result<List<PendingOperation>>> pending(Session session) {
         return read(new Query(session, UUID.randomUUID()), () -> ok(OperationRepository.pending(session.project())));
     }
@@ -75,7 +98,18 @@ public final class WriteCoordinator {
         });
     }
 
-    record Operation(long seq, OpKey key, Problem prior) {
+    record Operation(long seq, OpKey key, Problem prior, Map<DraftId, Ref> allocated,
+                     Set<IssueRepository.Notice> notices) {
+        Operation(long seq, OpKey key, Problem prior) {
+            this(seq, key, prior, new HashMap<>(), new LinkedHashSet<>());
+        }
+
+        // Keep the same IDs for projection, retries and commit. A non-draft operation has one null key.
+        Ref allocate(DraftId local, Ref base) {
+            return allocated.computeIfAbsent(local, ignored -> new Ref(
+                    base == null ? new AssetId(UUID.randomUUID()) : base.asset(), new VersionId(UUID.randomUUID())));
+        }
+
         boolean confirms(List<Ref> matches) {
             return prior != null && prior.matches().equals(matches);
         }
@@ -95,16 +129,30 @@ public final class WriteCoordinator {
         // Hash the frozen request off the FX and writer threads. Confirmation changes the full
         // digest, while the separate basis must still match the original CHECK exactly.
         return CompletableFuture.supplyAsync(() -> "text-v1:" + OperationRepository.digest(
-                        action, asset, intent, write.submitted(), write.step()))
+                        action, asset, canonical(intent), write.submitted(), write.step()))
                 .thenCompose(basis -> transactions.write(session.project().value(), session.id().value(),
-                        () -> accept(write, key, asset, basis), Acceptance::inserted))
+                        () -> accept(write, key, asset, basis, intent), Acceptance::inserted))
                 .thenCompose(accepted -> accepted.replay() != null
-                        ? completedFuture(accepted.replay()) : apply(session, accepted.owner(), work))
+                        ? completedFuture(accepted.replay())
+                        : preflight(session, intent).thenCompose(check ->
+                                apply(session, accepted.owner(), write, intent, check, work))
+                                .exceptionally(error -> fail(Code.PENDING)))
                 .exceptionally(Results::storageFailure)
                 .whenComplete((ignored, error) -> completed());
     }
 
-    private Acceptance accept(Write write, OpKey key, AssetId asset, String basis) {
+    private static Object canonical(Object intent) {
+        if (!(intent instanceof NovelEdit n)) return intent;
+        // Set iteration order differs between JVMs.
+        return new Object[]{n.base(), n.name(), n.source(), n.chapters(), n.removed().stream()
+                .sorted(java.util.Comparator.comparing(AssetId::value)).toList(), n.sourceNote(), n.changeNote()};
+    }
+
+    private CompletionStage<Result<Unit>> preflight(Session session, Object intent) {
+        return resources == null ? completedFuture(ok(Unit.DONE)) : resources.preflight(session, intent);
+    }
+
+    private Acceptance accept(Write write, OpKey key, AssetId asset, String basis, Object intent) {
         String digest = OperationRepository.digest(basis, write.confirmed());
         var entry = OperationRepository.find(key);
         if (entry != null) {
@@ -125,8 +173,11 @@ public final class WriteCoordinator {
         long seq = OperationRepository.accept(key, digest, basis, write.submitted(), asset, write.step());
         boolean invalidEvidence = evidence != null && (prior == null || prior.code() != Code.DUPLICATE_NAME
                 || !evidence.equals(prior.evidence()));
-        if (invalidEvidence || write.step() != null) {
-            Result<Receipt> rejected = fail(write.step() == null ? Code.OPERATION_MISMATCH : Code.STATE_CONFLICT);
+        OperationRepository.locate(seq, key, intent);
+        Code reservation = ResourceOperations.reserve(seq, write, intent);
+        if (invalidEvidence || write.step() != null || reservation != null) {
+            Result<Receipt> rejected = fail(invalidEvidence ? Code.OPERATION_MISMATCH
+                    : write.step() != null ? Code.STATE_CONFLICT : reservation);
             OperationRepository.finish(seq, rejected.status(), rejected.problem());
             // Persist the rejection as a terminal result without executing any business work.
             return new Acceptance(null, rejected, true);
@@ -134,23 +185,33 @@ public final class WriteCoordinator {
         return new Acceptance(new Operation(seq, key, prior), null, true);
     }
 
-    private CompletionStage<Result<Receipt>> apply(Session session, Operation op,
+    private CompletionStage<Result<Receipt>> apply(Session session, Operation op, Write write, Object intent,
+                                                    Result<Unit> check,
                                                     Function<Operation, Result<Receipt>> work) {
-        return transactions.write(session.project().value(), session.id().value(), () -> {
+        var prepared = check.status() == Status.OK
+                ? DependencyPlan.prepare(transactions, resources, op, write, intent)
+                : completedFuture(DependencyPlan.NONE);
+        return prepared.thenCompose(plan -> transactions.write(session.project().value(), session.id().value(), () -> {
             var state = OperationRepository.find(op.key());
             if (state == null || state.seq() != op.seq() || state.status() != Status.UNKNOWN) {
                 throw new IllegalStateException("Lost operation ownership");
             }
-            var result = work.apply(op);
+            if (check.status() != Status.OK) return new Result<Receipt>(check.status(), null, check.problem());
+            if (!plan.current()) return null;
+            var result = intent instanceof Edit edit
+                    ? DraftOperations.submit(this, op, write, edit, () -> work.apply(op)) : work.apply(op);
+            if (result.status() == Status.OK) result = plan.finish(op, intent, result.value());
             if (result.status() == Status.OK) {
                 if (!op.key().equals(result.value().key())) throw new IllegalStateException("Wrong receipt");
                 OperationRepository.commit(op.seq(), result.value());
             }
             return result;
-        }, result -> result.status() == Status.OK).exceptionally(Results::storageFailure)
+        }, result -> result != null && result.status() == Status.OK)).exceptionally(Results::storageFailure)
                 .thenCompose(result -> {
+                    // The snapshot was superseded before any mutation. Retry on the original acceptance.
+                    if (result == null) return apply(session, op, write, intent, check, work);
                     if (result.status() == Status.OK) {
-                        if (result.value().changed()) publish(session, result.value());
+                        if (result.value().changed()) publish(session, op, result.value());
                         return completedFuture(result);
                     }
                     if (result.status() == Status.UNKNOWN || result.problem().code() == Code.SESSION_INVALID) {
@@ -164,8 +225,25 @@ public final class WriteCoordinator {
                 });
     }
 
-    private void publish(Session session, Receipt receipt) {
+    private void publish(Session session, Operation operation, Receipt receipt) {
+        for (var notice : operation.notices()) {
+            try {
+                events.publish(notice.event(session, receipt.key()));
+            } catch (RuntimeException ignored) {
+                // The committed issue remains visible to the next query.
+            }
+        }
+        if (receipt.structureRevision() != null) {
+            try {
+                events.publish(new Event(UUID.randomUUID(), session, Topic.ORDER_CHANGED, receipt.recorded(),
+                        receipt.key(), null, session.project().value(), null, null));
+            } catch (RuntimeException ignored) {
+                // Refresh from the authoritative order if the listener fails.
+            }
+        }
         List<Topic> topics = switch (receipt.key().action()) {
+            case CORRECT -> List.of(Topic.LINKS_CHANGED);
+            case REVIEW, RECHECK, ORDER_PAGES -> List.of();
             case SET_ACTIVE -> List.of(Topic.ASSET_STATE_CHANGED);
             case SWITCH_VERSION -> List.of(Topic.CURRENT_CHANGED);
             default -> List.of(Topic.VERSION_CREATED, Topic.CURRENT_CHANGED);
