@@ -42,7 +42,7 @@ final class IssueRepository {
               JOIN version_link l ON l.output_id=p.output_id AND l.revision=p.link_rev AND l.ordinal=p.ordinal
               JOIN asset_version v ON v.id=l.output_id
             """;
-    private static final String PENDING = "state IN ('OPEN','DEFERRED','TO_UPDATE')";
+    static final String PENDING = "state IN ('OPEN','DEFERRED','TO_UPDATE')";
 
     private static Stored head(ResultSet row, Set<Arc> evidence) throws SQLException {
         var output = ref(row.getString("output_asset"), row.getString("output_id"));

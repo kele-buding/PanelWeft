@@ -29,6 +29,26 @@ public final class OverviewQuery {
 
     public OverviewQuery(WriteCoordinator writes) { this.writes = writes; }
 
+    /** One row per reason, without evidence or bodies. A deferred decision is still pending. */
+    public record Change(Caption output, UUID issue, IssueKind kind, boolean pending, boolean reviewed) {}
+
+    public CompletionStage<Result<List<Change>>> changes(Query query) {
+        return writes.read(query, () -> Results.ok(List.copyOf(sql().query(LinkRepository.LIVE + """
+                SELECT a.id,v.id,a.kind,v.name,v.version_number,v.id=a.current_id,a.active,i.id,i.kind,
+                       x.id IS NOT NULL AND i.%s AS pending,
+                       EXISTS (SELECT 1 FROM issue_record r WHERE r.issue_id=i.id
+                               AND (r.choice IS NOT NULL OR r.state='RESOLVED')) AS reviewed
+                FROM issue i JOIN asset_version v ON i.output_id=v.id JOIN asset a ON v.asset_id=a.id
+                LEFT JOIN live x ON x.id=i.output_id
+                WHERE pending OR reviewed
+                ORDER BY v.name_key,a.id,v.version_number DESC,i.trigger_epoch,i.kind,i.id
+                """.formatted(IssueRepository.PENDING), row -> new Change(
+                new Caption(LinkRepository.ref(row.getString(1), row.getString(2)), Kind.valueOf(row.getString(3)),
+                        row.getString(4), row.getLong(5), row.getBoolean(6), row.getBoolean(7)),
+                UUID.fromString(row.getString(8)), IssueKind.valueOf(row.getString(9)),
+                row.getBoolean(10), row.getBoolean(11))))));
+    }
+
     public CompletionStage<Result<Snapshot>> load(Query query) {
         return writes.read(query, () -> {
             var counts = new EnumMap<Kind, Long>(Kind.class);
