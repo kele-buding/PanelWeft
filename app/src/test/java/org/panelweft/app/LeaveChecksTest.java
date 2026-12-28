@@ -1,8 +1,10 @@
 package org.panelweft.app;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import javafx.scene.Node;
@@ -75,5 +77,42 @@ class LeaveChecksTest {
         assertFalse(prepare(new Page(Leave.DISCARD), new Page(Leave.CANCEL)).toCompletableFuture().join());
         assertFalse(prepare(new Page(Leave.CLEAN)).toCompletableFuture().join());
         assertFalse(calls.contains("discard"));
+    }
+
+    @Test void cancellingTheSecondConfirmationKeepsBothTabsDirty() {
+        var first = new Page(Leave.DISCARD);
+        var second = new Page(Leave.DISCARD);
+        var answer = new CompletableFuture<Result<Boolean>>();
+        var checks = new LeaveChecks(Runnable::run, () -> true, page -> {
+            calls.add(page == first ? "first" : "second");
+            return page == first ? FxWorkbench.success(true) : answer;
+        });
+        var allowed = checks.prepare(List.of(first, second)).toCompletableFuture();
+        assertFalse(allowed.isDone());
+        assertEquals(List.of("ask", "ask", "first", "second"), calls);
+        answer.complete(new Result<>(Status.OK, false, null));
+        assertFalse(allowed.join());
+        assertTrue(first.dirty());
+        assertTrue(second.dirty());
+        assertFalse(calls.contains("discard"));
+    }
+
+    @Test void everyDiscardRequiresConfirmationBeforeAnyInputIsCleared() {
+        assertTrue(prepare(new Page(Leave.DISCARD), new Page(Leave.DISCARD)).toCompletableFuture().join());
+        assertEquals(List.of("ask", "ask", "confirm", "confirm", "discard", "discard"), calls);
+    }
+
+    @Test void successfulPendingQueryWithAnUnknownOperationStillBlocksLeaving() {
+        var project = new ProjectId(UUID.randomUUID());
+        var resolved = operation(project, Status.OK);
+        var unknown = operation(project, Status.UNKNOWN);
+        assertTrue(LeaveChecks.settled(new Result<>(Status.OK, List.of(resolved), null)));
+        assertFalse(LeaveChecks.settled(new Result<>(Status.OK, List.of(resolved, unknown), null)));
+        assertFalse(LeaveChecks.settled(Feedback.failed(Code.PERSISTENCE_ERROR)));
+    }
+
+    private static PendingOperation operation(ProjectId project, Status status) {
+        var key = new OpKey(project, Action.REVIEW, new OperationId(UUID.randomUUID()));
+        return new PendingOperation(key, null, null, null, null, null, UUID.randomUUID(), null, status, Instant.now());
     }
 }

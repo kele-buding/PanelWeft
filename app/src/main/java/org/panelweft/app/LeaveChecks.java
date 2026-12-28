@@ -15,7 +15,7 @@ import org.panelweft.ui.Leave;
 import org.panelweft.ui.TabAction;
 import org.panelweft.ui.WorkspaceTab;
 
-/** Capture every choice before saving, save before discarding, never trust a stale answer. */
+/** Finish saves and collect all confirmations before any tab discards its input. */
 final class LeaveChecks {
     private final Executor ui;
     private final BooleanSupplier valid;
@@ -54,15 +54,18 @@ final class LeaveChecks {
                     if (choices.get(page) != action) return CompletableFuture.completedFuture(true);
                     if (action == Leave.SAVE) return page.execute(TabAction.SAVE).thenApplyAsync(result ->
                             valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
-                    return confirm.apply(page).thenComposeAsync(answer -> {
-                        if (!valid.getAsBoolean() || answer.status() != Status.OK || !answer.value()) {
-                            return CompletableFuture.completedFuture(false);
-                        }
-                        return page.discardConfirmed().thenApplyAsync(result ->
-                                valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
-                    }, ui);
+                    return confirm.apply(page).thenApplyAsync(answer ->
+                            valid.getAsBoolean() && answer.status() == Status.OK && answer.value(), ui);
                 }, ui);
             }
+        }
+        for (var page : pages) {
+            ready = ready.thenComposeAsync(ok -> {
+                if (!ok || !valid.getAsBoolean()) return CompletableFuture.completedFuture(false);
+                if (choices.get(page) != Leave.DISCARD) return CompletableFuture.completedFuture(true);
+                return page.discardConfirmed().thenApplyAsync(result ->
+                        valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
+            }, ui);
         }
         return ready.thenApplyAsync(ok -> ok && valid.getAsBoolean() && pages.stream().noneMatch(WorkspaceTab::dirty), ui)
                 .exceptionally(error -> false);
