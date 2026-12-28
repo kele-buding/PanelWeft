@@ -9,9 +9,15 @@
 - 按钮写具体动作，如“查看依赖”“加载更多”。旧版与当前版同时出现时标明“引用版本”“当前版本”。区分更正引用、恢复版本和重新生成，确认提示应说明影响范围及历史是否保留。
 - 控件、样式、图标来自 [ui-common](../../ui-common/src/main/java/org/panelweft/ui/)。业务服务、页面状态与绘图规则由对应模块负责。公共控件不读数据库，不持有项目目录。
 
+### 窗口与项目入口
+
+按 [UI-01 设计与验收记录](ui-01-workspace-lifecycle.md)组织窗口。欢迎窗口独立显示品牌、新建、打开、离线示例、设置和最近项目。最近记录按项目身份和目录寻址，允许同名。重新定位先核实原项目身份，移除只改本机索引。新建向导归属欢迎窗口，提交时保持表单并禁止重复操作。未得出创建结果时只核对原键，创建成功后打开失败只重试打开。
+
+每个已打开的项目有独立工作台。窗口标题保留项目名称，文件菜单可唤起欢迎窗口或另开项目。工作台默认进入可关闭、可复用的项目概览。概览先展示创作内容和能继续的工作，宽度不足时改为单栏滚动。空项目只开放已接入的操作。最近保存取正式版本的实际保存时间，分类计数含已停用资产，待办分别列出问题数和去重后的受影响资产数。
+
 ## 2. 浅色和深色主题
 
-[Theme](../../ui-common/src/main/java/org/panelweft/ui/Theme.java) 统一定义两套色板。首次启动默认浅色。左侧主题按钮和工作台设置可切换主题。工作台将主题和布局保存到项目外的用户配置 `workspace.properties`。配置缺失或无法读取时使用默认值。
+[Theme](../../ui-common/src/main/java/org/panelweft/ui/Theme.java) 统一定义两套色板。首次启动默认浅色。欢迎窗口、各项目窗口的主题按钮和应用设置共用同一选择。主题和面板布局存于本机 `workspace.properties`，启动选项、导航模式、减少动效与窗口位置存于 `desktop.properties`。配置缺失或无法读取时使用默认值。
 
 | 用途 | JavaFX CSS 查找色 | Canvas 使用 `Theme` 同名字段 |
 | --- | --- | --- |
@@ -21,7 +27,7 @@
 | 需关注、严重错误、已解决 | `-pw-warning`、`-pw-danger`、`-pw-success` | `warning`、`danger`、`success` |
 | 画布点阵、连线 | `-pw-dot`、`-pw-edge` | `dot`、`edge` |
 
-[ThemeManager](../../ui-common/src/main/java/org/panelweft/ui/ThemeManager.java) 将同一色板生成内存样式表，在场景根节点和弹出控件声明查找色和字体，给主场景及其所属窗口安装公共样式。自建对话框需在显示前设置 `initOwner`，确保所有者能追溯到工作台窗口。保留页面实例，切换主题时只更新样式和绘制。
+[ThemeManager](../../ui-common/src/main/java/org/panelweft/ui/ThemeManager.java) 将同一色板生成内存样式表，在场景根节点和弹出控件声明查找色和字体，给主场景及其所属窗口安装公共样式。自建对话框需在显示前设置 `initOwner`，确保所有者能追溯到所属工作台或欢迎窗口。保留页面实例，切换主题时只更新样式和绘制。
 
 Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 `themes.current()`，监听 `themes.themeProperty()` 触发重绘，关闭页面时移除监听。背景、线条、文字、图标都使用上表中的字段。业务页面不要改写场景根节点的 `style`。
 
@@ -38,7 +44,7 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 
 ## 4. 图标使用
 
-[Icon](../../ui-common/src/main/java/org/panelweft/ui/Icon.java) 用同一组本地线性 SVG 路径绘制控件和画布图标。资产类型使用 `Icon.kind(kind)`。普通控件调用 `node()` 得到 16 px 图标，一级导航用 `node(20)`。每次为新父节点创建独立的图标节点。画布调用 `Icon.IMAGE.draw(gc, x, y, 16, themes.current().muted)`。
+[Icon](../../ui-common/src/main/java/org/panelweft/ui/Icon.java) 用同一组本地线性 SVG 路径绘制控件和画布图标。资产类型使用 `Icon.kind(kind)`。普通控件调用 `node()` 得到 16 px 图标，一级导航用 `node(19)`。每次为新父节点创建独立的图标节点。画布调用 `Icon.IMAGE.draw(gc, x, y, 16, themes.current().muted)`。
 
 纯图标操作优先使用 `Ui.icon(Icon.REFRESH, "刷新资源", this::reload)`，它同时设置可访问名称和 Tooltip。自建 `MenuButton` 或 `ToggleButton` 可用 `Ui.describe(button, "操作名称")`。禁用时调用 `setDisable(true)`，保留原生按钮的键盘操作。画布上的主要动作也要有可聚焦的控件入口。
 
@@ -52,10 +58,11 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 | 面板内边距、分组间距 | 8、12、16 |
 | 紧凑控件、普通控件 | 公共按钮最小高度 28，普通操作可用 30–34 |
 | 工具栏、标签、状态栏 | 工具栏最小高度 40，标签约 34–40，状态栏最小高度 25 |
-| 一级导航、分隔线、控件圆角 | 导航约 48 宽，分隔线 1，控件圆角通常 5 |
+| 欢迎窗口、工作台 | 默认约 960 × 620、1280 × 800，按当前可用屏幕限制尺寸和位置 |
+| 一级导航、分隔线、控件圆角 | 标准导航宽 76，紧凑宽 48，分隔线 1，控件圆角通常 5 |
 | 资源面板、属性区、底部预览 | 初始宽 220、宽 268、高 144，可拖动调整 |
 
-缩窄窗口时允许文本区域收缩，必要时给长名称提供完整 Tooltip。用 `HBox.setHgrow` 和 `VBox.setVgrow` 分配剩余空间。隐藏占位时同步设置 `visible` 与 `managed`。多操作工具栏优先用支持溢出的原生 `ToolBar`，属性正文允许纵向滚动。
+缩窄窗口时保留中央工作区。空间不足可暂时收起侧栏或预览，必须能从菜单或工具栏重新展开。允许文本区域收缩，必要时给长名称提供完整 Tooltip。用 `HBox.setHgrow` 和 `VBox.setVgrow` 分配剩余空间。隐藏占位时同步设置 `visible` 与 `managed`。多操作工具栏优先用支持溢出的原生 `ToolBar`，属性正文允许纵向滚动。
 
 ## 6. 公共样式类
 
@@ -91,10 +98,16 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 | 缩略图 | `ThumbnailView` 负责占位、等比缩放和消息，Canvas 可直接订阅 `ThumbnailService`，详见第 11 节 |
 | 确认 | 调用 `Workbench.confirm(title, prompt)`，仅在结果为 `Status.OK` 且值为 `true` 时继续。独立窗口可用 `Ui.confirmation(owner, title, message)`，先注册关闭回调再调用 `show()` |
 
+### 基础动效
+
+[Motion](../../ui-common/src/main/java/org/panelweft/ui/Motion.java) 在 FX 线程用原生淡入淡出和缓出曲线处理导航悬停（90 ms）、内容与缩略图（125 ms）、工具面板（165 ms）。使用 `hover`、`fade`、`image`、`expand` 或 `collapse`。同一节点的新过渡中止旧过渡，释放时用 `Motion.cancel(node)` 清理。已绑定透明度的控件保留自己的绑定。
+
+「减少动效」跳过过渡。收起面板时的回调只处理节点移除等界面清理。业务请求、标签激活和键盘操作无需等待过渡完成。切换主题或页面时保留控件、输入和焦点。
+
 ## 8. 标签页接入
 
 1. 实现 [TabProvider](../../ui-common/src/main/java/org/panelweft/ui/TabProvider.java)，`views()` 只声明本模块负责的 `View`。`create(target)` 构造一个 [WorkspaceTab](../../ui-common/src/main/java/org/panelweft/ui/WorkspaceTab.java)，`content()` 返回稳定的根节点，`location()` 返回当前定位信息。
-2. 通过 `Workbench.open(target)` 请求打开并处理失败结果。除 `PROJECTS`、`SETTINGS` 外需要有效 `Session`。`TRACE` 需要 `exact`。比较必须是同一资产的两个版本。历史版本始终传具体 `Ref`。
+2. 通过 `Workbench.open(target)` 请求打开并处理失败结果。项目内定位需要当前窗口的有效 `Session`。全局 `SETTINGS` 及唤起欢迎窗口的 `PROJECTS` 可不带会话。`PROJECTS` 只带当前会话时打开本项目概览。`TRACE` 需要 `exact`。比较必须是同一资产的两个版本。历史版本始终传具体 `Ref`。
 3. `activate(target)` 可能在当前标签上再次调用。`position`、`linkPosition` 用于移动焦点。未指定精确版本的 `EDIT`、`PAGE` 按资产或新草稿复用，绑定资产后更新定位。不要重复订阅或覆盖未保存的输入。具体复用规则见 [ViewRegistry](../../app/src/main/java/org/panelweft/app/ViewRegistry.java)。
 4. `deactivate()` 暂停可见性相关的读取和预览，保留编辑状态。`close()` 释放事件订阅、监听器、计时器和本页持有的资源。关闭标签不应关闭共享服务。
 5. 由 `dirty()` 反映未保存状态，`enabled()` 描述可执行的 `SAVE`、`UNDO`、`REDO`，`execute` 返回真实的异步结果。只读页面可参考 [StartViews](../../app/src/main/java/org/panelweft/app/StartViews.java) 的设置标签。
@@ -104,11 +117,27 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 
 对返回持久回执的写入使用 [ReceiptDelivery](../../ui-common/src/main/java/org/panelweft/ui/ReceiptDelivery.java)。保留原操作键，结果未知时用 `lookup()` 核对。先显示终态和应用绑定，再确认交付。交付确认失败时单独重试确认。按钮在提交、核对和交付期间须反映真实状态，未受理的点击不能令界面一直等待。
 
+### 工作区恢复
+
+启用「重新打开项目时恢复上次工作区」后，[WorkspaceHistory](../../app/src/main/java/org/panelweft/app/WorkspaceHistory.java) 按项目身份读取本机 `workspaces/<项目标识>.properties`。只记录可恢复路由、活动标签及面板偏好。重开时以新会话重建定位，逐个校验精确版本、比较对象和计划步骤。无法恢复的页跳过并提示，无可用页时打开概览。草稿仍由 `DraftService` 和原操作键保护。
+
+新增可恢复页面时先核实稳定身份和重开行为。不得序列化旧会话、控件、资源句柄、连接、任务或凭据，不得在激活时自动保存、重新生成、采纳、发布或重提未决操作。
+
 ## 9. 导航和工具面板接入
 
+[ActivityBar](../../app/src/main/java/org/panelweft/app/ActivityBar.java) 按概览、资产库、依赖图、变更、计划、AI 生成、排版排列，底部单列后台任务、设置和主题。默认图标配文字，可在「视图」、导航栏右键菜单或设置中切换紧凑模式。无提供者的 AI 生成和排版入口禁用。资产库提供者缺席时，入口展开或收起公共资源树。
+
+| 状态 | 判断与呈现 |
+| --- | --- |
+| 当前工作区 | 根据活动标签的 `Location.view()` 设置 `.selected`，使用左侧强调色条、选中背景和图标色。历史、对照、编辑归资产库，追溯与图谱归依赖图 |
+| 资源面板展开 | 按资源树实际挂载和显示状态设置资产库的 `.expanded` 及右侧标记。它可以和依赖图的选中状态同时出现 |
+| 交互反馈 | 分别使用 `:hover`、`:armed`、`:focus-visible` 和 `:disabled`。菜单、右键和业务跳转同样根据激活后的标签更新，保留失败前的有效选择 |
+
+依赖图优先定位当前所选资产的精确版本。没有选择时展开资源搜索，用户选定后按 Enter 打开。概览默认不装载工具面板，点击分类或搜索时按需展开同一项目的资源树。
+
 - 导航实现 `NavigationContribution`。`key()` 提供稳定标识，`label()` 提供简短中文名，`visible(session)` 限定可见条件，`destination(session)` 返回合法的 `Location`。依赖项目的入口在无会话时隐藏。
-- 左侧工具实现 `ToolPaneProvider`。`supports(target)` 判断适用范围，`create(target)` 返回 `PaneHandle`。`node()` 返回同一个节点。切换标签时工作台释放旧面板，`close()` 要中止读取、解除绑定及取消订阅。需要跨面板重建保留的数据由标签或模块持有。
-- 在 [EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 所在装配层汇总导航、工具面板和标签提供者，统一调用一次 `Workbench.register(entries, panes, tabs)`。导航与工具的键共用命名空间，必须非空且唯一。每个 `View` 只能有一个提供者。保留已有注册项。
+- 左侧工具实现 `ToolPaneProvider`。`supports(target)` 判断适用范围，`create(target)` 返回 `PaneHandle`。`node()` 返回同一个节点。切换标签时工作台复用项目资源树，释放旧标签的专属面板。`close()` 要中止读取、解除绑定及取消订阅。需要跨面板重建保留的数据由标签或模块持有。
+- 在 [EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 所在装配层汇总导航、工具面板和标签提供者，统一调用一次 `Workbench.register(entries, panes, tabs)`。导航与工具的键共用命名空间，必须非空且唯一。每个 `View` 只能有一个提供者。`PROJECTS` 由应用保留，旧项目导航和旧项目列表不再作为模块入口。详见[联合装配说明](module-integration-status.md)。
 - `Workbench` 没有公开主题、缩略图或运行时对象的取值方法。由装配层传入所需的公共接口、共享服务和线程安全的当前会话供应器。业务模块无需引用 `app` 包内实现。
 
 ## 10. 属性检查器使用
@@ -127,7 +156,7 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 2. Canvas 调用 `thumbnails.request(session, exact, ready)`，保存返回的 `Subscription`，离开可视区或切换选择时关闭它。回调异步送达 FX 线程。`preview.image()` 有值就绘制，`empty()` 时显示图标，`busy()` 时允许稍后重试，其他失败展示 `message()`。会话失效或已取消的请求可能没有回调。
 3. 图片和画格读取指定版本的图像资源。页面按该版 `PageLayout` 的整格或上下格读取精确画格版本，缺格时回退到占位图标。该组合只作预览。正式导出另走导出快照和受控读取流程。
 4. 服务在后台逐张通过 `ReadUse.THUMBNAIL` 读取，单张请求上限为 512 × 320。在句柄有效期内解码并释放流和句柄，共用资源服务的解码额度。会话内复用资源和目标尺寸相同的小图，像素缓存按每像素 4 字节估算，上限为 64 MiB 和 2,048 项。缓存命中不能证明原件当前可用。
-5. 显式刷新时调用 `invalidateCache()` 再请求当前视图的可见项。它清理共享缓存，保留其他视图的订阅。切换或关闭项目时由工作台调用服务的 `clear()` 作废所有订阅，退出时才调用服务的 `close()`。
+5. 显式刷新时调用 `invalidateCache()` 再请求当前视图的可见项。它清理共享缓存，保留其他视图的订阅。会话结束时工作台调用 `clear()` 作废本会话订阅，释放工作台时调用 `close()`。其他项目的预览独立运行。
 
 ## 12. 禁止的实现方式
 

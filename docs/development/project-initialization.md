@@ -1,6 +1,6 @@
 # PanelWeft 工程初始化与并行开发
 
-工程从 PR #2 的 `5226065` 建立。当前按[首版开发计划](development-acceptance-plan.md)与[公共接口契约 v1.1](../design/public-interface-contract-v1.0.md)执行。工作台已接入本地 SQLite 项目，文本设定与版本可通过服务读写，详见 [D1～D2 接入与验证](d1-d2-core.md)。第 3～6 节保留初始化阶段的夹具用法和验证记录。
+工程从 PR #2 的 `5226065` 建立。当前按[首版开发计划](development-acceptance-plan.md)与[公共接口契约 v1.1](../design/public-interface-contract-v1.0.md)执行。启动和窗口行为见 [UI-01 工作台与项目生命周期](ui-01-workspace-lifecycle.md)，早期 SQLite 接入见 [D1～D2 接入与验证](d1-d2-core.md)。第 3～6 节保留初始化阶段的夹具用法和验证记录。
 
 ## 1. 首次运行
 
@@ -10,7 +10,7 @@
 
 ```sh
 ./mvnw --version
-./mvnw clean verify
+./mvnw -B -ntp clean verify
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar --smoke
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar
 ```
@@ -19,16 +19,23 @@ java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar a
 
 ```powershell
 .\mvnw.cmd --version
-.\mvnw.cmd clean verify
+.\mvnw.cmd -B -ntp clean verify
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app\target\panelweft.jar --smoke
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app\target\panelweft.jar
 ```
 
-`verify` 可在无桌面环境运行。两条启动命令需要图形环境。第一条启动命令完成 JavaFX 工作台自检后退出。最后一条保持窗口打开。构建后请保留 `app/target/lib/` 与入口 JAR 的相对位置，原生库须在目标平台重新解析。应用保持非 JPMS，推荐命令将 JavaFX 作为命名模块加载，避免直接使用 classpath 启动时的警告。应用入口为 `org.panelweft.app.Main`。尚未制作 jpackage 安装包。
+`verify` 可在无桌面环境运行。两条启动命令需要图形环境。第一条启动命令完成 JavaFX 工作台自检后退出。最后一条保持窗口打开。构建后请保留 `app/target/lib/` 与入口 JAR 的相对位置，原生库须在目标平台重新解析。应用保持非 JPMS，推荐命令将 JavaFX 作为命名模块加载，避免直接使用 classpath 启动时的警告。应用入口为 `org.panelweft.app.Main`。[UI-01](ui-01-workspace-lifecycle.md) 已在 macOS arm64 以 jpackage 临时 app-image 验证启动，正式安装包仍待交付。
 
-启动参数须同时加载 `javafx.controls` 和 `org.slf4j`。SQLite JDBC 由 Java 服务发现机制加载为命名模块，缺少日志模块时可能显示窗口却无法建库。`--smoke` 在独立临时目录验证建库、打开与关闭，不读取个人项目索引。
+启动参数须同时加载 `javafx.controls` 和 `org.slf4j`。SQLite JDBC 由 Java 服务发现机制加载为命名模块，缺少日志模块时可能显示窗口却无法建库。`--smoke` 使用独立临时目录，检查欢迎窗口、建库和打开、概览与影响清单的标签复用、设置切换、关闭释放和返回欢迎窗口，不读取个人项目索引。
 
-工作台显式注册导航、工具面板和标签提供者。项目页可创建和打开项目，设置页仍为占位。接入 A 的页面时由 app 替换相应提供者，同一 View 不可重复注册。异步完成后回到 FX 线程，核对会话、请求和标签是否仍然有效。
+### 手动体验 UI-01
+
+- 默认进入独立欢迎窗口。点「打开示例项目」并选父目录，每次在新子目录创建一份可编辑的《潮汐邮局》。正式入口与测试共享 [SampleProject](../../app/src/main/java/org/panelweft/app/SampleProject.java) 的原创数据生成逻辑。样例不依赖测试类、网络或模型凭据。
+- 点「新建项目」后输入名称、选择父目录，按需修改最终目录和简介。点「创建并打开」后由应用先调用创建服务，确认结果再打开。结果未知时按原键核对。已有目录必须为空。也可从最近列表或「打开项目」选择已有项目。
+- 用「文件」菜单再打开不同项目，检查标题、标签、任务与资源树各自独立。重复打开同一目录和身份应激活已有窗口。项目被其他进程占用时先在原实例关闭。关闭最后一个项目回到欢迎窗口，退出可用「文件 → 退出 PanelWeft」。
+- 「应用设置」可切换主题、紧凑导航和减少动效，分别控制启动时打开最近项目与重开时恢复工作区。窗口和偏好保存在本机，项目目录可独立移交。验收时请区分默认首次打开和启用恢复后的重开。
+
+[Desktop](../../app/src/main/java/org/panelweft/app/Desktop.java) 为每个项目建立独立运行时。每个工作台显式注册导航、工具面板和标签提供者，同一 `View` 只注册一次。异步结果送回 FX 线程时核对会话、请求和标签是否仍然有效。A、B 的后续接入见[三方接入和联合验收条件](module-integration-status.md)。
 
 ## 2. 模块和边界
 
@@ -37,10 +44,10 @@ java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar a
 | core-api | 组长 | org.panelweft.api，领域类型、业务接口、平台端口 | 无，仅 JDK |
 | persistence | 组长 | org.panelweft.persistence，SQLite 项目独占、迁移和事务 | 无 |
 | core | 组长 | org.panelweft.core，文本资产、版本、操作回执及联合事务参与端口 | core-api、persistence |
-| ui-common | 组长 | org.panelweft.ui，定位、异步结果、回执交付及生命周期契约 | core-api |
+| ui-common | 组长 | org.panelweft.ui，定位、异步结果、回执交付、生命周期契约、主题、缩略图与动效 | core-api |
 | asset-editor | A | org.panelweft.editor 主源集与编辑端测试示例 | core-api、ui-common |
 | generation | B | org.panelweft.generation.api 和 .spi，生成及候选参与端口 | core-api、ui-common、persistence |
-| app | 组长 | org.panelweft.app，项目交接、工作台、作业、事件及手动装配 | 上述六个模块 |
+| app | 组长 | org.panelweft.app，欢迎窗口、项目生命周期、概览、工作区恢复、作业、事件及手动装配 | 上述六个模块 |
 | test-support | 组长 | org.panelweft.testing，共享内存夹具及故障控制 | core-api |
 
 A、B、Core、app 用 test 作用域取得 test-support，生产入口不加载测试夹具。A 无独立持久化需求。B 仅可经 persistence 操作本模块自有数据。业务实现按需注入公共接口，不把夹具或完整服务列表作为业务依赖。
