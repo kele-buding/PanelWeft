@@ -13,15 +13,15 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar
 ```
 
-**首次体验**　在欢迎窗口点「打开示例项目」，选择保存位置。PanelWeft 会离线创建一份独立的《潮汐邮局》，然后打开项目概览。点「创作内容」中的画格，选中一项后点「依赖图」查看取材关系。点「变更」进入影响清单，勾选成稿的变更原因，再用「更新预案」选择引用版本和等待关系。右击项目资源可查看历史、切版和对照。
+**首次体验**　在欢迎窗口点「打开示例项目」，选择保存位置。PanelWeft 会离线创建独立的《潮汐邮局》。保持项目概览打开，点左侧「依赖」，搜索「乙·岸与桥」，单击结果打开依赖图。切到「变更」后图谱仍在，点待复核资产才进入对应记录。点顶部项目名可返回概览。再次点击已展开的活动栏入口可收起左侧面板。
 
 **自己的项目**　点「新建项目」，填写名称、父目录和可选简介，核对最终目录后点「创建并打开」。已有项目可双击最近记录，或打开包含 `panelweft.sqlite` 的目录。创建结果未确定时点「核对创建结果」，已创建但未打开时点「重新打开」。从最近列表移除记录会保留项目文件。
 
-**多个项目**　从「文件」菜单打开另一个项目，每个项目在独立窗口工作。关闭最后一个项目会回到欢迎窗口。「应用设置」可分别选择启动时重新打开最近项目、重开时恢复上次工作区。默认启动显示欢迎窗口。
+**多个项目**　从「文件」菜单打开另一个项目，每个项目在独立窗口工作。关闭最后一个项目会回到欢迎窗口。默认启动显示欢迎窗口，重新打开项目时恢复上次有效工作区。两项都可在「应用设置」中单独调整。
 
 本轮提供公共资源树和 Core 工作区。资产编辑、AI 生成、候选审核、排版与成品导出仍待 A、B 联调。
 
-- [UI-01 工作台与项目生命周期、实窗截图及验收记录](./docs/development/ui-01-workspace-lifecycle.md) · [工作台 UI 开发指南](./docs/development/ui-design-guidelines.md)
+- [UI-01B 工具面板与实窗验收](./docs/development/ui-01b-workbench.md) · [工作台交互规范](./docs/design/ui-guidelines.md) · [UI 开发指南](./docs/development/ui-design-guidelines.md) · [UI-01 项目生命周期](./docs/development/ui-01-workspace-lifecycle.md)
 - [D5～D6 运行记录与《潮汐邮局》实窗演示](./docs/development/d5-d6-core.md) · [增量更新](./docs/development/update-plan.md) · [历史与版本比较](./docs/development/version-comparison.md)
 - [模块交接、联调条件与排期](./docs/development/module-integration-status.md) · [候选事务与百炼准备](./docs/development/candidate-integration.md)
 - [D1～D2 公共能力](./docs/development/d1-d2-core.md) · [D3～D4 业务服务](./docs/development/d3-d4-core.md) · [工程初始化](./docs/development/project-initialization.md)

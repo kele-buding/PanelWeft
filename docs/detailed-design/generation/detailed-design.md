@@ -772,6 +772,12 @@ JavaFX 线程只负责视图绑定和轻量计算；所有查询、图像取流/
 
 ### 4.6 UI 扩展点汇总
 
+**UI-01B 接入说明**　按[工作台设计规范](../../design/ui-guidelines.md)在各项目窗口独立装配。当前 UI 分支尚无 B 的业务 UI 提供者，活动栏中的“AI 生成”和“排版”保留禁用状态。下表为 B 联合接入目标。
+
+- 点击活动栏仅展开、切换或收起工具面板。AI 生成面板用于浏览任务、候选和历史，漫画排版面板用于查找页面与可用画格。用户选择对象后才通过 `Workbench.open` 打开或复用标签。切换面板、重开项目及恢复工作区均不得提交生成、采用、排版保存或导出。
+- B 可通过 `SidePanelProvider` 在原 `ToolPaneProvider` 列表中为 `TASK` 和 `PAGE` 各注册一个项目级面板。`SidePanelHandle.context` 接收活动标签位置或空值，`deactivate` 保留局部筛选和选择，`close` 释放本项目订阅、图片及在途查询。原有工具支持导航目标时可随面板挂载，专属具体标签的工具由属性区按需装卸。仅有导航与标签提供者时，在面板内显示打开相应工作区的命令。
+- 沿用原 `SETTINGS` 路由衔接服务配置。联合装配需保留工作台外观与启动偏好，同一视图只注册一个标签提供者。服务凭据、配置核实与付费调用仍由 B 负责。
+
 | 注册项 | B 提供 | 约束 |
 | --- | --- | --- |
 | `TabProvider.views()` | `GENERATE, TASK, CANDIDATE, FRAME, PAGE, EXPORT, SETTINGS`；`create(Location)` 返回对应 `WorkspaceTab` | 构造/激活只读定位，不执行任务；按 session+View+稳定对象身份（如 exact/task/candidate）复用，`activate` 重验 Location 并保留未确认输入；`View.GENERATE` 缺 `exact` 或计划 `plan/step` 缺一即拒绝；不在后台线程建 Node；不建主窗口/菜单 |

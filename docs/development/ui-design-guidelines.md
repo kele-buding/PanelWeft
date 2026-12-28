@@ -1,10 +1,10 @@
 # PanelWeft 工作台 UI 开发指南
 
-面向资产编辑、生成与排版等模块的开发者。新页面依赖 `ui-common` 和 `core-api`，由 `app` 统一装配。第一次接入可以先看[可编译的只读预览面板](../../ui-common/src/test/java/org/panelweft/ui/examples/VersionPreviewExample.java)，再按第 8、9 节接入页面。
+工作台交互遵循[全局 UI 规范](../design/ui-guidelines.md)，当前操作路径和实窗验证见 [UI-01B](ui-01b-workbench.md)。本文面向资产编辑、生成与排版等模块的开发者。新页面依赖 `ui-common` 和 `core-api`，由 `app` 统一装配。第一次接入可以先看[可编译的只读预览面板](../../ui-common/src/test/java/org/panelweft/ui/examples/VersionPreviewExample.java)，再按第 8、9 节接入页面。
 
 ## 1. 设计原则
 
-- 中央区域留给文字、图像、表格或画布。左侧导航切换任务，资源树定位资产，右侧查看所选对象，底部补充预览与任务状态。按任务显示需要的区域。
+- 顶部菜单提供全局命令。左侧活动栏只切换工具面板，用户从面板选择工作对象。中央标签承载文字、图像、表格或画布，右侧检查所选对象。底部面板展示后台任务、通知与图谱图片预览，状态栏补充反馈。
 - 页面按“选择对象、查看依据、执行操作”的顺序组织。常用操作就近放，次要操作收进菜单。保留清楚的键盘焦点和可用状态。用细分隔线、对齐和留白分组。
 - 按钮写具体动作，如“查看依赖”“加载更多”。旧版与当前版同时出现时标明“引用版本”“当前版本”。区分更正引用、恢复版本和重新生成，确认提示应说明影响范围及历史是否保留。
 - 控件、样式、图标来自 [ui-common](../../ui-common/src/main/java/org/panelweft/ui/)。业务服务、页面状态与绘图规则由对应模块负责。公共控件不读数据库，不持有项目目录。
@@ -13,11 +13,13 @@
 
 按 [UI-01 设计与验收记录](ui-01-workspace-lifecycle.md)组织窗口。欢迎窗口独立显示品牌、新建、打开、离线示例、设置和最近项目。最近记录按项目身份和目录寻址，允许同名。重新定位先核实原项目身份，移除只改本机索引。新建向导归属欢迎窗口，提交时保持表单并禁止重复操作。未得出创建结果时只核对原键，创建成功后打开失败只重试打开。
 
-每个已打开的项目有独立工作台。窗口标题保留项目名称，文件菜单可唤起欢迎窗口或另开项目。工作台默认进入可关闭、可复用的项目概览。概览先展示创作内容和能继续的工作，宽度不足时改为单栏滚动。空项目只开放已接入的操作。最近保存取正式版本的实际保存时间，分类计数含已停用资产，待办分别列出问题数和去重后的受影响资产数。
+每个已打开的项目有独立工作台。窗口标题保留项目名称，文件菜单可唤起欢迎窗口或另开项目。首次打开项目时左侧展开资产库，中央打开可关闭、可复用的项目概览，右侧和底部收起。重开项目时优先恢复有效工作区。点击顶部主页图标或项目名、选择「视图 → 项目概览」或按 `Shortcut+Shift+H` 都可返回概览，保持左侧面板不变。`Shortcut` 在 macOS 上为 Command，在 Windows 和 Linux 上为 Ctrl。
+
+概览先展示创作内容和能继续的工作，宽度不足时改为单栏滚动。空项目只开放已接入的操作。最近保存取正式版本的实际保存时间，分类计数含已停用资产，待办分别列出问题数和去重后的受影响资产数。
 
 ## 2. 浅色和深色主题
 
-[Theme](../../ui-common/src/main/java/org/panelweft/ui/Theme.java) 统一定义两套色板。首次启动默认浅色。欢迎窗口、各项目窗口的主题按钮和应用设置共用同一选择。主题和面板布局存于本机 `workspace.properties`，启动选项、导航模式、减少动效与窗口位置存于 `desktop.properties`。配置缺失或无法读取时使用默认值。
+[Theme](../../ui-common/src/main/java/org/panelweft/ui/Theme.java) 统一定义两套色板。首次启动默认浅色。各项目的「视图 → 切换浅色或深色主题」、应用设置中的「界面主题」及欢迎窗口共用同一选择。全局主题存于本机 `workspace.properties`，启动选项、导航模式、减少动效与窗口位置存于 `desktop.properties`。面板布局按项目保存，见第 8 节。配置缺失或无法读取时使用默认值。
 
 | 用途 | JavaFX CSS 查找色 | Canvas 使用 `Theme` 同名字段 |
 | --- | --- | --- |
@@ -60,9 +62,9 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 | 工具栏、标签、状态栏 | 工具栏最小高度 40，标签约 34–40，状态栏最小高度 25 |
 | 欢迎窗口、工作台 | 默认约 960 × 620、1280 × 800，按当前可用屏幕限制尺寸和位置 |
 | 一级导航、分隔线、控件圆角 | 标准导航宽 76，紧凑宽 48，分隔线 1，控件圆角通常 5 |
-| 资源面板、属性区、底部预览 | 初始宽 220、宽 268、高 144，可拖动调整 |
+| 左侧工具面板、属性区、底部面板 | 初始宽 264、宽 268、高 164，拖动范围分别为 180–440、230–480、116–340，受可用空间限制 |
 
-缩窄窗口时保留中央工作区。空间不足可暂时收起侧栏或预览，必须能从菜单或工具栏重新展开。允许文本区域收缩，必要时给长名称提供完整 Tooltip。用 `HBox.setHgrow` 和 `VBox.setVgrow` 分配剩余空间。隐藏占位时同步设置 `visible` 与 `managed`。多操作工具栏优先用支持溢出的原生 `ToolBar`，属性正文允许纵向滚动。
+缩窄窗口时优先保留中央工作区。左右两侧无法并列时，按用户显式操作切换显示的一侧，菜单和顶部按钮可重新展开。允许文本区域收缩，必要时给长名称提供完整 Tooltip。用 `HBox.setHgrow` 和 `VBox.setVgrow` 分配剩余空间。隐藏占位时同步设置 `visible` 与 `managed`。多操作工具栏优先用支持溢出的原生 `ToolBar`，属性正文允许纵向滚动。
 
 ## 6. 公共样式类
 
@@ -78,7 +80,7 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 | `.error` | 错误信息和图标 |
 | `.thumbnail-view`、`.thumbnail-message` | 缩略图背景和反馈。控件还暴露 `.thumbnail-placeholder`、`:loading`、`:busy`、`:error` 供扩展 |
 
-[workbench.css](../../app/src/main/resources/org/panelweft/app/workbench.css) 由应用主场景加载，另有 `.search-field`、`.explorer`、`.inspector` 和 `.filmstrip` 等工作台布局样式。独立测试窗口只有公共样式时，不能依赖这些应用样式。模块新增选择器请限制在自己的根类下，避免影响别的标签页。
+[workbench.css](../../app/src/main/resources/org/panelweft/app/workbench.css) 由应用主场景加载，另有 `.side-header`、`.side-list`、`.side-group`、`.side-row`、`.side-note`、`.search-field`、`.explorer`、`.inspector` 和 `.filmstrip` 等工作台布局样式。独立测试窗口只有公共样式时，不能依赖这些应用样式。模块新增选择器请限制在自己的根类下，避免影响别的标签页。
 
 ## 7. 常用组件
 
@@ -119,25 +121,30 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 
 ### 工作区恢复
 
-启用「重新打开项目时恢复上次工作区」后，[WorkspaceHistory](../../app/src/main/java/org/panelweft/app/WorkspaceHistory.java) 按项目身份读取本机 `workspaces/<项目标识>.properties`。只记录可恢复路由、活动标签及面板偏好。重开时以新会话重建定位，逐个校验精确版本、比较对象和计划步骤。无法恢复的页跳过并提示，无可用页时打开概览。草稿仍由 `DraftService` 和原操作键保护。
+启用「重新打开项目时恢复上次工作区」后，[WorkspaceHistory](../../app/src/main/java/org/panelweft/app/WorkspaceHistory.java) 按项目身份读取本机 `workspaces/<项目标识>.properties`。正常关闭成功后保存可恢复路由、活动标签、最后使用的工具面板、三处面板的显隐与尺寸、图谱网格和最近查看的依赖版本。临时搜索、筛选、选择、滚动和分组展开状态由本次会话的面板实例保留。
+
+重开时以新会话逐个校验模块、精确版本、比较对象和计划步骤。跳过失效标签并提示，忽略不存在的最近查看项。用户主动关闭全部标签会留下明确的空白记录，重开后仍显示返回概览、搜索资产等可用操作。其他情况下若无标签可恢复，打开概览。草稿仍由 `DraftService` 和原操作键保护。
 
 新增可恢复页面时先核实稳定身份和重开行为。不得序列化旧会话、控件、资源句柄、连接、任务或凭据，不得在激活时自动保存、重新生成、采纳、发布或重提未决操作。
 
 ## 9. 导航和工具面板接入
 
-[ActivityBar](../../app/src/main/java/org/panelweft/app/ActivityBar.java) 按概览、资产库、依赖图、变更、计划、AI 生成、排版排列，底部单列后台任务、设置和主题。默认图标配文字，可在「视图」、导航栏右键菜单或设置中切换紧凑模式。无提供者的 AI 生成和排版入口禁用。资产库提供者缺席时，入口展开或收起公共资源树。
+[ActivityBar](../../app/src/main/java/org/panelweft/app/ActivityBar.java) 依次显示资产库、依赖、变更、计划、AI 生成、排版。后台任务和设置位于下方分隔线后。默认图标配文字，可在「视图」、活动栏右键菜单或应用设置中切换紧凑模式。缺少真实提供者的入口禁用并提示原因。
 
-| 状态 | 判断与呈现 |
+| 操作 | 面板和标签的状态 |
 | --- | --- |
-| 当前工作区 | 根据活动标签的 `Location.view()` 设置 `.selected`，使用左侧强调色条、选中背景和图标色。历史、对照、编辑归资产库，追溯与图谱归依赖图 |
-| 资源面板展开 | 按资源树实际挂载和显示状态设置资产库的 `.expanded` 及右侧标记。它可以和依赖图的选中状态同时出现 |
-| 交互反馈 | 分别使用 `:hover`、`:armed`、`:focus-visible` 和 `:disabled`。菜单、右键和业务跳转同样根据激活后的标签更新，保留失败前的有效选择 |
+| 点击可用的业务入口 | 显示相应工具面板。只有当前展开的入口带 `.selected`、强调色条和粗体标识。悬停、按下、键盘焦点、禁用分别使用 `:hover`、`:armed`、`:focus-visible`、`:disabled` |
+| 再次点击当前入口 | 收起面板并取消高亮。顶部显隐按钮或 `Shortcut+B` 恢复上次面板 |
+| 打开对象、切换或关闭标签 | 中央按路由复用或新增标签，左侧维持原有面板。关闭最后一个标签后保留空白工作区 |
+| 切换工具面板 | 保留中央标签的焦点对象、编辑输入、图谱缩放和视口。重新显示原面板时保留本次会话的局部状态 |
 
-依赖图优先定位当前所选资产的精确版本。没有选择时展开资源搜索，用户选定后按 Enter 打开。概览默认不装载工具面板，点击分类或搜索时按需展开同一项目的资源树。
+资产树单击只选择，双击或 Enter 打开资产。依赖面板搜索结果可直接打开对应版本的依赖图，另有上下游入口。面板中的「当前资产」来自活动标签的有效上下文，不能取资产树的局部选择。图谱提供中心版本，属性区单独跟随选中节点。概览、空白工作区和其他没有明确对象的页面应清除之前的资产信息。
 
-- 导航实现 `NavigationContribution`。`key()` 提供稳定标识，`label()` 提供简短中文名，`visible(session)` 限定可见条件，`destination(session)` 返回合法的 `Location`。依赖项目的入口在无会话时隐藏。
-- 左侧工具实现 `ToolPaneProvider`。`supports(target)` 判断适用范围，`create(target)` 返回 `PaneHandle`。`node()` 返回同一个节点。切换标签时工作台复用项目资源树，释放旧标签的专属面板。`close()` 要中止读取、解除绑定及取消订阅。需要跨面板重建保留的数据由标签或模块持有。
-- 在 [EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 所在装配层汇总导航、工具面板和标签提供者，统一调用一次 `Workbench.register(entries, panes, tabs)`。导航与工具的键共用命名空间，必须非空且唯一。每个 `View` 只能有一个提供者。`PROJECTS` 由应用保留，旧项目导航和旧项目列表不再作为模块入口。详见[联合装配说明](module-integration-status.md)。
+- 导航用 `NavigationContribution` 声明稳定键、中文名、可见条件和当前项目的目标 `Location`。[PanelCatalog](../../app/src/main/java/org/panelweft/app/PanelCatalog.java) 按目标 `View` 关联面板。解析导航时只获取位置，禁止发起写入或业务任务。
+- 新的左侧主面板实现 [SidePanelProvider](../../ui-common/src/main/java/org/panelweft/ui/SidePanelProvider.java)。`activity()` 与导航的目标视图一致，`supports(target)` 检查适用性，`create(target)` 返回 [SidePanelHandle](../../ui-common/src/main/java/org/panelweft/ui/SidePanelHandle.java)。[SidePanels](../../app/src/main/java/org/panelweft/app/SidePanels.java) 负责标题、停靠与按项目延迟创建。提供者用 `node()` 返回稳定正文，`actions()` 返回标题栏按钮。工作台在显示前先传 `context(location)` 再执行 `activate()`，可见时继续分发上下文变化。隐藏调用 `deactivate()`，保留输入。关闭项目调用 `close()`，停止读取、解除监听、释放订阅。
+- 已有 `ToolPaneProvider` 可继续使用。支持活动入口目标的工具随对应左侧面板挂载，只支持具体标签的工具由右侧检查器按需创建和释放。已有导航和标签提供者、尚无专属主面板时，左侧保留打开相应页面的明确按钮。
+- 资产库由应用提供公共树，A 可注册 `LIBRARY`、`EDIT` 等实际页面和配套工具。B 的生成面板按导航目标注册到 `TASK` 或 `GENERATE`，排版面板注册到 `PAGE`。每个活动目标只注册一个主面板，标签提供者与面板提供者分别校验。
+- 在 [EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 所在装配层汇总导航、工具面板和标签提供者，统一调用一次 `Workbench.register(entries, panes, tabs)`。导航与工具的键共用命名空间，必须非空且唯一。每个 `View` 只能有一个标签提供者。`PROJECTS` 由应用保留，旧项目导航和旧项目列表不再作为模块入口。详见[联合装配说明](module-integration-status.md)。
 - `Workbench` 没有公开主题、缩略图或运行时对象的取值方法。由装配层传入所需的公共接口、共享服务和线程安全的当前会话供应器。业务模块无需引用 `app` 包内实现。
 
 ## 10. 属性检查器使用
@@ -146,7 +153,7 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 
 组装方式为 `ScrollPane` 配合 `setFitToWidth(true)`，内部放间隔 8–12 的 `VBox`，可用 `Ui.row`、`Ui.spacer` 和 `Ui.section` 划分字段与可折叠区域。没有选择时显示简短空状态并禁用相关操作。
 
-当前 [FxWorkbench](../../app/src/main/java/org/panelweft/app/FxWorkbench.java) 的右侧属性区和底部预览由图谱专门接入，`ToolPaneProvider` 默认放到左侧。其他模块可先在本标签内容中组合相同组件。若需要共用右侧停靠区，应在装配层另行协调兼容扩展。
+[FxWorkbench](../../app/src/main/java/org/panelweft/app/FxWorkbench.java) 在右侧装配图谱属性和适用的标签专属工具。切换标签时释放旧标签专属工具，切换左侧活动栏保持当前检查对象。底部 [BottomPanel](../../app/src/main/java/org/panelweft/app/BottomPanel.java) 按窗口维护后台任务和通知，图谱激活时另提供图片预览。
 
 ## 11. 资源缩略图加载
 
@@ -168,7 +175,7 @@ Canvas 通过构造参数接收工作台已有的 `ThemeManager`。绘制时读 
 
 ## 13. 实际可编译示例
 
-[VersionPreviewExample.java](../../ui-common/src/test/java/org/panelweft/ui/examples/VersionPreviewExample.java) 是放在测试源码中的完整 `ToolPaneProvider`，不会自动注册到应用。它在有精确版本的 `TRACE` 目标上显示可折叠的“引用版本”区，读取该版本名称和版号，为图片、画格、页面请求预览，释放面板时使旧查询失效并关闭缩略图控件。
+[VersionPreviewExample.java](../../ui-common/src/test/java/org/panelweft/ui/examples/VersionPreviewExample.java) 是放在测试源码中的标签专属 `ToolPaneProvider` 示例，接入后由右侧检查器承载，不会自动注册到应用。它在有精确版本的 `TRACE` 目标上显示可折叠的“引用版本”区，读取该版本名称和版号，为图片、画格、页面请求预览，释放面板时使旧查询失效并关闭缩略图控件。
 
 从仓库根目录使用 JDK 21 编译示例和依赖模块。
 
