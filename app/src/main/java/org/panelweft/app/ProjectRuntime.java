@@ -42,6 +42,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private final StructureService structures;
     private final OutputPlatform outputs;
     private final Path home;
+    private final UiPreferences layout;
     private ProjectCatalog catalog;
     private volatile Context active;
     private Function<Session, CompletionStage<Result<Unit>>> leave;
@@ -53,6 +54,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
 
     ProjectRuntime(Path home, List<Migration> generation) {
         this.home = home;
+        this.layout = UiPreferences.read(home);
         var migrations = new ArrayList<>(CoreSchema.migrations());
         for (var migration : generation) {
             if (!migration.module().equals("generation")) throw new IllegalArgumentException("Unexpected module");
@@ -65,6 +67,14 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         drafts = new DraftOperations(writes);
         structures = new StructureOperations(writes);
         outputs = new OutputPlatform(home, () -> Optional.ofNullable(active));
+    }
+
+    UiPreferences layout() { return layout; }
+    CompletionStage<Void> remember(UiPreferences next) {
+        return CompletableFuture.runAsync(() -> {
+            try { next.save(home); }
+            catch (IOException failed) { throw new CompletionException(failed); }
+        }, worker);
     }
 
     private static Path userDirectory() {

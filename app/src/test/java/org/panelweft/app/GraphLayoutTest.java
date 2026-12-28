@@ -2,6 +2,8 @@ package org.panelweft.app;
 
 import org.junit.jupiter.api.Test;
 import org.panelweft.api.*;
+import org.panelweft.core.AssetOperations.Caption;
+import org.panelweft.core.GraphQuery;
 
 import java.util.*;
 import java.util.concurrent.CancellationException;
@@ -30,9 +32,12 @@ class GraphLayoutTest {
         for (var point : layout.positions().values()) {
             assertTrue(point.x() >= 0 && point.x() + WIDTH <= layout.width());
             assertTrue(point.y() >= 0 && point.y() + HEIGHT <= layout.height());
+            assertTrue(point.right() <= layout.width() && point.bottom() <= layout.height());
             for (var other : placed) {
                 assertTrue(Math.abs(point.x() - other.x()) >= WIDTH + GAP_X
                         || Math.abs(point.y() - other.y()) >= HEIGHT + GAP_Y);
+                assertTrue(point.right() + GAP_X <= other.x() || other.right() + GAP_X <= point.x()
+                        || point.bottom() + GAP_Y <= other.y() || other.bottom() + GAP_Y <= point.y());
             }
             placed.add(point);
         }
@@ -41,6 +46,57 @@ class GraphLayoutTest {
             var to = layout.positions().get(edge.output());
             assertTrue(from.x() + WIDTH + GAP_X <= to.x());
         }
+    }
+
+    private static GraphQuery.Node node(Ref ref, Kind kind) {
+        var caption = new Caption(ref, kind, "版本", 1, true, true);
+        return new GraphQuery.Node(caption, false, false, false, false);
+    }
+
+    private static Edge panel(Ref frame, Ref page, Position position) {
+        return new Edge(page, new Link(frame, Use.PANEL, position.name(), null, null, null),
+                1L, frame, 1L, true, Access.AVAILABLE);
+    }
+
+    @Test void pictureHeightsAndSlotOrderAreUsedByCenteringClippingAndHitTesting() {
+        var top = ref(4);
+        var bottom = ref(3);
+        var page = ref(5);
+        var nodes = Map.of(ref(0), node(ref(0), Kind.SHOT), ref(1), node(ref(1), Kind.CHARACTER),
+                ref(2), node(ref(2), Kind.SHOT), top, node(top, Kind.FRAME),
+                bottom, node(bottom, Kind.FRAME), page, node(page, Kind.PAGE));
+        var edges = List.of(edge(ref(0), top), edge(ref(1), top), edge(ref(1), bottom), edge(ref(2), bottom),
+                panel(top, page, Position.TOP), panel(bottom, page, Position.BOTTOM));
+        var graph = compute(page, nodes, edges);
+        verify(graph, nodes.keySet(), edges);
+        var a = graph.positions().get(top);
+        var b = graph.positions().get(bottom);
+        var merged = graph.positions().get(page);
+        assertEquals(HEIGHT + PREVIEW, a.height());
+        assertEquals(HEIGHT, graph.positions().get(ref(1)).height());
+        assertTrue(a.bottom() + GAP_Y <= b.y());
+        assertEquals((a.centerY() + b.centerY()) / 2, merged.centerY());
+        assertEquals(merged.centerY(), graph.positions().get(ref(1)).centerY());
+        assertEquals(top, graph.hit(a.centerX(), a.bottom() - 2));
+        assertNull(graph.hit(a.centerX(), a.bottom() + 2));
+        assertTrue(a.intersects(a.x(), a.bottom() - 2, a.right(), a.bottom() + 5));
+        assertFalse(a.intersects(a.x(), a.bottom() + 1, a.right(), a.bottom() + 5));
+        assertEquals(graph, compute(page, nodes, edges.reversed()));
+    }
+
+    @Test void multipleFlagsReserveAnExtraLineAndLongLinksAvoidTheInterveningPreview() {
+        var combined = new GraphQuery.Node(new Caption(ref(1), Kind.IMAGE, "旧色稿", 1, false, false),
+                true, true, true, true);
+        var nodes = Map.of(ref(0), node(ref(0), Kind.SCRIPT), ref(1), combined, ref(2), node(ref(2), Kind.PAGE));
+        var edges = List.of(edge(ref(0), ref(1)), edge(ref(1), ref(2)), edge(ref(0), ref(2)));
+        var graph = compute(ref(1), nodes, edges);
+        verify(graph, nodes.keySet(), edges);
+        var picture = graph.positions().get(ref(1));
+        assertEquals(HEIGHT + PREVIEW + EXTRA_LINE, picture.height());
+        var lane = graph.lanes().get(new Pair(ref(0), ref(2)));
+        assertNotNull(lane);
+        assertTrue(lane < picture.y() || lane > picture.bottom());
+        assertEquals(1, graph.lanes().size());
     }
 
     @Test void onlyVisibleVersionsAffectBoundsEvenWithAbsentCenterAndHiddenEndpoints() {

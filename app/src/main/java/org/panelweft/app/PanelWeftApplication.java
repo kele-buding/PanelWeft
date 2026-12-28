@@ -29,6 +29,7 @@ public final class PanelWeftApplication extends Application {
     private Path smokeRoot;
 
     @Override public void init() throws IOException {
+        org.panelweft.ui.Typography.initialize();
         if (getParameters().getRaw().contains("--smoke")) {
             smokeRoot = Files.createTempDirectory("panelweft-smoke-");
             runtime = new ProjectRuntime(smokeRoot, List.of());
@@ -41,7 +42,7 @@ public final class PanelWeftApplication extends Application {
         workbench = new FxWorkbench(runtime);
         runtime.onLeave(workbench::prepareLeave, workbench::refreshSession);
         EvidenceViews.install(runtime, workbench);
-        var scene = new Scene(workbench.root(), 1060, 700);
+        var scene = new Scene(workbench.root(), 1280, 800);
         var stylesheet = Objects.requireNonNull(getClass().getResource("workbench.css"));
         scene.getStylesheets().add(stylesheet.toExternalForm());
         window.setTitle("PanelWeft");

@@ -2,6 +2,9 @@ package org.panelweft.app;
 
 import java.util.*;
 import java.util.stream.Collectors;
+import javafx.geometry.Orientation;
+import javafx.geometry.Side;
+import javafx.scene.Node;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
@@ -11,20 +14,22 @@ final class ImpactTab extends EvidenceTab {
     private final TableView<Issue> table = new TableView<>();
     private final List<Issue> loaded = new ArrayList<>();
     private final ComboBox<String> filter = new ComboBox<>();
-    private final Label basis = StartViews.label("请选择一个原因", "subtitle");
-    private final ListView<String> paths = new ListView<>();
-    private final Label history = StartViews.label("", "muted");
+    private final Label totals = text("", "muted");
+    private final Label basis = text("选择一条记录查看影响", "tool-title");
+    private final Label summary = text("", "muted", "issue-summary");
+    private final ListView<Trace> paths = new ListView<>();
+    private final Label history = text("", "muted", "issue-history");
     private final TextField reason = new TextField();
     private final ComboBox<String> decision = new ComboBox<>();
-    private final Button more = button("更多成稿", () -> read(false));
-    private final Button nextPath = button("更多路径", () -> loadPaths(false));
-    private final Button submit = button("确认本项", this::decide);
-    private final Button recheck = button("重新核实", this::recheck);
-    private final Button trace = button("追溯成稿", () -> open(View.TRACE, selected().output()));
-    private final Button source = button("实际输入", () -> open(View.TRACE, selected().actual()));
-    private final HBox controls = new HBox(8, trace, source, button("高亮路径", () -> host.graph(selected().output(), selected())),
-            nextPath, recheck);
-    private final HBox choices = new HBox(8, decision, reason, submit);
+    private final Button more = flat("加载更多", Icon.MORE, () -> read(false));
+    private final Button nextPath = flat("更多路径", Icon.MORE, () -> loadPaths(false));
+    private final Button submit = Ui.button("确认本项", Icon.CHECK, this::decide);
+    private final Button recheck = flat("重新核实", Icon.REFRESH, this::recheck);
+    private final Button trace = flat("查看依赖", Icon.LOCATE, () -> open(View.TRACE, selected().output()));
+    private final Button source = flat("引用版本", Icon.FILE, () -> open(View.TRACE, selected().actual()));
+    private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
+    private final HBox controls = line(trace, source, highlight, nextPath, recheck);
+    private final HBox choices = line(decision, reason, submit);
     private final Map<UUID, String> notes = new HashMap<>();
     private final EvidencePages<Impact> list = new EvidencePages<>(this, more::setDisable);
     private final EvidencePages<Trace> pathPages = new EvidencePages<>(this, nextPath::setDisable);
@@ -36,22 +41,33 @@ final class ImpactTab extends EvidenceTab {
 
     ImpactTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
-        heading.setText("变更影响");
+        heading.setText(exact == null ? "待处理变更" : "复核记录");
+        heading.setMinWidth(0);
         filter.getItems().addAll("全部原因", "版本变化", "停用引用", "引用断点");
+        filter.setAccessibleText("按原因筛选影响");
+        filter.setPrefWidth(120);
         filter.getSelectionModel().selectFirst();
         filter.setOnAction(e -> display());
-        more.setDisable(true);
-        var bar = new FlowPane(8, 6, filter, button("刷新", this::refresh), more);
-        if (exact != null) bar.getChildren().add(button("全部在用待办", () -> open(View.IMPACT, null)));
-        root.setTop(new VBox(10, heading, bar));
-        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
-        table.getColumns().add(column("成稿", 150, i -> name(i.output())));
-        table.getColumns().add(column("类型", 106, i -> kind(i.kind())));
-        table.getColumns().add(column("实际输入  →  当前目标", 224, i -> name(i.actual())
-                + (i.kind() == IssueKind.CHANGED ? "  →  " + name(i.target()) : "")));
-        table.getColumns().add(column("位置", 124, i -> i.positions().stream()
-                .map(EvidenceViews::position).collect(Collectors.joining("、"))));
-        table.getColumns().add(column("状态", 100, i -> state(i.state())));
+        var bar = Ui.toolbar(heading, totals, Ui.spacer(), Icon.FILTER.node(), filter, more,
+                Ui.icon(Icon.REFRESH, "刷新清单", this::refresh));
+        if (exact != null) {
+            var all = flat("全部待处理", Icon.HISTORY, () -> open(View.IMPACT, null));
+            compact(820, all);
+            bar.getChildren().add(all);
+        }
+        compact(680, more);
+        root.setTop(bar);
+        table.getStyleClass().add("evidence-table");
+        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
+        table.getColumns().add(column("受影响资产", 210, 102, i -> asset(i.output()), i -> name(i.output())));
+        table.getColumns().add(column("原因", 138, 100, ImpactTab::cause, i -> kind(i.kind())));
+        var reference = column("引用版本与变更", 245, 105, this::reference, this::description);
+        var position = column("位置", 136, 76, i -> text(positions(i)), ImpactTab::positions);
+        reference.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(460));
+        position.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(570));
+        table.getColumns().add(reference);
+        table.getColumns().add(position);
+        table.getColumns().add(column("处理状态", 127, 84, ImpactTab::badge, i -> state(i.state())));
         table.setOnMouseClicked(e -> {
             if (e.getClickCount() == 2 && selected() != null) open(View.TRACE, selected().output());
         });
@@ -59,22 +75,133 @@ final class ImpactTab extends EvidenceTab {
             if (!displaying) show(next);
         });
         reason.setPromptText("填写本次复核的理由");
+        reason.setAccessibleText("复核理由");
+        reason.setMinWidth(70);
         HBox.setHgrow(reason, Priority.ALWAYS);
+        submit.getStyleClass().add("primary");
         paths.setId("issue-paths");
-        paths.setPlaceholder(new Label("没有可展开的传播路径"));
-        decision.setPromptText("选择决定");
-        decision.setPrefWidth(132);
-        choices.managedProperty().bind(choices.visibleProperty());
-        history.setWrapText(true);
-        var detail = new VBox(9, basis, paths, controls, history, choices);
-        detail.setPadding(new javafx.geometry.Insets(10, 0, 0, 0));
+        paths.getStyleClass().add("evidence-paths");
+        paths.setPlaceholder(text("没有可展开的传播路径", "muted"));
+        paths.setCellFactory(view -> new ListCell<>() {
+            @Override protected void updateItem(Trace trace, boolean empty) {
+                super.updateItem(trace, empty);
+                setText(null);
+                setGraphic(empty || trace == null ? null : fitRow(paths, pathRow(trace)));
+                setTooltip(empty || trace == null ? null : new Tooltip(path(trace, Direction.INPUTS)));
+            }
+        });
+        decision.setPromptText("选择处理方式");
+        decision.setAccessibleText("复核决定");
+        decision.setPrefWidth(160);
+        decision.setOnAction(event -> {
+            if (decision.getSelectionModel().getSelectedIndex() < 0) return;
+            pathStatus = switch (decision.getSelectionModel().getSelectedIndex()) {
+                case 0 -> "仅保留这次变更的引用版本，其他问题仍需分别处理";
+                case 1 -> "暂缓后，该项仍会出现在待处理变更中";
+                case 2 -> "标记为待更新，稍后手动修改资产";
+                default -> "标记为待更新，确认本项不会直接发起生成";
+            };
+            status();
+        });
+        history.setMaxWidth(Double.MAX_VALUE);
+        choices.getStyleClass().add("issue-review");
+        controls.setSpacing(4);
+        controls.setMinWidth(Region.USE_PREF_SIZE);
+        compact(950, trace, source, nextPath);
+        compact(710, recheck, highlight);
+        Ui.describe(submit, "确认本项");
+        compact(410, submit);
+        summary.visibleProperty().bind(position.visibleProperty().not().and(controls.visibleProperty()));
+        for (var node : List.of(controls, choices, history, nextPath, recheck, highlight, summary)) {
+            node.managedProperty().bind(node.visibleProperty());
+        }
+        var title = line(basis, Ui.spacer(), controls);
+        title.getStyleClass().add("evidence-detail-bar");
+        var details = new VBox(title, summary, paths, history, choices);
         VBox.setVgrow(paths, Priority.ALWAYS);
-        detail.setMinHeight(184);
-        var split = new SplitPane(table, detail);
-        split.setOrientation(javafx.geometry.Orientation.VERTICAL);
-        split.setDividerPositions(0.53);
+        details.setMinHeight(188);
+        table.setMinHeight(100);
+        var split = new SplitPane(table, details);
+        split.getStyleClass().add("evidence-split");
+        split.setOrientation(Orientation.VERTICAL);
+        split.setDividerPositions(.55);
         root.setCenter(split);
         show(null);
+    }
+
+    private static Label cause(Issue issue) {
+        var label = text(kind(issue.kind()), issue.kind() == IssueKind.CHANGED ? "issue-change" : "issue-danger");
+        label.setGraphic(switch (issue.kind()) {
+            case CHANGED -> Icon.HISTORY.node();
+            case DISABLED -> Icon.CLOSE.node();
+            case BROKEN -> Icon.WARNING.node();
+        });
+        return label;
+    }
+
+    private static String positions(Issue issue) {
+        return issue.positions().stream().map(EvidenceViews::position).collect(Collectors.joining("、"));
+    }
+
+    private String description(Issue issue) {
+        return switch (issue.kind()) {
+            case CHANGED -> name(issue.actual()) + "  已更新至  " + name(issue.target());
+            case DISABLED -> name(issue.actual()) + "  已停用";
+            case BROKEN -> name(issue.actual()) + "  无法读取";
+        };
+    }
+
+    private Node reference(Issue issue) {
+        var from = asset(issue.actual());
+        if (issue.target() == null) return from;
+        var target = labels.get(issue.target());
+        var after = text(target == null ? "缺失" : "V" + target.number(), "issue-change");
+        after.setMinWidth(Region.USE_PREF_SIZE);
+        return line(from, Icon.ARROW.node(14), after);
+    }
+
+    private static Label badge(Issue issue) {
+        var label = text(state(issue.state()), switch (issue.state()) {
+            case OPEN -> "issue-open";
+            case KEPT, RESOLVED -> "issue-done";
+            case DEFERRED -> "muted";
+            case TO_UPDATE -> "issue-change";
+        });
+        label.setGraphic(switch (issue.state()) {
+            case OPEN -> Icon.EYE.node();
+            case KEPT, RESOLVED -> Icon.CHECK.node();
+            case DEFERRED -> Icon.CLOCK.node();
+            case TO_UPDATE -> Icon.EDIT.node();
+        });
+        return label;
+    }
+
+    private HBox pathRow(Trace trace) {
+        var edges = trace.path();
+        var label = text(edges.size() == 1 ? "直接" : "间接", "edge-number");
+        if (edges.isEmpty()) return line(label, text("原件", "muted"));
+        var row = line(label, assetLink(edges.getFirst().output()));
+        if (edges.size() > 2) {
+            var inspect = Ui.describe(new Button(edges.size() + " 层引用", Icon.MORE.node()), "查看各层引用位置");
+            inspect.getStyleClass().add("flat");
+            inspect.setOnAction(e -> {
+                var menu = new ContextMenu();
+                for (var edge : edges) {
+                    var step = new MenuItem(EvidenceViews.position(edge.link().position()) + "  /  " + name(edge.link().input()),
+                            icon(edge.link().input()).node());
+                    step.setOnAction(event -> open(View.TRACE, edge.link().input()));
+                    menu.getItems().add(step);
+                }
+                menu.show(inspect, Side.BOTTOM, 0, 0);
+            });
+            row.getChildren().addAll(inspect, Icon.ARROW.node(), assetLink(edges.getLast().link().input()));
+        } else {
+            for (var edge : edges) {
+                var position = text(EvidenceViews.position(edge.link().position()), "edge-position");
+                row.getChildren().addAll(position, Icon.ARROW.node(14), assetLink(edge.link().input()));
+            }
+        }
+        return row;
     }
 
     static String state(IssueState state) {
@@ -108,7 +235,7 @@ final class ImpactTab extends EvidenceTab {
             show(null);
             loaded.clear();
             table.getItems().clear();
-            table.setPlaceholder(new Label("正在查询…"));
+            table.setPlaceholder(text("正在查询…", "muted"));
         }
         listStatus = "正在读取清单…";
         status();
@@ -123,7 +250,7 @@ final class ImpactTab extends EvidenceTab {
             return refs;
         }, (batch, names) -> {
             labels.putAll(names);
-            more.setText("更多成稿");
+            more.setText("加载更多");
             listStatus = "";
             batch.items().forEach(i -> loaded.addAll(i.causes()));
             display();
@@ -131,7 +258,7 @@ final class ImpactTab extends EvidenceTab {
         }, code -> {
             more.setText(list.stale() ? "重新加载清单" : "重试清单");
             listStatus = "清单读取失败。" + Feedback.describe(code);
-            table.setPlaceholder(new Label(listStatus));
+            table.setPlaceholder(text(listStatus, "issue-danger"));
             status();
         });
     }
@@ -140,10 +267,14 @@ final class ImpactTab extends EvidenceTab {
         int index = filter.getSelectionModel().getSelectedIndex();
         var items = loaded.stream().filter(i -> index == 0 || kind(i.kind()).equals(filter.getValue())).toList();
         var count = items.stream().map(Issue::output).distinct().count();
-        if (exact != null) host.title(this, name(exact) + " · 复核");
-        heading.setText((exact == null ? "在用待办" : name(exact) + "   ·   复核记录")
-                + "     " + count + " 份成稿  /  " + items.size() + " 个原因" + (list.more() ? "（已载入）" : ""));
-        table.setPlaceholder(new Label("当前范围内没有匹配的问题"));
+        if (exact != null) {
+            host.title(this, name(exact) + " · 复核");
+            heading.setText(name(exact));
+            heading.setGraphic(icon(exact).node());
+            heading.setTooltip(new Tooltip(name(exact) + "  ·  复核记录"));
+        }
+        totals.setText((list.more() ? "已加载 " : "") + count + " 份成稿  /  " + items.size() + " 个原因");
+        table.setPlaceholder(text("当前范围内没有匹配的问题", "muted"));
         // Replacing TableView items can emit transient null/first-item selections. Preserve a still
         // visible detail and its paths, including the user's in-progress decision and path cursor.
         var row = items.stream().filter(i -> i.id().equals(focused)).findFirst()
@@ -170,28 +301,42 @@ final class ImpactTab extends EvidenceTab {
         detail = issue;
         pathPages.clear();
         pathStatus = "";
-        controls.setDisable(issue == null);
+        controls.setVisible(issue != null);
         paths.getItems().clear();
         choices.setVisible(false);
+        history.setVisible(false);
         history.setText("");
         history.setTooltip(null);
         if (issue == null) {
-            basis.setText("请选择一个原因");
+            basis.setGraphic(null);
+            basis.setTooltip(null);
+            basis.setText("选择一条记录查看影响");
+            paths.setPlaceholder(text("未选择问题", "muted"));
             return;
         }
         focused = issue.id();
         reason.setText(notes.getOrDefault(focused, ""));
         var caption = labels.get(issue.output());
-        decision.getItems().setAll("保留实际用版", "暂缓处理", "手动改稿");
-        if (caption != null && caption.kind() == Kind.FRAME) decision.getItems().add("重新生成");
+        decision.getItems().setAll("保留实际用版", "暂缓处理", "标记手动改稿");
+        if (caption != null && caption.kind() == Kind.FRAME) decision.getItems().add("标记重新生成");
         decision.getSelectionModel().clearSelection();
         choices.setVisible(issue.kind() == IssueKind.CHANGED && issue.state() != IssueState.RESOLVED
                 && issue.state() != IssueState.KEPT);
         deliveryChanged(deliveryBusy());
-        basis.setText(name(issue.output()) + "   ·   " + kind(issue.kind()) + "   ·   修订 " + issue.revision());
-        history.setText(issue.history().isEmpty() ? "" : "最近处理   " + issue.history().getLast().reason());
-        history.setTooltip(new Tooltip(issue.history().stream().map(r -> r.time() + "   " + state(r.state())
-                + "   " + r.reason()).collect(Collectors.joining("\n"))));
+        highlight.setVisible(issue.state() != IssueState.RESOLVED);
+        recheck.setVisible(issue.state() != IssueState.RESOLVED);
+        basis.setText(name(issue.output()) + "   /   " + kind(issue.kind()));
+        basis.setGraphic(icon(issue.output()).node());
+        summary.setText(description(issue) + "  ·  " + positions(issue));
+        basis.setTooltip(new Tooltip(summary.getText() + "  /  修订 " + issue.revision()));
+        summary.setTooltip(new Tooltip(summary.getText()));
+        if (!issue.history().isEmpty()) {
+            history.setVisible(true);
+            history.setGraphic(Icon.HISTORY.node(14));
+            history.setText("最近记录    " + issue.history().getLast().reason());
+            history.setTooltip(new Tooltip(issue.history().stream().map(r -> r.time() + "   " + state(r.state())
+                    + "   " + r.reason()).collect(Collectors.joining("\n"))));
+        }
         loadPaths(true);
     }
 
@@ -200,6 +345,7 @@ final class ImpactTab extends EvidenceTab {
         if (issue == null) return;
         reset |= pathPages.stale();
         if (reset) paths.getItems().clear();
+        nextPath.setVisible(true);
         pathStatus = "正在读取传播路径…";
         paths.setPlaceholder(new Label(pathStatus));
         status();
@@ -208,13 +354,13 @@ final class ImpactTab extends EvidenceTab {
                     if (detail != issue) return;
                     labels.putAll(names);
                     nextPath.setText("更多路径");
-                    paths.setPlaceholder(new Label("没有可展开的传播路径"));
-                    for (var trace : batch.items()) paths.getItems().add(
-                            (trace.path().size() > 1 ? "间接    " : "直接    ") + path(trace, Direction.INPUTS));
+                    nextPath.setVisible(pathPages.more());
+                    paths.setPlaceholder(text("没有可展开的传播路径", "muted"));
+                    paths.getItems().addAll(batch.items());
                     pathStatus = switch (issue.kind()) {
                         case DISABLED -> "请重新启用来源或通过改稿解除引用，再重新核实";
                         case BROKEN -> "请恢复原件或修正错误引用，再重新核实";
-                        case CHANGED -> "决定仅适用于所选原因，保留旧版不会替换原有引用";
+                        case CHANGED -> "仅处理选中的变更，引用版本保持不变";
                     };
                     status();
                 }, code -> {

@@ -4,7 +4,7 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.function.*;
 import javafx.application.Platform;
-import javafx.beans.property.ReadOnlyStringWrapper;
+import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.beans.property.ReadOnlyBooleanWrapper;
 import javafx.beans.property.ReadOnlyBooleanProperty;
 import javafx.scene.Node;
@@ -20,7 +20,7 @@ abstract class EvidenceTab implements WorkspaceTab {
     final Session session;
     final Ref exact;
     final BorderPane root = new BorderPane();
-    final Label heading = StartViews.label("", "evidence-title");
+    final Label heading = StartViews.label("", "tool-title");
     final Label status = StartViews.label("", "muted");
     final Map<Ref, Caption> labels = new HashMap<>();
     private Location location;
@@ -44,7 +44,14 @@ abstract class EvidenceTab implements WorkspaceTab {
         retry.setOnAction(event -> delivery.retry());
         retry.setVisible(false);
         retry.managedProperty().bind(retry.visibleProperty());
-        root.setBottom(new HBox(12, status, progress, retry));
+        retry.setGraphic(Icon.REFRESH.node());
+        status.setMinWidth(0);
+        var help = new Tooltip();
+        help.textProperty().bind(status.textProperty());
+        status.setTooltip(help);
+        var footer = line(status, Ui.spacer(), progress, retry);
+        footer.getStyleClass().add("evidence-status");
+        root.setBottom(footer);
     }
 
     final Query query() { return new Query(session, UUID.randomUUID()); }
@@ -90,12 +97,107 @@ abstract class EvidenceTab implements WorkspaceTab {
         return button;
     }
 
-    static <T> TableColumn<T, String> column(String header, double width, Function<T, String> value) {
-        var column = new TableColumn<T, String>(header);
-        column.setPrefWidth(width);
-        column.setCellValueFactory(row -> new ReadOnlyStringWrapper(value.apply(row.getValue())));
-        column.setSortable(false);
-        return column;
+    static HBox line(Node... children) {
+        var row = Ui.row(8, children);
+        row.setMinWidth(0);
+        return row;
+    }
+
+    static Label text(String title, String... styles) {
+        var label = new Label(title);
+        label.setMinWidth(0);
+        label.getStyleClass().addAll(styles);
+        return label;
+    }
+
+    static Button flat(String title, Icon icon, Runnable run) {
+        var button = Ui.button(title, icon, run);
+        button.getStyleClass().add("flat");
+        return Ui.describe(button, title);
+    }
+
+    /** Preserve every command when the sidebars leave little horizontal room. */
+    final void compact(double threshold, ButtonBase... buttons) {
+        Consumer<Number> layout = width -> {
+            for (var button : buttons) {
+                button.setContentDisplay(width.doubleValue() < threshold
+                        ? ContentDisplay.GRAPHIC_ONLY : ContentDisplay.LEFT);
+            }
+        };
+        root.widthProperty().addListener((p, before, next) -> layout.accept(next));
+        layout.accept(root.getWidth());
+    }
+
+    /** Fit a virtualized row to the viewport, with room for cell insets and the scrollbar. */
+    static HBox fitRow(ListView<?> list, HBox row) {
+        row.setMinWidth(0);
+        row.prefWidthProperty().bind(list.widthProperty().subtract(40));
+        row.maxWidthProperty().bind(row.prefWidthProperty());
+        return row;
+    }
+
+    static String usage(Use use) {
+        return switch (use) {
+            case SOURCE -> "出处";
+            case SCRIPT -> "脚本";
+            case CHARACTER -> "角色";
+            case SCENE -> "场景";
+            case PROP -> "道具";
+            case REFERENCE_IMAGE -> "参考图";
+            case MATERIAL -> "素材";
+            case PANEL -> "格位";
+        };
+    }
+
+    final Icon icon(Ref ref) {
+        var info = labels.get(ref);
+        return info == null ? Icon.FILE : Icon.kind(info.kind());
+    }
+
+    final Label asset(Ref ref) {
+        var label = text(name(ref), "evidence-asset");
+        label.setGraphic(icon(ref).node());
+        label.setGraphicTextGap(8);
+        var info = labels.get(ref);
+        if (info == null || !info.active()) label.getStyleClass().add("issue-danger");
+        return label;
+    }
+
+    final Button assetLink(Ref ref) {
+        var link = flat(name(ref), icon(ref), () -> open(View.TRACE, ref));
+        link.getStyleClass().add("asset-link");
+        link.setMinWidth(0);
+        link.setDisable(!labels.containsKey(ref));
+        link.setTooltip(new Tooltip(name(ref) + "  ·  查看依赖"));
+        return link;
+    }
+
+    static <T> TableColumn<T, T> column(String title, double pref, double min,
+                                        Function<T, Node> render, Function<T, String> description) {
+        var col = new TableColumn<T, T>(title);
+        col.setMinWidth(min);
+        col.setPrefWidth(pref);
+        col.setCellValueFactory(value -> new ReadOnlyObjectWrapper<>(value.getValue()));
+        col.setCellFactory(ignored -> new TableCell<>() {
+            @Override protected void updateItem(T value, boolean empty) {
+                super.updateItem(value, empty);
+                setText(null);
+                if (empty || value == null) {
+                    setGraphic(null);
+                    setTooltip(null);
+                    setAccessibleText(null);
+                    return;
+                }
+                var label = description.apply(value);
+                setAccessibleText(label);
+                setTooltip(new Tooltip(label));
+                var cell = render.apply(value);
+                if (cell instanceof Region region) region.maxWidthProperty().bind(widthProperty().subtract(20));
+                setGraphic(cell);
+            }
+        });
+        col.setSortable(false);
+        return col;
     }
 
     final boolean deliveryBusy() { return delivery.busy(); }
@@ -114,6 +216,11 @@ abstract class EvidenceTab implements WorkspaceTab {
 
     private void phaseChanged(EvidenceDelivery.Phase phase) {
         boolean pending = deliveryBusy();
+        progress.setGraphic(switch (phase) {
+            case IDLE -> null;
+            case UNKNOWN, ACK_FAILED -> Icon.WARNING.node();
+            default -> Icon.CLOCK.node();
+        });
         progress.setText(switch (phase) {
             case IDLE -> "";
             case SUBMITTING -> "正在提交…";

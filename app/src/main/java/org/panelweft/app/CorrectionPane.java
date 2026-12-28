@@ -9,6 +9,8 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.util.StringConverter;
 import org.panelweft.api.*;
+import org.panelweft.ui.Icon;
+import org.panelweft.ui.Ui;
 
 import static org.panelweft.app.EvidenceTab.*;
 
@@ -30,51 +32,112 @@ final class CorrectionPane extends VBox {
     private boolean closed;
 
     CorrectionPane(TraceTab owner, Detail detail) {
-        super(8);
+        super(12);
         this.owner = owner;
         this.detail = detail;
         assetPages = new EvidencePages<>(owner, moreAssets::setDisable);
         versionPages = new EvidencePages<>(owner, moreVersions::setDisable);
         disableProperty().bind(owner.deliveryBusyProperty());
         getStyleClass().add("correction");
-        setPrefWidth(320);
-        links.setPrefHeight(142);
+        var title = Ui.label("更正引用记录", "tool-title");
+        title.setGraphic(Icon.EDIT.node());
+        var scope = Ui.label("只修改引用记录，保留成稿内容和原始登记。", "muted");
+        scope.setWrapText(true);
+
         links.getItems().setAll(detail.effective());
+        links.setPlaceholder(Ui.label("尚未登记引用", "muted"));
+        links.setPrefHeight(194);
+        links.setMinHeight(100);
         links.setCellFactory(list -> new ListCell<>() {
             @Override protected void updateItem(Link link, boolean empty) {
                 super.updateItem(link, empty);
-                setText(empty ? null : link.position() + " · " + owner.name(link.input()));
+                setText(null);
+                if (empty || link == null) {
+                    setGraphic(null);
+                    setTooltip(null);
+                    return;
+                }
+                var position = EvidenceViews.position(link.position());
+                var row = Ui.row(8, owner.asset(link.input()), Ui.spacer(), Ui.label(usage(link.use()), "muted"),
+                        Ui.label(position, "edge-position"));
+                setGraphic(fitRow(links, row));
+                setTooltip(new Tooltip(owner.name(link.input()) + "  /  " + usage(link.use()) + "  /  " + position));
             }
         });
+        var remove = flat("移除误记", Icon.TRASH,
+                () -> links.getItems().remove(links.getSelectionModel().getSelectedItem()));
+        remove.disableProperty().bind(links.getSelectionModel().selectedItemProperty().isNull());
+        var original = Ui.label("原登记 " + detail.original().size() + " 项", "muted");
+        var current = new VBox(8, Ui.row(8, Ui.label("拟生效的引用", "section"), original, Ui.spacer(), remove), links);
+        current.setMinWidth(0);
+        VBox.setVgrow(links, Priority.ALWAYS);
+
         var find = new TextField();
-        find.setPromptText("输入名称，回车检索");
+        find.setPromptText("输入资产名称");
+        find.setAccessibleText("搜索引用资产");
         find.setOnAction(e -> search(find.getText()));
+        HBox.setHgrow(find, Priority.ALWAYS);
+        find.setMinWidth(0);
         assets.setMaxWidth(Double.MAX_VALUE);
-        assets.setPromptText("选择实际输入");
+        assets.setPromptText("选择引用资产");
+        assets.setAccessibleText("引用资产");
         assets.setConverter(text(s -> s.name() + " · " + EvidenceViews.kind(s.kind())));
         assets.valueProperty().addListener((p, before, next) -> versions(true));
         versions.setMaxWidth(Double.MAX_VALUE);
-        versions.setPromptText("选择具体版号");
+        versions.setPromptText("选择确切的引用版本");
+        versions.setAccessibleText("引用版本");
         versions.setConverter(text(v -> "V" + v.versionNumber() + (v.current().equals(v.ref()) ? " · 当前" : "")));
         use.getItems().addAll(Use.CHARACTER, Use.SCENE, Use.PROP, Use.SOURCE, Use.SCRIPT, Use.REFERENCE_IMAGE, Use.MATERIAL);
-        use.setConverter(text(u -> switch (u) {
-            case SOURCE -> "出处"; case SCRIPT -> "脚本"; case CHARACTER -> "角色";
-            case SCENE -> "场景"; case PROP -> "道具"; case REFERENCE_IMAGE -> "参考图";
-            case MATERIAL -> "材料"; case PANEL -> "格位";
-        }));
+        use.setConverter(text(EvidenceTab::usage));
         use.setPromptText("用途");
+        use.setAccessibleText("引用用途");
+        use.setPrefWidth(112);
         position.setPromptText("引用位置");
-        hint.setWrapText(true);
-        var reason = new TextField();
-        reason.setPromptText("必填 · 核实原因");
-        getChildren().addAll(StartViews.label("核实引用   ·   不改变成稿", "tool-title"),
-                StartViews.label("原登记 " + detail.original().size() + " 条，以下为拟生效的完整列表", "muted"),
-                links, button("移除选中的误记", () -> links.getItems().remove(links.getSelectionModel().getSelectedItem())),
-                find, selector(assets, moreAssets, () -> assets(false)),
+        position.setAccessibleText("引用位置");
+        position.setMinWidth(0);
+        HBox.setHgrow(position, Priority.ALWAYS);
+        var add = Ui.button("加入列表", Icon.PLUS, this::add);
+        var form = new VBox(8, Ui.label("补录引用", "section"),
+                Ui.row(6, find, Ui.icon(Icon.SEARCH, "搜索资产", () -> search(find.getText()))),
+                selector(assets, moreAssets, () -> assets(false)),
                 selector(versions, moreVersions, () -> versions(false)),
-                new HBox(6, use, position), button("加入列表", this::add),
-                reason, new HBox(6, button("确认更正", () -> submit(reason.getText())), button("取消", this::finish)),
-                hint);
+                Ui.row(6, use, position), Ui.row(6, Ui.spacer(), add));
+        form.getStyleClass().add("correction-form");
+        form.setMinWidth(0);
+
+        var grid = new GridPane();
+        grid.getChildren().addAll(current, form);
+        grid.setVgap(12);
+        grid.setHgap(16);
+        GridPane.setVgrow(current, Priority.ALWAYS);
+        grid.widthProperty().addListener((p, before, after) -> {
+            boolean stack = after.doubleValue() < 690;
+            if ((grid.getColumnConstraints().size() == 1) == stack && !grid.getColumnConstraints().isEmpty()) return;
+            var left = new ColumnConstraints();
+            left.setPercentWidth(stack ? 100 : 54);
+            grid.getColumnConstraints().setAll(left);
+            if (!stack) {
+                var right = new ColumnConstraints();
+                right.setPercentWidth(46);
+                grid.getColumnConstraints().add(right);
+            }
+            GridPane.setConstraints(form, stack ? 0 : 1, stack ? 1 : 0);
+            GridPane.setVgrow(current, Priority.ALWAYS);
+        });
+        VBox.setVgrow(grid, Priority.ALWAYS);
+
+        hint.setWrapText(true);
+        hint.getStyleClass().add("muted");
+        var reason = new TextField();
+        reason.setPromptText("说明本次更正的依据");
+        reason.setAccessibleText("更正理由，必填");
+        var submit = Ui.button("确认更正", Icon.CHECK, () -> submit(reason.getText()));
+        submit.getStyleClass().add("primary");
+        var footer = Ui.row(8, hint, Ui.spacer(), button("取消", this::finish), submit);
+        getChildren().addAll(Ui.row(12, title, Ui.spacer(), Ui.label("引用修订 " + detail.linkRevision(), "muted")),
+                scope, grid, new Separator(), Ui.label("更正理由（必填）", "section"), reason, footer);
+        var originals = detail.effective().stream().map(Link::input).collect(Collectors.toSet());
+        if (!originals.isEmpty()) resolve(originals);
         search("");
     }
 
@@ -91,7 +154,7 @@ final class CorrectionPane extends VBox {
         more.setVisible(false);
         more.managedProperty().bind(more.visibleProperty());
         more.setOnAction(e -> next.run());
-        return new HBox(6, choices, more);
+        return Ui.row(6, choices, more);
     }
 
     private void search(String term) {
@@ -145,11 +208,15 @@ final class CorrectionPane extends VBox {
     }
 
     private void finish() {
+        dispose();
+        owner.finishCorrection();
+    }
+
+    void dispose() {
         closed = true;
         versionPages.clear();
         assetPages.clear();
         disableProperty().unbind();
-        owner.finishCorrection();
     }
 
     private void add() {
@@ -165,13 +232,18 @@ final class CorrectionPane extends VBox {
             return;
         }
         var input = selected.ref();
-        owner.runtime.display().captions(owner.query(), Set.of(input)).thenAcceptAsync(result -> {
+        links.getItems().add(new Link(input, use.getValue(), position.getText().strip(), null, null, null));
+        resolve(Set.of(input));
+        position.clear();
+        hint.setText("已加入列表，确认更正后生效");
+    }
+
+    private void resolve(Set<Ref> inputs) {
+        owner.runtime.display().captions(owner.query(), inputs).thenAcceptAsync(result -> {
             if (closed || !owner.alive() || result.status() != Status.OK) return;
             owner.labels.putAll(result.value());
             links.refresh();
         }, Platform::runLater);
-        links.getItems().add(new Link(input, use.getValue(), position.getText().strip(), null, null, null));
-        position.clear();
     }
 
     private void submit(String reason) {
