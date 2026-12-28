@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -15,6 +16,9 @@ import java.util.function.Supplier;
 import javafx.application.Platform;
 import org.panelweft.api.*;
 import org.panelweft.core.AssetOperations;
+import org.panelweft.core.PlanOperations;
+import org.panelweft.generation.api.GenerationPort;
+import org.panelweft.generation.spi.CandidateParticipant;
 import org.panelweft.core.ResourceOperations;
 import org.panelweft.core.StructureOperations;
 import org.panelweft.core.DraftOperations;
@@ -41,10 +45,17 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private final DraftService drafts;
     private final StructureService structures;
     private final OutputPlatform outputs;
+    private final CandidateService candidates;
+    private final PlanOperations plans;
+    private final GenerationPort generationPort;
+    private Supplier<CompletionStage<Result<Boolean>>> confirmDetach;
+    private volatile boolean generationReady;
     private final Path home;
     private final UiPreferences layout;
     private ProjectCatalog catalog;
     private volatile Context active;
+    private volatile CompletionStage<Void> scan = completedFuture(null);
+    CompletionStage<Void> scan() { return scan; }
     private Function<Session, CompletionStage<Result<Unit>>> leave;
     private Runnable refresh;
 
@@ -53,6 +64,24 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     }
 
     ProjectRuntime(Path home, List<Migration> generation) {
+        this(home, generation, null);
+    }
+
+    ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant) {
+        this(home, generation, participant, null);
+    }
+
+    ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant, GenerationPort port) {
+        this(home, generation, participant, port, null);
+    }
+
+    static ProjectRuntime assemble(Path home, GenerationModule module) {
+        return new ProjectRuntime(home, List.copyOf(module.migrations()),
+                Objects.requireNonNull(module.participant()), null, module);
+    }
+
+    private ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant,
+                           GenerationPort port, GenerationModule module) {
         this.home = home;
         this.layout = UiPreferences.read(home);
         var migrations = new ArrayList<>(CoreSchema.migrations());
@@ -63,10 +92,20 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         storage = new SqliteProjectStorage(migrations, CoreSchema::verifyExisting);
         resources = new ResourceOperations(storage, () -> Optional.ofNullable(active), events, OutputFiles::identity);
         writes = new WriteCoordinator(storage, this::session, events, resources);
+        candidates = new CandidateCoordinator(writes, participant);
+        plans = new PlanOperations(writes);
         assets = new AssetOperations(writes, resources);
         drafts = new DraftOperations(writes);
         structures = new StructureOperations(writes);
         outputs = new OutputPlatform(home, () -> Optional.ofNullable(active));
+        try {
+            generationPort = module == null ? port : Objects.requireNonNull(module.connect(
+                    new GenerationModule.Services(GenerationModule.transactions(storage), assets, assets, resources,
+                            candidates, plans, outputs, outputs.credentials(), events)));
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
     UiPreferences layout() { return layout; }
@@ -103,6 +142,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     StructureService structures() { return structures; }
     VersionService versions() { return assets; }
     DependencyService dependencies() { return assets; }
+    PlanOperations plans() { return plans; }
+    CandidateService candidates() { return candidates; }
+    Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
+    void confirmDetach(Supplier<CompletionStage<Result<Boolean>>> confirm) { confirmDetach = confirm; }
     PlatformService platform() { return outputs; }
     CompletionStage<Result<Path>> authorizeOutput(Session session, Path directory) {
         return outputs.authorizeDirectory(session, directory);
@@ -261,11 +304,13 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             try {
                 storage.migrate(id).toCompletableFuture().join();
                 storage.bind(id, next.id().value());
-                ProjectInfo verified = verifyAndRecover(next, path);
+                var suspects = new ArrayList<Ref>();
+                ProjectInfo verified = verifyAndRecover(next, path, suspects);
                 catalog.remember(verified.id(), path);
                 if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);
+                scan = resources.scan(next, suspects);
                 return ok(active);
             } catch (RuntimeException failure) {
                 storage.close(id).toCompletableFuture().join();
@@ -289,10 +334,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         outputs.forget(previous);
     }
 
-    private ProjectInfo verifyAndRecover(Session session, Path path) {
+    private ProjectInfo verifyAndRecover(Session session, Path path, List<Ref> suspects) {
         UUID id = session.project().value();
         var verified = storage.read(id, session.id().value(), () -> {
-            CoreSchema.verify();
+            suspects.addAll(CoreSchema.verify());
             return CoreSchema.info(path, true);
         }).toCompletableFuture().join();
         if (!verified.id().equals(session.project())) throw new IllegalStateException("Project mismatch");
@@ -313,7 +358,9 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }
         return whileIdle(() -> {
             storage.refresh(expected.project().value(), expected.id().value()).toCompletableFuture().join();
-            verifyAndRecover(expected, active.project().directory());
+            var suspects = new ArrayList<Ref>();
+            verifyAndRecover(expected, active.project().directory(), suspects);
+            scan = resources.scan(expected, suspects);
             return ok(Unit.DONE);
         }).whenComplete((result, error) -> changing.set(false));
     }
@@ -327,6 +374,29 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         return background(task).whenComplete((result, error) -> {
             outputs.resume();
             writes.resume();
+        });
+    }
+
+    private CompletionStage<Result<Unit>> quiesce(Session previous) {
+        if (previous == null || generationPort == null) return completedFuture(ok(Unit.DONE));
+        generationReady = false;
+        return generationPort.quiesce(previous, false).thenCompose(reply -> {
+            if (reply.status() != Status.FAILED || reply.problem().code() != Code.STATE_CONFLICT
+                    || confirmDetach == null) return completedFuture(reply);
+            // Consent only allows a remote unknown to remain open. B still has to prove local quiescence.
+            return completedFuture(previous).thenComposeAsync(s -> confirmDetach.get(), Platform::runLater)
+                    .thenCompose(answer -> answer.status() == Status.OK && answer.value()
+                            ? generationPort.quiesce(previous, true) : completedFuture(reply));
+        });
+    }
+
+    private <T> CompletionStage<Result<T>> resumeGeneration(Result<T> result) {
+        var scope = session();
+        if (generationPort == null || scope.isEmpty()) return completedFuture(result);
+        // Storage has already committed the handover. Leave offline tools usable if B cannot resume.
+        return completedFuture(scope.get()).thenCompose(generationPort::resume).handle((ready, error) -> {
+            generationReady = error == null && ready != null && ready.status() == Status.OK && session().equals(scope);
+            return result;
         });
     }
 
@@ -344,9 +414,15 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             CompletionStage<Result<Unit>> permission = previous == null || leave == null
                     ? completedFuture(ok(Unit.DONE))
                     : completedFuture(previous).thenComposeAsync(leave, Platform::runLater);
-            return permission.thenCompose(result -> result.status() == Status.OK
-                    ? whileIdle(() -> change.apply(check.value()))
-                    : completedFuture(new Result<T>(result.status(), null, result.problem())));
+            return permission.thenCompose(result -> {
+                if (result.status() != Status.OK) return completedFuture(new Result<T>(result.status(), null, result.problem()));
+                return completedFuture(previous).thenCompose(this::quiesce)
+                        .thenCompose(stopped -> stopped.status() == Status.OK
+                                ? whileIdle(() -> change.apply(check.value()))
+                                : completedFuture(new Result<T>(stopped.status(), null, stopped.problem())))
+                        .exceptionally(Results::storageFailure)
+                        .thenCompose(this::resumeGeneration);
+            });
         })
                 .exceptionally(Results::storageFailure)
                 .whenComplete((result, error) -> {

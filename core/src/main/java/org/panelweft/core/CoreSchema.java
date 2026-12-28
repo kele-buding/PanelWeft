@@ -69,7 +69,9 @@ public final class CoreSchema {
                 new Migration("core", 7, List.of(
                         "ALTER TABLE operation ADD COLUMN subject_id TEXT",
                         "CREATE INDEX binding_version ON op_binding(version_id)"
-                )));
+                )),
+                new Migration("core", 8, CandidateTransactions.schema()),
+                new Migration("core", 9, PlanSchema.statements()));
     }
 
     /** Called exclusively inside the create transaction, after the catalog enters ENTERING. */
@@ -113,16 +115,20 @@ public final class CoreSchema {
     }
 
     /** Validate the locked, migrated database under a read snapshot before admitting requests. */
-    public static void verify() {
-        AssetSchema.verify(false);
+    public static List<Ref> verify() {
+        var suspects = AssetSchema.verify(false);
         OperationRepository.verify();
         ResourceOperations.verify();
         StructureOperations.verify();
         DependencySchema.verify();
+        CandidateTransactions.verify();
+        PlanSchema.verify();
+        return List.copyOf(suspects);
     }
 
     /** Only run in a new, exclusive writer before publishing the session. */
     public static void recover(ProjectId project) {
+        PlanSchema.recover();
         OperationRepository.recover(project);
         DependencySchema.recover();
     }

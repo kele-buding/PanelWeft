@@ -71,7 +71,8 @@ final class AssetSchema {
     }
 
     // Run under the project lock, before admitting the first request in a new session.
-    static void verify(boolean legacy) {
+    static List<Ref> verify(boolean legacy) {
+        var suspect = new java.util.ArrayList<Ref>();
         rejectRows("""
                 SELECT 1 FROM asset a LEFT JOIN asset_history h
                   ON h.seq=(SELECT MAX(seq) FROM asset_history WHERE asset_id=a.id)
@@ -92,7 +93,7 @@ final class AssetSchema {
                 SELECT 1 FROM asset_version v LEFT JOIN (
                     SELECT h.after_id AS id,count(*) AS n FROM asset_history h
                       JOIN operation o ON h.op=o.seq WHERE o.action IN
-                        ('SAVE_ASSET','RESTORE_VERSION','SAVE_NOVEL','SAVE_SHOTS','IMPORT_IMAGE','SAVE_PAGE','REPLACE_SLOTS')
+                        ('SAVE_ASSET','RESTORE_VERSION','SAVE_NOVEL','SAVE_SHOTS','IMPORT_IMAGE','SAVE_PAGE','REPLACE_SLOTS','ADOPT')
                      GROUP BY h.after_id
                 ) creation ON v.id=creation.id WHERE creation.n IS NOT 1 LIMIT 1
                 """);
@@ -117,13 +118,21 @@ final class AssetSchema {
                     || !java.util.Set.of(Kind.CHARACTER, Kind.SCENE, Kind.PROP, Kind.SCRIPT).contains(kind))) {
                 throw new IllegalStateException("Invalid asset snapshot");
             }
-            var content = VersionContent.read(kind, exact, row.getString("content"), row.getString("resource"));
+            Content content;
+            try {
+                content = VersionContent.read(kind, exact, row.getString("content"), row.getString("resource"));
+            } catch (IllegalStateException unreadable) {
+                if (legacy || !VersionContent.localFailure(kind, row.getString("content"))) throw unreadable;
+                suspect.add(exact);
+                return true;
+            }
             if (content instanceof PageLayout layout
                     && !LinkRepository.panels(layout).equals(LinkRepository.links(exact, 0))) {
                 throw new IllegalStateException("Layout does not match archived panel references");
             }
             return true;
         });
+        return suspect;
     }
 
     private static void rejectRows(String check) {

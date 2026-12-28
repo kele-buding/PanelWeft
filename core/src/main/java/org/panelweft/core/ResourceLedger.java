@@ -200,7 +200,14 @@ final class ResourceLedger {
         ResourceId resource;
         PreparationId prep;
         boolean seen = true;
-        if (intent instanceof ImportImage item) {
+        if (intent instanceof Incoming item) {
+            resource = item.image();
+            prep = item.preparation();
+        } else if (intent instanceof Adoption item) {
+            resource = item.selected().image();
+            prep = null;
+            if (!candidateHeld(resource, item.selected().source().candidate())) return Code.STATE_CONFLICT;
+        } else if (intent instanceof ImportImage item) {
             resource = item.ready();
             prep = item.preparation();
             seen = item.formatSeen();
@@ -218,7 +225,8 @@ final class ResourceLedger {
         String token = prep == null ? null : prep.value().toString();
         sql().update("UPDATE operation SET resource_id=?,prep_id=? WHERE seq=?", id, token, seq);
         if (intent instanceof ImportImage && write.submitted() != null) return Code.INVALID_ARGUMENT;
-        Code error = authorize(write.session(), resource, prep, write.submitted(), true, seen);
+        Code error = intent instanceof Adoption ? null
+                : authorize(write.session(), resource, prep, write.submitted(), true, seen);
         if (error != null) return error;
         if (intent instanceof ImportImage item) {
             String batch = item.batch().toString();
@@ -232,6 +240,30 @@ final class ResourceLedger {
         sql().update("INSERT INTO resource_hold(resource_id,purpose,holder,op) VALUES(?,'PENDING',?,?)",
                 id, UUID.randomUUID().toString(), seq);
         return null;
+    }
+
+    static boolean candidateHeld(ResourceId image, CandidateId candidate) {
+        return !sql().query("""
+                SELECT 1 FROM resource_hold WHERE resource_id=? AND purpose='CANDIDATE' AND holder=?""",
+                row -> true, image.value().toString(), candidate.value().toString()).isEmpty();
+    }
+
+    static boolean occupyCandidate(long seq, Incoming item) {
+        return sql().update("""
+                INSERT INTO resource_hold(resource_id,purpose,holder)
+                SELECT p.resource_id,'CANDIDATE',? FROM preparation p
+                JOIN resource r ON r.id=p.resource_id
+                WHERE p.locked_op=? AND p.id=? AND p.resource_id=? AND p.state='HELD'
+                    AND r.retired=0 AND r.access='AVAILABLE'
+                ON CONFLICT DO NOTHING""", item.candidate().value().toString(), seq,
+                item.preparation().value().toString(), item.image().value().toString()) == 1;
+    }
+
+    static boolean handoffCandidate(ResourceId image, CandidateId candidate, Ref saved) {
+        return sql().update("""
+                DELETE FROM resource_hold WHERE resource_id=? AND purpose='CANDIDATE' AND holder=?
+                    AND EXISTS(SELECT 1 FROM asset_version WHERE id=? AND resource_id=resource_hold.resource_id)
+                """, image.value().toString(), candidate.value().toString(), LinkRepository.id(saved)) == 1;
     }
 
     static void finish(long seq, Status status) {
