@@ -107,7 +107,9 @@ final class PageOperations {
     CompletionStage<Result<ExportSnapshot>> freeze(Query query, PageRange range) {
         Session session = query.session();
         if (resources == null) return completedFuture(fail(Code.RESOURCE_UNREADABLE));
-        return writes.read(query, () -> select(session, range)).thenCompose(result -> {
+        var answer = new java.util.concurrent.CompletableFuture<Result<ExportSnapshot>>();
+        // Keep the ownership chain live if the consumer cancels before its lease is delivered.
+        writes.read(query, () -> select(session, range)).thenCompose(result -> {
             if (result.status() != Status.OK) return completedFuture(new Result<>(result.status(), null, result.problem()));
             var selection = result.value();
             var snapshot = selection.snapshot();
@@ -122,7 +124,13 @@ final class PageOperations {
                 if (held.status() != Status.OK) return completedFuture(Results.<ExportSnapshot>fail(held.problem().code()));
                 return verify(selection);
             });
+        }).whenComplete((result, error) -> {
+            if (error != null) answer.complete(Results.storageFailure(error));
+            else if (!answer.complete(result) && result.status() == Status.OK) {
+                resources.releaseExport(session, result.value().lease());
+            }
         });
+        return answer;
     }
 
     private CompletionStage<Result<ExportSnapshot>> verify(Selection selection) {
@@ -160,29 +168,40 @@ final class PageOperations {
         boolean sample = false;
         for (int number = first; number <= last; number++) {
             var asset = order.members().get(number - 1);
+            var pageLocation = "page[" + number + "]";
             var current = sql().query("""
                     SELECT a.current_id,v.content FROM asset a JOIN asset_version v ON v.id=a.current_id
-                    WHERE a.id=? AND a.kind='PAGE'
+                    WHERE a.id=? AND a.kind='PAGE' AND v.content_access='AVAILABLE'
                     """, row -> Map.entry(AssetRepository.ref(asset, row.getString(1)),
-                    VersionContent.layout(row.getString(2))), asset.value().toString()).getFirst();
+                    row.getString(2)), asset.value().toString()).stream().findFirst().orElse(null);
+            if (current == null) return located(Code.RESOURCE_UNREADABLE, pageLocation);
+            // The admission scan may still be running. Decode exact snapshots in this same read view.
+            PageLayout layout;
+            try {
+                layout = VersionContent.layout(current.getValue());
+            } catch (IllegalStateException unreadable) {
+                return located(Code.RESOURCE_UNREADABLE, pageLocation);
+            }
             var originals = new ArrayList<ResourceId>();
             var issues = new LinkedHashMap<UUID, Issue>();
             IssueRepository.unresolved(current.getKey()).forEach(i -> issues.put(i.id(), i));
-            for (var slot : current.getValue().slots()) {
+            for (var slot : layout.slots()) {
                 var ref = slot.frame();
-                String location = "page[" + number + "]." + slot.position();
-                var ids = sql().query("""
-                        SELECT v.resource_id FROM asset_version v JOIN asset a ON a.id=v.asset_id
-                        WHERE v.id=? AND a.id=? AND a.kind='FRAME' AND v.resource_id IS NOT NULL
-                        """, row -> new ResourceId(UUID.fromString(row.getString(1))),
-                        ref.version().value().toString(), ref.asset().value().toString());
-                if (ids.isEmpty()) return located(Code.RESOURCE_UNREADABLE, location);
-                originals.add(ids.getFirst());
-                locations.putIfAbsent(ids.getFirst(), location);
+                String location = pageLocation + "." + slot.position();
+                var frame = ContentCheck.read(ref);
+                if (frame == null || frame.kind() != Kind.FRAME || frame.previous() != Access.AVAILABLE
+                        || frame.resource() == null) return located(Code.RESOURCE_UNREADABLE, location);
+                try {
+                    var image = (ImageContent) VersionContent.read(Kind.FRAME, ref, frame.json(), frame.resource());
+                    originals.add(image.resource());
+                    locations.putIfAbsent(image.resource(), location);
+                } catch (IllegalStateException | IllegalArgumentException unreadable) {
+                    return located(Code.RESOURCE_UNREADABLE, location);
+                }
                 IssueRepository.unresolved(ref).forEach(i -> issues.put(i.id(), i));
             }
             sample |= !issues.isEmpty();
-            pages.add(new ExportPage(number, current.getKey(), current.getValue(), originals, List.copyOf(issues.values())));
+            pages.add(new ExportPage(number, current.getKey(), layout, originals, List.copyOf(issues.values())));
         }
         return ok(new Selection(new ExportSnapshot(UUID.randomUUID(), session, order.revision(), pages, sample),
                 AssetRepository.graphRevision(), locations));

@@ -30,6 +30,23 @@ final class VersionContent {
         }
     }
 
+    // Only a known-format, local decoding failure is recoverable. Unknown schemas and conflicting
+    // projections remain fatal to opening the project.
+    static boolean localFailure(Kind kind, String json) {
+        try {
+            var node = JSON.readTree(json);
+            if (node == null || !node.path("format").isInt() || node.path("format").asInt() != 1) return false;
+            return switch (kind) {
+                case NOVEL -> false;
+                case IMAGE, FRAME -> !node.hasNonNull("type");
+                case PAGE -> !node.has("type") && !node.has("content");
+                default -> !node.has("type") && !node.has("page");
+            };
+        } catch (JsonProcessingException invalid) {
+            return false;
+        }
+    }
+
     static Content read(Kind kind, Ref exact, String json, String resource) {
         return switch (kind) {
             case IMAGE, FRAME -> {

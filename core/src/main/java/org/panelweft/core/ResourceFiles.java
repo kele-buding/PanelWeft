@@ -173,7 +173,52 @@ final class ResourceFiles {
     }
 
     Image read(Stored stored, ReadImage request) throws IOException {
-        return decode(original(stored.info().id()), stored, request);
+        var path = original(stored.info().id());
+        var key = identity.identify(path, false);
+        var before = regular(path);
+        var image = decode(path, stored, request);
+        try {
+            var after = regular(path);
+            if (!key.equals(identity.identify(path, false)) || before.size() != after.size()
+                    || !before.lastModifiedTime().equals(after.lastModifiedTime())) {
+                throw new Failure(Code.RESOURCE_BUSY, "原件正在变化，请稍后核实");
+            }
+            return image;
+        } catch (IOException | RuntimeException changed) {
+            image.close();
+            throw changed;
+        }
+    }
+
+    // A second, independent read distinguishes actual damage from transient file and decoder errors.
+    Access verify(Stored expected) {
+        try (var ignored = read(expected, null)) {
+            return Access.AVAILABLE;
+        } catch (NoSuchFileException missing) {
+            return Access.MISSING;
+        } catch (AccessDeniedException denied) {
+            return Access.DENIED;
+        } catch (IOException failed) {
+            // Corruption needs evidence. A transient read error alone cannot change the durable state.
+            try {
+                var file = original(expected.info().id());
+                var key = identity.identify(file, false);
+                var before = regular(file);
+                if (before.size() > 128 * DecodeBudget.MIB) return Access.UNCHECKED;
+                var digest = sha();
+                try (var input = new java.security.DigestInputStream(Files.newInputStream(file, READ,
+                        NOFOLLOW_LINKS), digest)) {
+                    input.transferTo(OutputStream.nullOutputStream());
+                }
+                var after = regular(file);
+                if (!key.equals(identity.identify(file, false)) || before.size() != after.size()
+                        || !before.lastModifiedTime().equals(after.lastModifiedTime())) return Access.UNCHECKED;
+                if (!expected.digest().equals(HexFormat.of().formatHex(digest.digest()))) return Access.CORRUPT;
+            } catch (IOException transientFailure) {
+                return Access.UNCHECKED;
+            }
+            return Access.UNCHECKED;
+        }
     }
 
     private static MessageDigest sha() {
