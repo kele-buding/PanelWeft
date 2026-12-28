@@ -72,6 +72,7 @@ Windows 11 x86-64、JDK 25 运行（`--release 21` 编译）、Maven Wrapper 3.9
 - `.\mvnw.cmd -o -B -ntp -pl asset-editor -am test`：asset-editor 137 项全部通过（原 104 + 新增 33），失败/错误/跳过 0；上游 core-api/persistence/core/ui-common 及其测试通过。
 - `.\mvnw.cmd -o -B -ntp verify`：9 个模块全部 SUCCESS（结果见提交前记录）。
 - 以上均为控制器/状态机与模块替身的 headless 验证；真实 JavaFX 实窗、真实 Core SQLite 持久事务与 app 全量装配仍属待联调项（见下节与 `d3-d4-a.md`），不以此替代实窗验证。
+- 提交：`c9a908f`（feature/module-a，PR #18）；GitHub Actions [PR 检查](https://github.com/kele-buding/PanelWeft/actions/runs/52339742627) 中 `verify (ubuntu-latest)`、`verify (windows-latest)` 与 `notify` 均通过。28 条评审线程已逐项回复。
 
 ## 暂缓 / 待联调（未做，不虚报）
 
