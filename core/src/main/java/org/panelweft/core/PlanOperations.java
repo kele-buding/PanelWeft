@@ -89,6 +89,53 @@ public final class PlanOperations implements UpdatePlanService {
         });
     }
 
+    /**
+     * Workbench-only lookup. Resolve the edit base or generation shot in one project snapshot.
+     * A bound task may still be inspected after its inputs changed, never restarted by this lookup.
+     */
+    public CompletionStage<Result<Ref>> handoff(Query query, UUID plan, UUID id, Long revision,
+                                                Work work, TaskId task, Integer attempt) {
+        return writes.read(query, () -> {
+            var snapshot = PlanRepository.load(plan, null);
+            var step = snapshot == null ? null : snapshot.steps().get(id);
+            if (step == null || step.spec().work() != work || !Objects.equals(task, step.task())
+                    || !Objects.equals(attempt, step.attempt())) return fail(Code.STATE_CONFLICT);
+            if (revision != null && revision != snapshot.revision()) return fail(Code.STALE_QUERY);
+            boolean inspect = task != null;
+            if (inspect && work != Work.GENERATE) return fail(Code.STATE_CONFLICT);
+            if (!inspect) {
+                var live = StepTransitions.project(snapshot, null).get(id);
+                var state = live.step().state();
+                if (snapshot.invalid().containsKey(id) || state == StepState.WAITING || state == StepState.DONE
+                        || work == Work.GENERATE && state != StepState.READY
+                        || state == StepState.BLOCKED && live.block() != Block.SELF) return fail(Code.STATE_CONFLICT);
+            }
+            if (work != Work.GENERATE) return ok(step.spec().base());
+            return generationShot(snapshot, step.spec(), inspect);
+        });
+    }
+
+    private static Result<Ref> generationShot(Snapshot snapshot, StepSpec spec, boolean inspect) {
+        if (!AssetRepository.validInput(spec.base(), Kind.FRAME, inspect)) return fail(Code.ILLEGAL_REFERENCE);
+        // The frozen ordinal identifies the SOURCE position. Its Requirement chooses the actual version.
+        var links = LinkRepository.links(spec.base(), snapshot.links().get(spec.id()));
+        if (links.size() != spec.inputs().size()) return fail(Code.ILLEGAL_REFERENCE);
+        Ref shot = null;
+        for (int i = 0; i < links.size(); i++) {
+            var link = links.get(i);
+            var actual = snapshot.resolve(spec.inputs().get(i));
+            if (actual == null) return fail(Code.STATE_CONFLICT);
+            if (!link.input().asset().equals(actual.asset())) return fail(Code.ILLEGAL_REFERENCE);
+            if (link.use() == Use.SOURCE) {
+                if (shot != null || !AssetRepository.validInput(actual, Kind.SHOT, inspect)) {
+                    return fail(Code.ILLEGAL_REFERENCE);
+                }
+                shot = actual;
+            }
+        }
+        return shot == null ? fail(Code.ILLEGAL_REFERENCE) : ok(shot);
+    }
+
     /** Offer a user-confirmed local recovery only after checking the original journal and dependencies. */
     public CompletionStage<Result<Fact>> resumeReplacement(Query query, UUID plan, UUID id, long revision) {
         return writes.read(query, () -> {

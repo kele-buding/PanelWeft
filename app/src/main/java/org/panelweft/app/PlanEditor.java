@@ -195,15 +195,19 @@ final class PlanEditor {
         work.setDisable(work.getItems().size() == 1);
         work.valueProperty().addListener((p, oldValue, value) -> change(new StepSpec(step.id(), step.base(),
                 PlanTab.work(Work.GENERATE).equals(value) ? Work.GENERATE : Work.MANUAL, step.issues(), step.inputs())));
-        var graph = flat("查看影响路径", Icon.GRAPH, () -> owner.host.graph(step.base(), scopes.get(step.base()).getFirst()));
-        owner.compact(560, graph);
-        options.getChildren().add(line(owner.asset(step.base()), Ui.spacer(), work, graph));
+        options.getChildren().add(line(owner.asset(step.base()), Ui.spacer(), work));
         for (var issue : scopes.get(step.base())) {
             var reason = text(ImpactTab.kind(issue.kind()) + "    " + owner.name(issue.actual())
                     + (issue.target() == null ? "" : "  →  " + owner.name(issue.target()))
                     + "    ·    " + issue.positions().stream().map(EvidenceViews::position).collect(Collectors.joining("、")), "muted");
             reason.setWrapText(true);
-            options.getChildren().add(reason);
+            reason.setMaxWidth(Double.MAX_VALUE);
+            HBox.setHgrow(reason, Priority.ALWAYS);
+            var graph = Ui.icon(Icon.GRAPH, "查看影响路径 · " + reason.getText(),
+                    () -> owner.host.graph(issue.output(), issue));
+            graph.setMinWidth(Region.USE_PREF_SIZE);
+            graph.setId("plan-path-" + issue.id());
+            options.getChildren().add(line(graph, reason));
         }
         options.getChildren().add(new Separator());
         for (int i = 0; i < data.effective().size(); i++) {
@@ -236,6 +240,26 @@ final class PlanEditor {
             caption.setTooltip(new Tooltip(caption.getText()));
             options.getChildren().add(line(caption, pick));
         }
+    }
+
+    // Returning from the graph must not rebuild choices or silently issue a new preview.
+    void recheckPreview() {
+        var seen = draft;
+        if (seen == null || owner.deliveryBusy()) return;
+        confirm.setDisable(true);
+        reading.start(q -> owner.runtime.dependencies().impacts(new Window(q, 0, 1, null),
+                seen.selected().getFirst().base()), batch -> {
+            if (!active() || draft != seen) return;
+            if (batch.revision() == seen.revision()) confirm.setDisable(false);
+            else dropPreview(Code.STALE_QUERY);
+        }, code -> { if (active() && draft == seen) dropPreview(code); });
+    }
+
+    private void dropPreview(Code code) {
+        draft = null;
+        var selected = rows.getSelectionModel().getSelectedItem();
+        render(selected == null ? null : selected.id());
+        result.setText("预览依据已变化或无法核实，请重新预览。" + Feedback.describe(code));
     }
 
     private void preview() { preview(List.copyOf(choices.values())); }

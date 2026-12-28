@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javafx.application.Platform;
 import javafx.scene.Node;
@@ -468,11 +469,16 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> open(Location target) {
+        return open(target, null, () -> true);
+    }
+
+    // A plan tab also knows the revision on screen. Keep it through the last check before activation.
+    CompletionStage<Result<Unit>> open(Location target, Long revision, BooleanSupplier current) {
         long ticket = ++route;
         if (target.session() == null || !registered(target.view()) || target.session() != null
                 && !session.get().equals(Optional.of(target.session()))) return open(target, false, null);
-        return RouteChecks.check(runtime, target).thenComposeAsync(code -> {
-            if (ticket != route) return failure(Code.STALE_QUERY, "已切换到另一请求");
+        return RouteChecks.check(runtime, target, revision).thenComposeAsync(code -> {
+            if (ticket != route || !current.getAsBoolean()) return failure(Code.STALE_QUERY, "已切换到另一请求");
             if (code != null) return failure(code, Feedback.describe(code));
             return open(target, false, null);
         }, Platform::runLater);
@@ -669,6 +675,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         return closed || leaving || reconciling || !executing.isEmpty()
                 || tabs.getTabs().stream().anyMatch(tab -> !tab.isClosable());
     }
+
+    boolean acceptingWork() { return !busy() && !exiting; }
 
     @Override public CompletionStage<Result<Unit>> prepareLeave(Session expected) {
         if (!session.get().equals(Optional.of(expected))) {

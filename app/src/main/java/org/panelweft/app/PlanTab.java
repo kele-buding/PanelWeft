@@ -2,6 +2,7 @@ package org.panelweft.app;
 
 import java.util.*;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
@@ -9,6 +10,7 @@ import javafx.geometry.Orientation;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
+import org.panelweft.generation.api.TaskView;
 import org.panelweft.ui.*;
 
 /** PLAN owns only focus and an unconfirmed draft. Persisted steps always come from UpdatePlanService. */
@@ -32,6 +34,7 @@ final class PlanTab extends EvidenceTab {
     private UUID focus;
     private boolean visible;
     private long leaving;
+    private long routing;
 
     PlanTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
@@ -192,7 +195,7 @@ final class PlanTab extends EvidenceTab {
     }
 
     @Override void refresh() {
-        if (editor != null) return;
+        if (editor != null) { editor.recheckPreview(); return; }
         if (id == null) { list(true); return; }
         status.setText("正在核对计划…");
         read.start(q -> runtime.plans().get(q, id), item -> {
@@ -225,6 +228,7 @@ final class PlanTab extends EvidenceTab {
     }
 
     private void inspect(Step step) {
+        routing++;
         detail.invalidate();
         thumbnail.clear();
         inspector.getChildren().clear();
@@ -295,16 +299,11 @@ final class PlanTab extends EvidenceTab {
             return;
         }
         if (step.spec().work() == Work.MANUAL) { route(View.EDIT, step, step.spec().base()); return; }
-        detail.start(q -> runtime.queries().detail(q, step.spec().base()), data -> {
-            for (int i = 0; i < data.effective().size() && i < step.spec().inputs().size(); i++) {
-                if (data.effective().get(i).use() == Use.SOURCE) {
-                    var shot = resolve(step.spec().inputs().get(i));
-                    if (shot != null) route(View.GENERATE, step, shot);
-                    return;
-                }
-            }
-            failed(Code.ILLEGAL_REFERENCE);
-        }, this::failed);
+        var seen = plan;
+        detail.start(q -> runtime.plans().handoff(q, id, step.spec().id(), seen.revision(), Work.GENERATE, null, null),
+                shot -> {
+                    if (visible && plan == seen && step.spec().id().equals(focus)) route(View.GENERATE, step, shot);
+                }, this::failed);
     }
 
     private void route(View view, Step step, Ref ref) {
@@ -312,9 +311,13 @@ final class PlanTab extends EvidenceTab {
             status.setText((view == View.EDIT ? "编辑器" : "生成与候选工作区") + "尚未接入。计划已保留，未发起任务。");
             return;
         }
+        var seen = plan;
+        long token = ++routing;
+        BooleanSupplier current = () -> visible && alive() && routing == token && plan == seen
+                && step.spec().id().equals(focus);
         host.open(new Location(view, session, ref == null ? null : ref.asset(), ref, null, null,
-                null, null, step.task(), null, id, step.spec().id())).thenAccept(result -> {
-            if (alive() && result.status() != Status.OK) failed(result.problem().code());
+                null, null, step.task(), null, id, step.spec().id()), seen.revision(), current).thenAccept(result -> {
+            if (current.getAsBoolean() && result.status() != Status.OK) failed(result.problem().code());
         });
     }
 
@@ -399,32 +402,40 @@ final class PlanTab extends EvidenceTab {
         var service = runtime.generation().orElse(null);
         if (service == null) { status.setText("生成服务尚未接入，保留原任务，请勿重复生成。"); return; }
         var seen = plan;
-        detail.start(q -> service.reconcile(session, step.task(), step.attempt()), task -> {
-            if (plan != seen || !step.task().equals(task.task()) || step.attempt() != task.attempt()) {
-                failed(Code.STATE_CONFLICT);
-                return;
-            }
-            switch (task.state()) {
-                case SUCCEEDED -> {
-                    if (step.state() == StepState.AWAITING_ACCEPTANCE) status.setText("候选已就绪，请在原任务中核实后采纳。");
-                    else if (task.available() > 0) feedback(step, Fact.READY_TO_ACCEPT, "候选已就绪，请核对后采纳");
-                    else status.setText("任务已返回，仍需核实候选原件。");
-                }
-                case FAILED -> feedback(step, Fact.FAILED, "原任务已确认失败");
-                case CANCELLED -> feedback(step, Fact.CANCELLED, "原任务已取消");
-                case UNCERTAIN, RUNNING, QUEUED, CANCELLING -> {
-                    var call = task.state() == org.panelweft.generation.api.TaskState.UNCERTAIN
-                            ? runtime.plans().uncertain(session, id, focus, task.task(), task.attempt(), seen.revision())
-                            : runtime.plans().resumeTracking(session, id, focus, task.task(), task.attempt(), seen.revision());
-                    call.thenAcceptAsync(answer -> {
-                        if (alive() && visible) {
-                            if (answer.status() == Status.OK) refresh();
-                            else failed(answer.problem().code());
-                        }
-                    }, Platform::runLater);
-                }
-            }
+        detail.start(q -> runtime.plans().handoff(q, id, step.spec().id(), seen.revision(), Work.GENERATE,
+                step.task(), step.attempt()), shot -> {
+            if (!visible || plan != seen || !step.spec().id().equals(focus)) return;
+            detail.start(q -> service.reconcile(session, step.task(), step.attempt()),
+                    task -> reconciled(seen, step, shot, task), this::failed);
         }, this::failed);
+    }
+
+    private void reconciled(Plan seen, Step step, Ref shot, TaskView task) {
+        if (plan != seen || !step.spec().id().equals(focus) || !step.task().equals(task.task())
+                || !shot.equals(task.shot()) || step.attempt() != task.attempt()) {
+            failed(Code.STATE_CONFLICT);
+            return;
+        }
+        switch (task.state()) {
+            case SUCCEEDED -> {
+                if (step.state() == StepState.AWAITING_ACCEPTANCE) status.setText("候选已就绪，请在原任务中核实后采纳。");
+                else if (task.available() > 0) feedback(step, Fact.READY_TO_ACCEPT, "候选已就绪，请核对后采纳");
+                else status.setText("任务已返回，仍需核实候选原件。");
+            }
+            case FAILED -> feedback(step, Fact.FAILED, "原任务已确认失败");
+            case CANCELLED -> feedback(step, Fact.CANCELLED, "原任务已取消");
+            case UNCERTAIN, RUNNING, QUEUED, CANCELLING -> {
+                var call = task.state() == org.panelweft.generation.api.TaskState.UNCERTAIN
+                        ? runtime.plans().uncertain(session, id, focus, task.task(), task.attempt(), seen.revision())
+                        : runtime.plans().resumeTracking(session, id, focus, task.task(), task.attempt(), seen.revision());
+                call.thenAcceptAsync(answer -> {
+                    if (visible && alive() && plan == seen && step.spec().id().equals(focus)) {
+                        if (answer.status() == Status.OK) refresh();
+                        else failed(answer.problem().code());
+                    }
+                }, Platform::runLater);
+            }
+        }
     }
 
     private void feedback(Step step, Fact fact, String reason) {
@@ -481,7 +492,12 @@ final class PlanTab extends EvidenceTab {
                 });
     }
 
-    private void failed(Code code) { status.setText(Feedback.describe(code)); }
+    private void failed(Code code) {
+        status.setText(switch (code) {
+            case STATE_CONFLICT, STALE_QUERY -> "请刷新计划，核对步骤、原任务和输入版本后再继续。";
+            default -> Feedback.describe(code);
+        });
+    }
     @Override public boolean dirty() { return super.dirty() || editor != null; }
     @Override public CompletionStage<Result<Leave>> requestLeave() {
         if (deliveryBusy() || editor == null) return super.requestLeave();
@@ -501,6 +517,7 @@ final class PlanTab extends EvidenceTab {
         super.activate(target);
     }
     @Override public void deactivate() {
+        routing++;
         visible = false;
         detail.invalidate();
         thumbnail.clear();

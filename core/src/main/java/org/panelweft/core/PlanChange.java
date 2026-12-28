@@ -156,8 +156,8 @@ record PlanChange(Revision revision, Application mutation, Result<Receipt> rejec
         boolean replacement = false;
         var positions = new HashMap<Position, Ref>();
         for (int i = 0; i < old.size(); i++) {
-            var input = spec.inputs().get(i);
-            var expected = input.existing() == null ? plan.steps().get(input.predecessor()).result() : input.existing();
+            var expected = plan.resolve(spec.inputs().get(i));
+            if (expected == null) return false;
             var link = old.get(i);
             replacement |= !link.input().equals(expected);
             positions.put(new Position(link.use(), link.position()), expected);

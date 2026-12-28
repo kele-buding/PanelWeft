@@ -13,24 +13,22 @@ final class RouteChecks {
     private RouteChecks() {}
 
     static CompletionStage<Code> check(ProjectRuntime runtime, Location at) {
+        return check(runtime, at, null);
+    }
+
+    static CompletionStage<Code> check(ProjectRuntime runtime, Location at, Long revision) {
+        if (at.session() == null || !runtime.session().equals(Optional.of(at.session()))) {
+            return completedFuture(Code.SESSION_INVALID);
+        }
+        boolean generation = at.view() == View.GENERATE;
+        if ((at.view() == View.CANDIDATE) != (at.candidate() != null)
+                || generation && (at.exact() == null || at.task() != null || at.draft() != null
+                        || at.position() != null || at.linkPosition() != null || at.compareWith() != null)) {
+            return completedFuture(Code.INVALID_ARGUMENT);
+        }
         var query = new Query(at.session(), UUID.randomUUID());
         CompletionStage<Code> checks = completedFuture(null);
-        if (at.plan() != null) {
-            checks = runtime.plans().get(query, at.plan()).thenApply(result -> {
-                if (result.status() != Status.OK) return result.problem().code();
-                if (at.step() == null) return null;
-                var step = result.value().ordered().stream().filter(s -> s.spec().id().equals(at.step()))
-                        .findFirst().orElse(null);
-                if (step == null || at.task() != null && !at.task().equals(step.task())) return Code.STATE_CONFLICT;
-                if (at.view() == View.EDIT || at.view() == View.PAGE) {
-                    if (at.asset() == null || !at.asset().equals(step.spec().base().asset())
-                            || at.exact() != null && !at.exact().equals(step.spec().base())) return Code.STATE_CONFLICT;
-                }
-                return null;
-            });
-        }
-        if (at.task() != null) checks = checks.thenCompose(code -> {
-            if (code != null) return completedFuture(code);
+        if (at.task() != null && at.plan() == null) checks = checks.thenCompose(ignored -> {
             var port = runtime.generation();
             if (port.isEmpty()) return completedFuture(Code.PROVIDER_UNAVAILABLE);
             return port.get().status(query, at.task()).thenApply(reply -> {
@@ -38,7 +36,7 @@ final class RouteChecks {
                 return at.task().equals(reply.value().task()) ? null : Code.STATE_CONFLICT;
             });
         });
-        if (at.draft() != null) checks = checks.thenCompose(code -> code == null
+        if (at.draft() != null && at.plan() == null) checks = checks.thenCompose(code -> code == null
                 ? runtime.drafts().read(query, at.draft()).thenApply(draft -> draft.status() != Status.OK
                         ? draft.problem().code() : draft.value().isEmpty() ? Code.STATE_CONFLICT : null)
                 : completedFuture(code));
@@ -70,6 +68,79 @@ final class RouteChecks {
                 return null;
             }) : completedFuture(code));
         }
-        return checks.exceptionally(error -> Code.PERSISTENCE_ERROR);
+        if (at.plan() != null) checks = checks.thenCompose(code -> code == null
+                ? planned(runtime, query, at, revision) : completedFuture(code));
+        return checks.thenApply(code -> runtime.session().equals(Optional.of(at.session())) ? code : Code.SESSION_INVALID)
+                .exceptionally(error -> Code.PERSISTENCE_ERROR);
+    }
+
+    private static CompletionStage<Code> planned(ProjectRuntime runtime, Query query, Location at, Long revision) {
+        if (at.view() == View.PLAN && at.task() == null && at.draft() == null
+                && at.asset() == null && at.exact() == null) {
+            return runtime.plans().get(query, at.plan()).thenApply(result -> {
+                if (result.status() != Status.OK) return result.problem().code();
+                return at.step() == null || result.value().ordered().stream()
+                        .anyMatch(s -> s.spec().id().equals(at.step())) ? null : Code.STATE_CONFLICT;
+            });
+        }
+        if (at.step() == null || at.compareWith() != null) return completedFuture(Code.INVALID_ARGUMENT);
+        if (at.view() == View.TASK || at.view() == View.CANDIDATE) {
+            if (at.task() == null || at.asset() != null || at.exact() != null || at.draft() != null) {
+                return completedFuture(Code.INVALID_ARGUMENT);
+            }
+            return originalTask(runtime, query, at, revision);
+        }
+        var work = switch (at.view()) {
+            case EDIT -> Work.MANUAL;
+            case PAGE -> Work.REPLACE;
+            case GENERATE -> Work.GENERATE;
+            default -> null;
+        };
+        if (work == null || at.task() != null || at.exact() == null && at.asset() == null) {
+            return completedFuture(Code.INVALID_ARGUMENT);
+        }
+        if (at.draft() == null) return target(runtime, query, at, revision, work, null);
+        return runtime.drafts().read(query, at.draft()).thenCompose(read -> {
+            if (read.status() != Status.OK) return completedFuture(read.problem().code());
+            var base = read.value().map(d -> d.head().base());
+            if (base.isEmpty()) return completedFuture(Code.STATE_CONFLICT);
+            return target(runtime, query, at, revision, work, base.get());
+        });
+    }
+
+    private static CompletionStage<Code> target(ProjectRuntime runtime, Query query, Location at, Long revision,
+                                                Work work, Ref draftBase) {
+        return runtime.plans().handoff(query, at.plan(), at.step(), revision, work, null, null).thenApply(result -> {
+            if (result.status() != Status.OK) return result.problem().code();
+            var expected = result.value();
+            if (draftBase != null && !expected.equals(draftBase)) return Code.STATE_CONFLICT;
+            boolean matches = at.exact() != null ? expected.equals(at.exact()) : expected.asset().equals(at.asset());
+            return matches ? null : Code.STATE_CONFLICT;
+        });
+    }
+
+    private static CompletionStage<Code> originalTask(ProjectRuntime runtime, Query query, Location at, Long revision) {
+        // Check ownership before asking B about a task. Recheck the revision after the asynchronous status read.
+        return runtime.plans().get(query, at.plan()).thenCompose(result -> {
+            if (result.status() != Status.OK) return completedFuture(result.problem().code());
+            Plan plan = result.value();
+            if (revision != null && revision != plan.revision()) return completedFuture(Code.STALE_QUERY);
+            if (plan.ordered().stream().noneMatch(s -> s.spec().id().equals(at.step())
+                    && s.spec().work() == Work.GENERATE && at.task().equals(s.task()))) {
+                return completedFuture(Code.STATE_CONFLICT);
+            }
+            var port = runtime.generation();
+            if (port.isEmpty()) return completedFuture(Code.PROVIDER_UNAVAILABLE);
+            return port.get().status(query, at.task()).thenCompose(reply -> {
+                if (reply.status() != Status.OK) return completedFuture(reply.problem().code());
+                var task = reply.value();
+                if (!at.task().equals(task.task())) return completedFuture(Code.STATE_CONFLICT);
+                return runtime.plans().handoff(query, plan.id(), at.step(), plan.revision(), Work.GENERATE,
+                        task.task(), task.attempt()).thenApply(shot -> {
+                    if (shot.status() != Status.OK) return shot.problem().code();
+                    return shot.value().equals(task.shot()) ? null : Code.STATE_CONFLICT;
+                });
+            });
+        });
     }
 }

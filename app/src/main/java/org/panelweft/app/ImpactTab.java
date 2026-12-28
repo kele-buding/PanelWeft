@@ -45,11 +45,11 @@ final class ImpactTab extends EvidenceTab {
     private UUID focused;
     private final Label preflight = text("");
     private final Button verify = Ui.icon(Icon.PAGE, "核实导出资源", this::verifyExport);
+    private final ExportPreflight checks;
     private final Subscription notices;
     private final javafx.animation.PauseTransition reload =
             new javafx.animation.PauseTransition(javafx.util.Duration.millis(180));
     private boolean visible;
-    private boolean checking;
 
     ImpactTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
@@ -63,6 +63,8 @@ final class ImpactTab extends EvidenceTab {
         plan.setDisable(true);
         totals.setMinWidth(0);
         compact(700, plan);
+        checks = new ExportPreflight(runtime, session, javafx.application.Platform::runLater);
+        verify.setId("export-verify");
         preflight.setWrapText(true);
         preflight.setPadding(new javafx.geometry.Insets(4, 12, 4, 12));
         preflight.setId("export-preflight");
@@ -78,11 +80,13 @@ final class ImpactTab extends EvidenceTab {
         compact(680, more);
         root.setTop(new VBox(bar, preflight));
         reload.setOnFinished(e -> {
-            if (visible && alive() && !deliveryBusy() && !checking) refresh();
+            if (visible && alive() && !deliveryBusy() && !checks.pending()) refresh();
         });
-        notices = runtime.events().subscribe(Optional.of(session), Set.of(Topic.ISSUES_CHANGED),
+        notices = runtime.events().subscribe(Optional.of(session), ExportPreflight.CHANGES,
                 e -> javafx.application.Platform.runLater(() -> {
-                    if (visible && alive() && !checking && !deliveryBusy()) reload.playFromStart();
+                    if (!visible || !alive()) return;
+                    if (checks.changed(e)) stalePreflight();
+                    if (e.topic() == Topic.ISSUES_CHANGED && !checks.pending() && !deliveryBusy()) reload.playFromStart();
                 }));
         table.getStyleClass().add("evidence-table");
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
@@ -174,31 +178,40 @@ final class ImpactTab extends EvidenceTab {
 
     // This is a diagnostic only. A later export must freeze its own freshly confirmed selection.
     private void verifyExport() {
-        if (checking || deliveryBusy()) return;
-        checking = true;
+        if (!visible || !alive() || !host.acceptingWork() || checks.pending() || deliveryBusy()) return;
         verify.setDisable(true);
         preflight.getStyleClass().removeAll("issue-danger", "issue-done", "issue-change");
         preflight.setText("正在核实所有页面的导出原件…");
-        runtime.queries().freezeExport(query(), new PageRange(null, null)).thenCompose(reply -> {
-            if (reply.status() != Status.OK) return java.util.concurrent.CompletableFuture.completedFuture(reply);
-            return runtime.resources().releaseExport(session, reply.value().lease()).thenApply(release ->
-                    release.status() == Status.OK ? reply : new Result<ExportSnapshot>(release.status(), null, release.problem()));
-        }).whenCompleteAsync((reply, error) -> {
-            if (!alive()) return;
-            checking = false;
+        checks.start(reply -> {
+            if (!visible || !alive()) return;
             verify.setDisable(deliveryBusy());
-            if (error != null || reply.status() != Status.OK) {
-                preflight.getStyleClass().add("issue-danger");
-                var problem = error == null ? reply.problem() : Feedback.failed(Code.PERSISTENCE_ERROR).problem();
-                preflight.setText(exportFailure(problem));
+            if (reply.status() == Status.OK) {
+                var report = reply.value();
+                preflight.getStyleClass().add(report.sample() ? "issue-change" : "issue-done");
+                preflight.setText("已核实 " + report.pages() + " 页原件"
+                        + (report.sample() ? "，仍有待处理原因，仅可导出样稿。" : "。")
+                        + "本次未写入文件。正式导出时会重新核实。");
+            } else if (reply.problem().code() == Code.STALE_QUERY) {
+                stalePreflight();
             } else {
-                var sample = reply.value().sampleRequired();
-                preflight.getStyleClass().add(sample ? "issue-change" : "issue-done");
-                preflight.setText("已核实 " + reply.value().pages().size() + " 页原件"
-                        + (sample ? "，仍有待处理原因，仅可导出样稿。" : "。") + "本次未写入文件。");
+                preflight.getStyleClass().add("issue-danger");
+                preflight.setText(exportFailure(reply.problem()));
             }
-            if (visible && !deliveryBusy()) refresh();
-        }, javafx.application.Platform::runLater);
+            if (!deliveryBusy()) refresh();
+        });
+    }
+
+    private void stalePreflight() {
+        verify.setDisable(deliveryBusy());
+        preflight.getStyleClass().removeAll("issue-danger", "issue-done", "issue-change");
+        preflight.getStyleClass().add("issue-change");
+        preflight.setText("项目内容已变化，请重新核实导出资源。");
+    }
+
+    private void clearPreflight() {
+        checks.clear();
+        verify.setDisable(deliveryBusy());
+        preflight.setText("");
     }
 
     static String exportFailure(Problem problem) {
@@ -222,6 +235,7 @@ final class ImpactTab extends EvidenceTab {
     @Override public void deactivate() {
         visible = false;
         reload.stop();
+        clearPreflight();
     }
 
     private static Label cause(Issue issue) {
@@ -344,6 +358,7 @@ final class ImpactTab extends EvidenceTab {
             }
             return refs;
         }, (batch, names) -> {
+            if (checks.newerBatch(batch.revision())) stalePreflight();
             labels.putAll(names);
             more.setText("加载更多");
             listStatus = "";
@@ -492,7 +507,7 @@ final class ImpactTab extends EvidenceTab {
     }
 
     @Override void deliveryChanged(boolean busy) {
-        verify.setDisable(busy || checking);
+        verify.setDisable(busy || checks.pending());
         selectionChanged();
         submit.setDisable(busy || detail == null);
         recheck.setDisable(busy || detail == null || detail.state() == IssueState.RESOLVED);
@@ -500,7 +515,7 @@ final class ImpactTab extends EvidenceTab {
 
     @Override public void close() {
         notices.close();
-        reload.stop();
+        deactivate();
         list.clear();
         pathPages.clear();
         super.close();
@@ -517,9 +532,11 @@ final class ImpactTab extends EvidenceTab {
     @Override public boolean dirty() { return super.dirty() || !forms.isEmpty(); }
 
     @Override public java.util.concurrent.CompletionStage<Result<Leave>> requestLeave() {
-        if (deliveryBusy() || forms.isEmpty()) return super.requestLeave();
+        if (deliveryBusy()) return super.requestLeave();
+        clearPreflight();
         leaving = Map.copyOf(forms);
-        return FxWorkbench.success(Leave.DISCARD);
+        var choice = forms.isEmpty() ? Leave.CLEAN : Leave.DISCARD;
+        return checks.drained().thenApply(ignored -> org.panelweft.core.Results.ok(choice));
     }
 
     @Override public java.util.concurrent.CompletionStage<Result<Unit>> discardConfirmed() {
@@ -556,7 +573,7 @@ final class ImpactTab extends EvidenceTab {
 
     private void finished(Result<Receipt> result) {
         if (result.status() == Status.OK) {
-            if (!checking) preflight.setText("");
+            clearPreflight();
             host.thumbnails().invalidateCache();
             host.notifyUser("已核实所选原因", Optional.empty());
             refresh();

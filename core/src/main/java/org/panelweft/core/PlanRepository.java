@@ -134,6 +134,14 @@ final class PlanRepository {
     record Snapshot(UUID id, long revision, Map<UUID, Step> steps, Map<UUID, Block> blocks,
                     Map<UUID, String> invalid, Map<UUID, Long> resultOps, Map<UUID, Long> links,
                     Map<UUID, Ref> stale) {
+        // Navigation and formal writes must use the same exact version at each frozen position.
+        Ref resolve(Requirement input) {
+            if (input.existing() != null) return input.existing();
+            var previous = steps.get(input.predecessor());
+            return previous != null && previous.state() == StepState.DONE && resultOps.containsKey(input.predecessor())
+                    ? previous.result() : null;
+        }
+
         Plan view() {
             return new Plan(id, revision, StepTransitions.project(this, null).values().stream()
                     .map(Transition::step).toList());

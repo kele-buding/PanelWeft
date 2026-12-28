@@ -35,6 +35,7 @@ final class GraphTab extends EvidenceTab {
     Set<Edge> marked = Set.of();
     long queryNanos, layoutNanos;
     private Issue issue;
+    private boolean revealPath;
     UUID planId;
     private Subscription stepEvents;
 
@@ -60,6 +61,7 @@ final class GraphTab extends EvidenceTab {
         graph = runtime.graph();
         selected = exact;
         this.issue = issue;
+        revealPath = issue != null;
         direction.getItems().setAll("双向关系", "上游来源", "下游使用");
         direction.getSelectionModel().selectFirst();
         direction.setOnAction(event -> restart());
@@ -129,6 +131,7 @@ final class GraphTab extends EvidenceTab {
 
     void focus(Issue issue) {
         this.issue = issue;
+        revealPath = issue != null;
         selected = exact;
         if (issue != null) {
             expanded.clear();
@@ -219,6 +222,16 @@ final class GraphTab extends EvidenceTab {
                     if (fault != null || edges.status() != Status.OK) {
                         failed(fault == null ? edges.problem().code() : Code.INTERNAL);
                         return;
+                    }
+                    // Reveal the requested path once, even in a reused graph with a shallow depth.
+                    // Subsequent manual collapses and the existing node limit still take precedence.
+                    if (revealPath) {
+                        revealPath = false;
+                        if (!view.truncated() && !new HashSet<>(view.edges()).containsAll(edges.value())) {
+                            for (var edge : edges.value()) expanded.add(edge.output());
+                            refresh();
+                            return;
+                        }
                     }
                     arrange(ticket, view, edges.value());
                 }, Platform::runLater);

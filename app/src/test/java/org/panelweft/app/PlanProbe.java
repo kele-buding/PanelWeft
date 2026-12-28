@@ -215,6 +215,167 @@ public final class PlanProbe {
         pair("list");
     }
 
+    private void invalidGenerate() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var host = fx(() -> {
+            var workbench = new FxWorkbench(runtime);
+            workbench.register(List.of(), List.of(), List.of(new EvidenceViews(runtime, workbench), new TabProvider() {
+                @Override public Set<View> views() { return Set.of(View.GENERATE); }
+                @Override public WorkspaceTab create(Location target) {
+                    calls.incrementAndGet();
+                    throw new AssertionError("Invalid route reached the generation provider");
+                }
+            }));
+            new javafx.scene.Scene(workbench.root(), 1280, 800);
+            workbench.root().applyCss();
+            workbench.refreshSession();
+            return workbench;
+        });
+        try {
+            var step = flow.read().ordered().getFirst();
+            var at = EvidenceViews.plan(demo.session(), flow.plan, step.spec().id());
+            ok(fx(() -> host.open(at)));
+            var tabs = fx(() -> (TabPane) host.root().lookup(".tab-pane"));
+            var original = fx(() -> tabs.getSelectionModel().getSelectedItem());
+            var other = ok(runtime.queries().detail(query(), flow.keep)).effective().stream()
+                    .filter(link -> link.use() == Use.SOURCE).findFirst().orElseThrow().input();
+            check(!other.asset().equals(flow.shot.asset()), "Fixture needs a second valid shot");
+            var invalid = new Location(View.GENERATE, demo.session(), other.asset(), other, null, null,
+                    null, null, null, null, flow.plan, step.spec().id());
+            var rejected = fx(() -> host.open(invalid)).toCompletableFuture().get();
+            check(rejected.status() == Status.FAILED && rejected.problem().code() == Code.STATE_CONFLICT
+                    && calls.get() == 0 && fx(() -> tabs.getSelectionModel().getSelectedItem() == original
+                    && tabs.getTabs().size() == 1), "Generation route stole focus or created a tab");
+            ok(fx(() -> host.open(at)));
+            check(step.equals(flow.read().ordered().getFirst()), "Route changed the step");
+            System.out.println("Rejected another shot before provider creation, retained selected tab and step");
+        } finally { change(host::close); }
+    }
+
+    private String diagnostic() {
+        return ((Label) window.active().root.lookup("#export-preflight")).getText();
+    }
+
+    private void screen(int w, int h) throws Exception {
+        var stage = window.stage;
+        change(() -> {
+            stage.setWidth(w + stage.getWidth() - stage.getScene().getWidth());
+            stage.setHeight(h + stage.getHeight() - stage.getScene().getHeight());
+        });
+        Thread.sleep(400);
+        var actual = fx(() -> (int) stage.getScene().getWidth() + "x" + (int) stage.getScene().getHeight());
+        System.out.println("Requested " + w + "x" + h + ", actual " + actual);
+        if (actual.equals(w + "x" + h)) pair("issues-" + actual);
+    }
+
+    private List<Issue> causes(Ref output) {
+        return ok(runtime.dependencies().impacts(new Window(query(), 0, 40, null), output)).items().stream()
+                .flatMap(i -> i.causes().stream()).filter(i -> i.output().equals(output)).toList();
+    }
+
+    private void review() throws Exception {
+        window.open(EvidenceViews.at(View.IMPACT, demo.session(), null));
+        press("核实导出资源");
+        until(() -> diagnostic().contains("已核实 2 页原件") && !table().getItems().isEmpty());
+        change(() -> window.active().refresh());
+        until(() -> !table().getItems().isEmpty());
+        check(fx(() -> diagnostic().contains("正式导出时会重新核实")), "Refresh erased success");
+        pair("verified");
+
+        var page = ok(runtime.queries().detail(query(), demo.page()));
+        var edit = new Swap(demo.page(), page.linkRevision(), List.of(
+                new SlotChange(Position.TOP, demo.frame(), flow.keep),
+                new SlotChange(Position.BOTTOM, flow.keep, demo.frame())), List.of(), null, "对调画格");
+        var command = new Write(demo.session(), new OperationId(UUID.randomUUID()), null,
+                new DraftMark(new DraftId(UUID.randomUUID()), 0), null);
+        var saved = ok(runtime.commands().replaceSlots(command, edit));
+        ok(runtime.acknowledge(runtime.session(), saved.key(), Status.OK));
+        var output = saved.versions().getFirst().saved();
+        until(() -> diagnostic().contains("重新核实导出资源") && !diagnostic().contains("已核实")
+                && table().getItems().stream().anyMatch(i -> ((Issue) i).output().equals(output)));
+        pair("expired");
+        size(880, 640);
+        pair("expired-compact");
+        size(1280, 800);
+        press("核实导出资源");
+        until(() -> diagnostic().contains("已核实 2 页原件"));
+        window.open(EvidenceViews.at(View.TRACE, demo.session(), demo.frame()));
+        window.open(EvidenceViews.at(View.IMPACT, demo.session(), null));
+        check(fx(() -> diagnostic().isEmpty()), "Reactivation reused an old result");
+
+        var inputs = ok(runtime.queries().detail(query(), flow.shot)).effective();
+        var scene = inputs.stream().filter(l -> l.use() == Use.SCENE).findFirst().orElseThrow().input();
+        var script = inputs.stream().filter(l -> l.use() == Use.SCRIPT).findFirst().orElseThrow().input();
+        var before = ok(runtime.queries().detail(query(), script));
+        text(runtime, demo.session(), Kind.SCRIPT, script, "退潮前后 · 穿过旧邮局和北岸防波堤的夜班邮差与守灯人重逢的那一天",
+                "再次重逢。", before.effective().toArray(Link[]::new));
+        var usage = ok(runtime.dependencies().usage(query(), scene.asset()));
+        var plain = new Write(demo.session(), new OperationId(UUID.randomUUID()), null, null, null);
+        var disabled = ok(runtime.versions().setActive(plain, scene, true, false, usage.revision()));
+        ok(runtime.acknowledge(runtime.session(), disabled.key(), Status.OK));
+        var reasons = causes(demo.frame());
+        check(reasons.size() == 3 && reasons.stream().anyMatch(i -> i.kind() == IssueKind.DISABLED)
+                && reasons.stream().anyMatch(i -> i.kind() == IssueKind.CHANGED), "Three distinct causes");
+        var single = causes(output).stream().filter(i -> i.actual().equals(demo.role())).findFirst().orElseThrow();
+        var scope = new ArrayList<>(reasons);
+        scope.add(single);
+        change(() -> window.host.plan(scope));
+        until(() -> window.active() instanceof PlanTab && table() != null && table().getItems().size() == 2);
+        change(() -> {
+            pick("处理方式").getSelectionModel().selectLast();
+            pick("前置 左臂袖章").getSelectionModel().selectLast();
+            table().getSelectionModel().select(1);
+            pick("前置 BOTTOM").getSelectionModel().selectLast();
+        });
+        press("预览顺序");
+        until(() -> !button("确认创建").isDisabled());
+        var chosen = fx(() -> List.of(spec(0), spec(1)));
+        check(chosen.getFirst().issues().size() == 3 && chosen.getLast().issues().size() == 1
+                && chosen.getFirst().work() == Work.GENERATE && flow.role.equals(chosen.getFirst().inputs().getLast().existing())
+                && chosen.getFirst().id().equals(chosen.getLast().inputs().getLast().predecessor()), "Wrong draft");
+        var editor = fx(window::active);
+        screen(1440, 900);
+        screen(1920, 1080);
+        size(1280, 800);
+        pair("issues");
+        size(880, 640);
+        pair("compact");
+        size(1280, 800);
+        var paths = new HashSet<Set<Edge>>();
+        for (var issue : scope) {
+            int index = issue == single ? 1 : 0;
+            change(() -> {
+                table().getSelectionModel().select(index);
+                var path = (Button) editor.root.lookup("#plan-path-" + issue.id());
+                check(path.getAccessibleText().contains(ImpactTab.kind(issue.kind())), "Wrong graph control");
+                path.fire();
+            });
+            until(() -> window.active() instanceof GraphTab g && g.ready() && issue.output().equals(g.selected));
+            var graph = fx(() -> (GraphTab) window.active());
+            var expected = ok(runtime.graph().highlight(query(), issue.id(), issue.revision(), fx(() -> graph.scene.revision())));
+            check(!expected.isEmpty() && paths.add(expected) && fx(() -> graph.marked.equals(expected)
+                    && graph.scene.edges().containsAll(expected)), "Wrong or partial path for " + issue.actual());
+            if (issue.kind() == IssueKind.DISABLED) pair("path");
+            window.open(EvidenceViews.at(View.PLAN, demo.session(), null));
+            until(() -> !button("确认创建").isDisabled());
+            check(fx(() -> window.active() == editor && !button("确认创建").isDisabled()
+                    && chosen.equals(table().getItems()) && table().getSelectionModel().getSelectedIndex() == index),
+                    "Returning from graph lost selection, inputs or preview");
+        }
+        change(() -> ((Button) editor.root.lookup("#plan-path-" + single.id())).fire());
+        until(() -> window.active() instanceof GraphTab g && g.ready());
+        var restore = new Write(demo.session(), new OperationId(UUID.randomUUID()), null, null, null);
+        var restored = ok(runtime.versions().setActive(restore, scene, false, true,
+                ok(runtime.dependencies().usage(query(), scene.asset())).revision()));
+        ok(runtime.acknowledge(runtime.session(), restored.key(), Status.OK));
+        window.open(EvidenceViews.at(View.PLAN, demo.session(), null));
+        until(() -> button("确认创建").isDisabled() && editor.root.lookupAll(".label").stream()
+                .anyMatch(n -> n instanceof Label l && l.getText().contains("请重新预览")));
+        check(fx(() -> chosen.equals(table().getItems())), "Stale preview lost inputs");
+        check(ok(runtime.plans().list(new Window(query(), 0, 40, null))).items().isEmpty(), "Graph wrote a plan");
+        System.out.println("Verified diagnostic expiry, single and merged paths, retained inputs and preview");
+    }
+
     private void verifyAndExecute(Path project) throws Exception {
         var first = flow.read().ordered().getFirst().spec();
         var location = EvidenceViews.plan(demo.session(), flow.plan, first.id());
@@ -292,8 +453,13 @@ public final class PlanProbe {
             var probe = new PlanProbe(runtime, b, demo, Path.of(args[0]));
             try {
                 probe.size(1280, 800);
+                if (args.length == 2 && "--review".equals(args[1])) {
+                    probe.review();
+                    return;
+                }
                 probe.form();
                 probe.preview();
+                probe.invalidGenerate();
                 probe.size(1360, 768);
                 probe.verifyAndExecute(project);
             } finally { probe.window.close(); }
