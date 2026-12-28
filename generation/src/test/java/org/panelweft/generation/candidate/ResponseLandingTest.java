@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -56,6 +57,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.RemoteImageRecord;
 import org.panelweft.generation.store.TaskInputRecord;
 import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
@@ -276,6 +278,80 @@ class ResponseLandingTest {
         }
     }
 
+    @Test
+    void downloadFailureDoesNotRegenerateAndTheSameCandidateCanDownloadAgain() throws IOException {
+        try (var rig = new Rig("remote-retry", 1024 * 1024)) {
+            String url = "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1";
+            rig.addRemoteReference(url);
+            var fetcher = new FakeFetcher();
+            fetcher.enqueue(CandidateResults.failed(Code.PROVIDER_UNAVAILABLE, "expired URL"));
+            var download = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.service, CLOCK);
+
+            var first = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, first.status());
+            assertEquals(1, fetcher.calls.get());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+            assertEquals(0, rig.count("gen_call"));
+            RemoteImageRecord failed = rig.remote();
+            assertEquals(1, failed.fetchAttemptCount());
+            assertEquals("PROVIDER_UNAVAILABLE", failed.lastFetchError());
+            assertNull(failed.fetchedAt());
+            assertEquals(AttemptRecord.DeliveryState.FAILED_RETRYABLE,
+                    rig.attempt().deliveryState());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED,
+                    rig.attempt().remoteOutcome());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+
+            fetcher.enqueue(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            var second = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.OK, second.status());
+            assertEquals(2, fetcher.calls.get());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            RemoteImageRecord fetched = rig.remote();
+            assertEquals(2, fetched.fetchAttemptCount());
+            assertNull(fetched.lastFetchError());
+            assertNotNull(fetched.fetchedAt());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(0, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void budgetShortageAfterDownloadReusesBytesWithoutAnotherGet() throws IOException {
+        try (var rig = new Rig("remote-budget", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            rig.resources.enqueue(CandidateResults.failed(Code.RESOURCE_BUSY, "decode budget busy"));
+            var fetcher = new FakeFetcher();
+            fetcher.enqueue(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            var download = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.service, CLOCK);
+
+            var first = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, first.status());
+            assertEquals(Code.RESOURCE_BUSY, first.problem().code());
+            assertEquals(1, fetcher.calls.get());
+            assertEquals(CandidateRecord.State.TEMP_READY, rig.candidate().state());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertNotNull(rig.remote().fetchedAt());
+
+            var second = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.OK, second.status());
+            assertEquals(1, fetcher.calls.get());
+            assertEquals(2, rig.resources.prepareCalls.get());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(0, rig.count("gen_call"));
+        }
+    }
+
     private static byte[] png() throws IOException {
         BufferedImage image = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
@@ -365,6 +441,19 @@ class ResponseLandingTest {
                     () -> repository.findCandidate(session, candidateId)));
         }
 
+        void addRemoteReference(String url) {
+            await(support.write(session, () -> {
+                assertTrue(repository.insertRemoteImage(session, new RemoteImageRecord(
+                        candidateId, url, Media.PNG, 0, null, NOW, null)));
+                return CandidateResults.<Unit>ok(Unit.DONE);
+            }, result -> result.status() == Status.OK));
+        }
+
+        RemoteImageRecord remote() {
+            return await(support.read(session,
+                    () -> repository.findRemoteImage(session, candidateId)));
+        }
+
         int count(String table) {
             return await(support.read(session, () -> sql().query(
                     "SELECT count(*) FROM " + table, row -> row.getInt(1)).getFirst()));
@@ -425,6 +514,24 @@ class ResponseLandingTest {
         @Override
         public CompletionStage<Result<Unit>> releaseExport(Session session, UUID lease) {
             throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class FakeFetcher implements RemoteImageFetcher {
+        final AtomicInteger calls = new AtomicInteger();
+        private final Deque<Result<RawImage>> results = new ArrayDeque<>();
+
+        void enqueue(Result<RawImage> result) {
+            results.addLast(result);
+        }
+
+        @Override
+        public CompletionStage<Result<RawImage>> fetch(String sourceUrl, Media media) {
+            calls.incrementAndGet();
+            Result<RawImage> next = results.pollFirst();
+            return CompletableFuture.completedFuture(next != null ? next
+                    : CandidateResults.failed(Code.PROVIDER_UNAVAILABLE,
+                    "no fake download response"));
         }
     }
 }

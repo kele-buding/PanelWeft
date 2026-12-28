@@ -71,6 +71,7 @@
 - `wan2.7-image` 支持 1K/2K，不支持 4K；`wan2.7-image-pro` 仅在“无图片输入且非组图”的纯文生图场景支持 4K，其他场景最高 2K。具体 `size` 使用文字档位还是宽高像素值，由模型配置统一生成并经过能力配置校验，不能把两个模型的尺寸写法混用。
 - 千问 `response_format` 可选 `url`（默认）或 `b64_json`；`b64_json` 仅用于同步调用。万相文档的同步响应给出图片 URL。**首版统一请求 `url`**，由 B 自己的下载边界下载并保存原字节；`b64_json` 作为千问后续可选能力保留，不在首版自行切换。
 - 首版只发送确认快照中的最终文本、模型和已经确认的尺寸/张数。不把 `n>1`、`enable_sequential`、编辑框、自动改写、透明通道等官方能力直接暴露为可用功能。
+- 为保持已确认正文和费用可解释，首版显式发送千问 `prompt_extend=false`、万相 `thinking_mode=false`，不启用输入图片、组图或编辑；不发送独立画幅字段，要求模型尺寸时只使用明确的宽高像素值。
 
 ### 3.3 响应形态
 
@@ -101,7 +102,7 @@
 2. 真实 `BailianImageProvider` 只完成生成协议，不在适配器内把下载失败伪装成生成失败。生成成功后，B 先把受限的远程图片引用/候选身份持久化，再由下载器用 GET 取字节、核验长度和摘要、写 B 私有暂存区，再交给现有 `ResponseStore` 和 `Core ResourceService.prepare`。
 3. 下载失败（超时、连接失败、URL 过期、字节不完整）只允许重试**同一已保存引用的下载**，禁止重新 POST 生成接口、禁止以新 `OperationId` 重新确认来补图。URL 过期且没有完整原件时，任务/候选明确标记为可能无法恢复，不能悄悄发新请求。
 4. 若在生成成功后进程崩溃，原调用证据和受限下载引用必须已落库；重开只能核对本地证据并继续下载/准备，生成调用数保持 1。`b64_json` 是千问的后续可选协议，不改变上述边界；无论 URL 还是 b64，最终候选都必须经过 Core `prepare`。
-5. **待实现**：当前 B schema 没有单独持久化远程图片 URL 的字段；真实适配落地前要增加 B 自有 schema 迁移或受限引用表，并禁止把签名 URL 写日志/任务消息。当前 B-S1-04/B-S2-01 只覆盖模拟响应字节路径。
+5. **已实现的落点**：`generation` 迁移 2 新增 `gen_remote_image`（`candidate_id`、`source_url`、`media`、`fetch_attempt_count`、`last_fetch_error`、`created_at`、`fetched_at`）。生成成功时在调用证据和候选身份的同一事务写入受限引用；`RemoteImageDownloadService` 只对已保存引用执行 GET，失败只更新引用错误与 `FAILED_RETRYABLE`，不重新 POST；`JdkRemoteImageFetcher` 默认只接受阿里云 HTTPS 主机且不跟随重定向，字节下载后再交给 B-S2-01 的 `ResponseStore`/Core `prepare`。URL 不进入任务消息或日志。
 
 ## 6. 凭据、端点与本地验证
 
@@ -110,8 +111,8 @@
 - `CredentialGuard`：`status` 只转调 `CredentialStore.status`；`set` 只传临时副本，完成后清零；`remove` 成功和成功 `set` 会使该 endpoint 的旧能力结论失效；`use` 的回调结束（包括异常）后清零借出的 `char[]`。**密钥不进入 B 的任务快照、能力缓存、日志或异常消息。**
 - `EndpointCapabilityCache`：按 endpoint + `ServiceSetting` 精确匹配（含 revision、enabled、address/model）；字段或修订变化均不命中；换钥/删钥成功也会失效。
 - `ConnectionService.probe`：模拟端不访问真实传输/凭据；真实端先检查配置启用和凭据可用，再调用 `ProviderProbe`；失败不写能力成功结论。
-- 真实百炼探针尚未实现或授权。官方图像生成接口本身会触发生成请求/费用，**不得把它当作无内容探针**；无内容检查方式待核对官方鉴权/模型清单接口并由组长批准。在探针能力未经证实前，真实端 `readyForDispatch` 仍应拒绝自动发送，不以“未知=支持”放行。
-- 本地测试：`generation/src/test/java/org/panelweft/generation/provider/ProviderBoundaryTest.java` 已有 7 项，验证模拟不借凭据、缺凭据零 probe、revision/换钥缓存失效、未知能力拒绝、失败不写缓存、借出数组清零。
+- 真实百炼探针尚未实现或授权。官方图像生成接口本身会触发生成请求/费用，**不得把它当作无内容探针**；无内容检查方式待核对官方鉴权/模型清单接口并由组长批准。在探针能力未经证实前，真实端 `readyForDispatch` 仍应拒绝自动发送，不以“未知=支持”放行；`BailianImageProvider` 已实现但尚未注册到运行入口，不以本地适配器测试代替 T16。
+- 本地测试：`ProviderBoundaryTest` 7 项继续验证凭据边界；新增 `BailianImageProviderTest` 7 项、`JdkBailianTransportTest` 1 项、`JdkRemoteImageFetcherTest` 2 项、`ResponseLandingTest` 10 项、`PreviewSubmissionTest` 13 项，均在本地假传输/注入的回环 HTTP 服务器上运行，未发起真实百炼调用。
 
 ## 7. 参考图与多图参考的扩展方案
 
@@ -139,16 +140,16 @@
 
 ## 8. 未授权、未执行与待组长确认
 
-- 未使用真实 API Key，未向百炼发任何 HTTP 请求，未产生费用，未做系统 T16。
+- 未使用真实 API Key，未向百炼发任何 HTTP 请求，未产生费用，未做系统 T16。真实适配器代码、JDK 传输和下载路径已通过本地可控传输验证，这不等于真实账号/模型已联调。
 - 未验证账号/业务空间是否开通上述模型、实际价格、配额、速率、超时、内容审核、文件大小、错误码与网络可达性。
 - 未选择具体地域（北京/新加坡等）和业务空间 ID；未确认数据留存、日志和跨境要求。
-- 未实现真实无内容探针；未实现 URL 下载和远程引用持久化；未完成 B-S4-06 端点/凭据界面、B-S4-07 真实适配器、B-S3-01 联合 retain 与生成确认页。
+- 未实现真实无内容探针；`BailianImageProvider`、调用记录后的远程引用持久化和下载服务已实现，但尚未注册到 `ConnectionService`/app 工作线程，也未完成 B-S4-06 端点/凭据界面、B-S3-01 联合 retain 与生成确认页。
 - 真实调用前由组长提供：地域和业务空间、可用模型（含默认 `wan2.7-image`）、经轮换的通用 API Key（仅进入本机安全凭据存储）、允许的测试次数和费用上限、内容/数据授权及联调时间窗。B 不在仓库或会话中接收密钥。
 
 ## 9. B 对接口与后续任务的约束
 
 - 组长的 `PlatformService` 提供 `settings()` 与当前 revision；B 出队前必须重读并核对确认快照、enabled、endpoint（id/mode/address/model）、revision 与能力结论。
-- `Endpoint.address` 存业务空间专属 URL（含 `{WorkspaceId}`、地域）；`Endpoint.model` 只能取能力白名单中的三个首批模型。二者任一变化都使旧预览/能力结论失效。
+- `Endpoint.address` 存业务空间专属 URL（含 `{WorkspaceId}`、地域）；适配器接受业务空间根地址或完整同步端点路径，但要求 HTTPS 且主机属于 `aliyuncs.com`。`Endpoint.model` 只能取能力白名单中的三个首批模型。二者任一变化都使旧预览/能力结论失效。
 - `CredentialStore` 提供系统凭据状态/短借；B 不在回调中等待网络，不持久化密钥。换钥后需使旧能力/预览失效。
 - 真实适配器优先在本地受控 HTTP 传输上测试请求结构、鉴权头脱敏、错误分类和“成功响应 + 下载失败不重新生成”；真实网络调用只在明确授权窗口进行。
 - `R-B-01` 后续更新应附真实联调记录、调用计数、下载摘要/字节验证、费用字段是否返回以及失败分类；在此之前继续使用 Mock 测试证据，不写成真实适配已通过。

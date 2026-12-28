@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.panelweft.api.AssetEdit;
+import org.panelweft.api.CandidateId;
 import org.panelweft.api.Code;
 import org.panelweft.api.CredentialState;
 import org.panelweft.api.CredentialStore;
@@ -58,6 +59,7 @@ import org.panelweft.generation.provider.ProviderCallException;
 import org.panelweft.generation.provider.ProviderProbe;
 import org.panelweft.generation.provider.ProviderRequest;
 import org.panelweft.generation.provider.ProviderResult;
+import org.panelweft.generation.provider.RemoteImage;
 import org.panelweft.generation.provider.RawImage;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.CallRecord;
@@ -65,6 +67,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.RemoteImageRecord;
 import org.panelweft.generation.store.SendIntentRecord;
 import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
@@ -493,6 +496,49 @@ class PreviewSubmissionTest {
         }
     }
 
+    @Test
+    void remoteProviderSuccessPersistsReferenceWithoutMarkingCandidateAvailable() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-remote")) {
+            var provider = new RemoteSuccessProvider();
+            var coordinator = coordinator(rig, db, provider);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview,
+                    new OperationId(UUID.randomUUID()))).status());
+
+            var dispatched = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.OK, dispatched.status());
+            assertTrue(dispatched.value().images().isEmpty());
+            assertEquals(1, dispatched.value().remoteImages().size());
+            CandidateRecord candidate = db.candidate(taskId);
+            assertEquals(CandidateRecord.State.EXPECTED, candidate.state());
+            RemoteImageRecord remote = db.remote(candidate.candidateId());
+            assertNotNull(remote);
+            assertEquals("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/remote.png?Expires=1",
+                    remote.sourceUrl());
+            assertEquals(Media.PNG, remote.media());
+            assertEquals(0, remote.fetchAttemptCount());
+            assertNull(remote.fetchedAt());
+            assertEquals(TaskState.RUNNING, db.task(taskId).state());
+            assertEquals(0, db.task(taskId).availableCount());
+            AttemptRecord attempt = db.attempt(taskId);
+            assertEquals(AttemptRecord.Phase.RESPONSE_RECEIVED, attempt.phase());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, attempt.remoteOutcome());
+            assertEquals(AttemptRecord.DeliveryState.RETRIEVING, attempt.deliveryState());
+            assertEquals(1, db.count("gen_call"));
+            assertEquals(1, provider.calls.get());
+
+            var again = await(coordinator.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, again.status());
+            assertEquals(1, provider.calls.get());
+            assertEquals(1, db.count("gen_remote_image"));
+            assertEquals(1, db.count("gen_call"));
+        }
+    }
+
     private TaskCoordinator coordinator(Rig rig, Db db, ImageProviderAdapter provider) {
         GenerationRepository repository = new GenerationRepository();
         var sends = new SendIntentCoordinator(repository, db.support, rig.platform,
@@ -635,6 +681,11 @@ class PreviewSubmissionTest {
                     () -> repository.findCandidate(session, taskId, 1, 1)));
         }
 
+        RemoteImageRecord remote(CandidateId candidateId) {
+            return await(support.read(session,
+                    () -> repository.findRemoteImage(session, candidateId)));
+        }
+
         @Override
         public void close() {
             storage.close();
@@ -744,6 +795,28 @@ class PreviewSubmissionTest {
             calls.incrementAndGet();
             return CompletableFuture.failedFuture(new ProviderCallException(maybeAccepted,
                     Code.PROVIDER_UNAVAILABLE, 503, "TIMEOUT", "controlled provider failure"));
+        }
+    }
+
+    private static final class RemoteSuccessProvider implements ImageProviderAdapter {
+        final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public Mode mode() {
+            return Mode.MOCK;
+        }
+
+        @Override
+        public CompletionStage<ProviderResult> submit(ProviderRequest request,
+                                                      CredentialGuard credentials) {
+            calls.incrementAndGet();
+            return CompletableFuture.completedFuture(new ProviderResult(
+                    SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                    AttemptRecord.RemoteOutcome.SUCCEEDED, List.of(), "req-remote", null, 200,
+                    null, null, null, null, null, 1, null, null, "MOCK",
+                    List.of(new RemoteImage(
+                            "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/remote.png?Expires=1",
+                            Media.PNG))));
         }
     }
 
