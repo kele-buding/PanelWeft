@@ -6,9 +6,11 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 ## 工程启动
 
-使用 JDK 21，在根目录运行 `./mvnw clean verify`，再运行 `java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar`。Windows 使用 `.\mvnw.cmd clean verify`。
+使用 JDK 21，在根目录运行 `./mvnw clean verify`，再运行 `java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar`。Windows 使用 `.\mvnw.cmd clean verify`。
 
-当前可启动 JavaFX 工作台外壳。编辑、生成和输出服务仍待接入。模块边界、测试替身和 A/B 独立测试命令见[工程初始化说明](./docs/development/project-initialization.md)。
+在「项目」页输入名称、选择空目录完成创建，再从最近项目中打开。也可以直接打开包含 `panelweft.sqlite` 的目录。右下角「核对操作」按原操作号查询未交付结果。
+
+Core 已支持文本设定的首存、检索、精确读取和版本操作。编辑器、生成与输出界面待各模块接入。见 [D1～D2 接入与验证记录](./docs/development/d1-d2-core.md)和[工程初始化说明](./docs/development/project-initialization.md)。
 
 ### 三级验证
 

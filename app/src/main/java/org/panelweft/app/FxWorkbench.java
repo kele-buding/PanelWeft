@@ -2,9 +2,12 @@ package org.panelweft.app;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -18,19 +21,24 @@ import javafx.scene.control.CheckMenuItem;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
+import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import org.panelweft.api.Code;
 import org.panelweft.api.JobView;
+import org.panelweft.api.PendingOperation;
 import org.panelweft.api.Problem;
+import org.panelweft.api.Query;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
+import org.panelweft.api.TaskManager;
 import org.panelweft.api.Unit;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
@@ -44,10 +52,17 @@ import org.panelweft.ui.WorkspaceTab;
 
 /** One window. Registration, tab lifecycle and UI callbacks belong to the FX thread. */
 final class FxWorkbench implements Workbench, AutoCloseable {
+    private final ProjectRuntime runtime;
     private final Supplier<Optional<Session>> session;
+    private final LocalTaskManager tasks;
+    private final MenuButton jobs = new MenuButton("本地作业");
+    private final Map<UUID, MenuItem> jobItems = new HashMap<>();
+    private final PendingPanel pending;
+    private final Set<Tab> executing = new HashSet<>();
     private final ViewRegistry registry = new ViewRegistry();
     private final BorderPane root = new BorderPane();
     private final VBox tools = new VBox();
+    private final VBox navigation = new VBox(6);
     private final TabPane tabs = new TabPane();
     private final Label status = StartViews.label("未打开项目", "status");
     private final List<PaneHandle> handles = new ArrayList<>();
@@ -55,18 +70,32 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     private final MenuItem closeTab = new MenuItem("关闭标签页");
     private Location pendingFocus;
     private boolean closed;
+    private boolean leaving;
+    private boolean exiting;
+    private boolean reconciling;
 
-    FxWorkbench(Supplier<Optional<Session>> session) {
-        this.session = session;
+    FxWorkbench(ProjectRuntime runtime) {
+        this.runtime = runtime;
+        this.session = runtime::session;
+        tasks = new LocalTaskManager(session, Platform::runLater, this::showJob);
+        pending = new PendingPanel(runtime, this::hasEditor);
         root.setTop(menu());
         root.setCenter(tabs);
-        root.setBottom(status);
+        var refresh = new Button("核对操作");
+        refresh.setOnAction(event -> pending.refresh(this::reconcile, () -> status.setText("当前没有待核对的操作")));
+        jobs.setDisable(true);
+        HBox.setHgrow(status, Priority.ALWAYS);
+        var footer = new HBox(8, status, jobs, refresh);
+        footer.getStyleClass().add("footer");
+        root.setBottom(new VBox(pending, footer));
+        navigation.getStyleClass().add("navigation");
+        root.setLeft(new HBox(navigation, tools));
         tools.getStyleClass().add("tools");
         tabs.getSelectionModel().selectedItemProperty().addListener((property, previous, next) -> {
             if (closed) return;
             if (previous != null) page(previous).deactivate();
             releaseTools();
-            if (next != null) {
+            if (next != null && live(next)) {
                 var focus = pendingFocus == null ? page(next).location() : pendingFocus;
                 activate(page(next), focus);
             }
@@ -75,12 +104,70 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     Parent root() { return root; }
+    TaskManager tasks() { return tasks; }
+
+    private boolean hasEditor(PendingOperation operation) {
+        return tabs.getTabs().stream().map(tab -> page(tab).location()).anyMatch(location ->
+                operation.submitted() != null && operation.submitted().draft().equals(location.draft())
+                || operation.asset() != null && operation.asset().equals(location.asset()));
+    }
+
+    void refreshPending() {
+        if (!closed) pending.refresh();
+    }
+
+    // Only an explicit check may ask the coordinator to recover a local interrupted write.
+    private void reconcile(Session expected) {
+        if (busy() || exiting || !tasks.pauseIfIdle()) {
+            status.setText("请等待当前作业结束后再核对");
+            return;
+        }
+        reconciling = true;
+        root.setDisable(true);
+        status.setText("正在核实原操作及提交记录…");
+        runtime.reconcile(expected).whenCompleteAsync((result, error) -> {
+            reconciling = false;
+            if (closed) return;
+            root.setDisable(false);
+            if (!session.get().equals(Optional.of(expected))) return;
+            tasks.resume();
+            status.setText(error == null && result.status() == Status.OK
+                    ? "已重新读取操作记录，请核对结果" : "暂时无法核实，请保留输入并稍后核对");
+            refreshPending();
+        }, Platform::runLater);
+    }
+
+    void refreshSession() {
+        if (closed) return;
+        leaving = false;
+        root.setDisable(false);
+        tasks.resume();
+        jobs.getItems().clear();
+        jobItems.clear();
+        jobs.setDisable(true);
+        var active = session.get();
+        for (var tab : List.copyOf(tabs.getTabs())) {
+            var owner = page(tab).location().session();
+            if (owner != null && active.filter(owner::equals).isEmpty()) remove(tab);
+        }
+        active.ifPresent(owner -> tasks.jobs(new Query(owner, UUID.randomUUID()))
+                .thenAccept(result -> {
+                    if (result.status() == Status.OK) result.value().forEach(this::showJob);
+                }));
+        status.setText(active.isPresent() ? "项目已打开" : "未打开项目");
+        navigation();
+        updateCommands();
+        refreshPending();
+    }
 
     @Override public void register(List<NavigationContribution> entries, List<ToolPaneProvider> panes,
                                    List<TabProvider> providers) {
         registry.register(entries, panes, providers);
-        var navigation = new VBox(6);
-        navigation.getStyleClass().add("navigation");
+        navigation();
+    }
+
+    private void navigation() {
+        navigation.getChildren().clear();
         registry.entries().stream().filter(e -> e.visible(session.get())).forEach(entry -> {
             var button = new Button(entry.label());
             button.setMaxWidth(Double.MAX_VALUE);
@@ -90,12 +177,13 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         for (String label : List.of("资料", "改稿", "生成", "排版")) {
             navigation.getChildren().add(StartViews.unavailable(label));
         }
-        root.setLeft(new HBox(navigation, tools));
     }
 
     private MenuBar menu() {
         var project = new Menu("项目");
-        project.getItems().addAll(unavailable("新建项目"), unavailable("打开项目"), closeTab);
+        var home = new MenuItem("新建或打开项目");
+        home.setOnAction(event -> open(StartViews.HOME));
+        project.getItems().addAll(home, closeTab);
         closeTab.setDisable(true);
         closeTab.setAccelerator(KeyCombination.keyCombination("Shortcut+W"));
         closeTab.setOnAction(event -> requestClose(tabs.getSelectionModel().getSelectedItem()));
@@ -125,11 +213,19 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         item.setAccelerator(KeyCombination.keyCombination(accelerator));
         item.setOnAction(event -> {
             var tab = tabs.getSelectionModel().getSelectedItem();
-            if (tab == null || !page(tab).enabled().contains(action)) return;
-            item.setDisable(true);
-            page(tab).execute(action).whenCompleteAsync((result, error) -> {
-                if (closed || tab != tabs.getSelectionModel().getSelectedItem()) return;
-                if (error != null || result.status() != Status.OK) status.setText("操作未完成，已保留当前内容");
+            if (leaving || tab == null || !page(tab).enabled().contains(action) || !executing.add(tab)) return;
+            updateCommands();
+            CompletionStage<Result<Unit>> operation;
+            try {
+                operation = page(tab).execute(action);
+            } catch (RuntimeException error) {
+                operation = CompletableFuture.failedFuture(error);
+            }
+            operation.whenCompleteAsync((result, error) -> {
+                executing.remove(tab);
+                if (closed || tab != tabs.getSelectionModel().getSelectedItem() || !live(tab)) return;
+                if (error != null) status.setText(Feedback.describe(Code.INTERNAL));
+                else if (result.status() != Status.OK) status.setText(Feedback.describe(result.problem().code()));
                 updateCommands();
             }, Platform::runLater);
         });
@@ -138,8 +234,9 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     private void updateCommands() {
         var tab = tabs.getSelectionModel().getSelectedItem();
-        closeTab.setDisable(tab == null);
-        actions.forEach((action, item) -> item.setDisable(tab == null || !page(tab).enabled().contains(action)));
+        boolean busy = leaving || tab == null || executing.contains(tab) || !tab.isClosable();
+        closeTab.setDisable(busy);
+        actions.forEach((action, item) -> item.setDisable(busy || !page(tab).enabled().contains(action)));
     }
 
     private static WorkspaceTab page(Tab tab) {
@@ -147,15 +244,15 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> open(Location target) {
+        if (leaving) return failure(Code.STATE_CONFLICT, "正在切换项目");
         if (closed || (target.session() != null && !session.get().equals(Optional.of(target.session())))) {
             return failure(Code.SESSION_INVALID, "项目会话已失效");
         }
         var provider = registry.provider(target.view());
         if (provider == null) return failure(Code.STATE_CONFLICT, "该视图尚未接入");
-        var key = ViewRegistry.identity(target);
         for (var tab : tabs.getTabs()) {
             var existing = page(tab);
-            if (ViewRegistry.identity(existing.location()).equals(key)) {
+            if (ViewRegistry.sameTab(existing.location(), target)) {
                 if (tab == tabs.getSelectionModel().getSelectedItem()) {
                     existing.activate(target);
                     updateCommands();
@@ -211,35 +308,75 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         handles.clear();
     }
 
-    // Initial routes are read-only. Leave dirty tabs in place until project services are wired.
-    private void requestClose(Tab tab) {
-        if (tab == null || !tab.isClosable()) return;
-        tab.setClosable(false);
-        var content = page(tab);
-        content.requestLeave().whenCompleteAsync((result, error) -> {
-            if (closed || !tabs.getTabs().contains(tab)) return;
-            tab.setClosable(true);
-            var expected = content.location().session();
-            if (expected != null && session.get().filter(expected::equals).isEmpty()) return;
-            if (error == null && result.status() == Status.OK && result.value() == Leave.CLEAN
-                    && !content.dirty()) {
-                tabs.getTabs().remove(tab);
-                content.close();
-            } else {
-                status.setText("当前页面暂时无法关闭");
-            }
-        }, Platform::runLater);
+    private boolean live(Tab tab) {
+        var owner = page(tab).location().session();
+        return !closed && tabs.getTabs().contains(tab) && (owner == null || session.get().filter(owner::equals).isPresent());
     }
 
-    boolean allClean() {
-        return tabs.getTabs().stream().noneMatch(tab -> page(tab).dirty());
+    private CompletionStage<Boolean> ready(List<Tab> selected) {
+        var pages = selected.stream().map(FxWorkbench::page).toList();
+        var checks = new LeaveChecks(Platform::runLater,
+                () -> !closed && selected.stream().allMatch(this::live),
+                page -> confirm("放弃编辑", "确定放弃此标签页尚未保存的修改？"));
+        return checks.prepare(pages);
+    }
+
+    private void remove(Tab tab) {
+        tabs.getTabs().remove(tab);
+        page(tab).close();
+    }
+
+    private void requestClose(Tab tab) {
+        if (leaving || tab == null || !tab.isClosable() || executing.contains(tab)) return;
+        tab.setClosable(false);
+        updateCommands();
+        ready(List.of(tab)).thenAccept(allowed -> {
+            if (!live(tab)) return;
+            tab.setClosable(true);
+            if (allowed) remove(tab);
+            else status.setText("请先核对当前页的编辑与保存结果");
+            updateCommands();
+        });
+    }
+
+    CompletionStage<Boolean> prepareExit() {
+        if (busy() || exiting) return CompletableFuture.completedFuture(false);
+        exiting = true;
+        var active = session.get();
+        CompletionStage<Boolean> closing = active.isPresent()
+                ? runtime.projects().close(active.get()).thenApply(result -> result.status() == Status.OK)
+                : ready(List.copyOf(tabs.getTabs())).thenApply(allowed ->
+                        allowed && !busy() && session.get().isEmpty() && tasks.pauseIfIdle());
+        return closing.whenCompleteAsync((result, error) -> exiting = false, Platform::runLater);
+    }
+
+    private boolean busy() {
+        return closed || leaving || reconciling || !executing.isEmpty()
+                || tabs.getTabs().stream().anyMatch(tab -> !tab.isClosable());
     }
 
     @Override public CompletionStage<Result<Unit>> prepareLeave(Session expected) {
         if (!session.get().equals(Optional.of(expected))) {
             return failure(Code.SESSION_INVALID, "没有对应的项目会话");
         }
-        return failure(Code.STATE_CONFLICT, "项目交接服务尚未接入");
+        if (busy()) return failure(Code.STATE_CONFLICT, "请等待当前操作结束");
+        leaving = true;
+        updateCommands();
+        var selected = tabs.getTabs().stream()
+                .filter(tab -> exiting || expected.equals(page(tab).location().session())).toList();
+        return ready(selected).thenCompose(allowed -> {
+            if (!allowed) return CompletableFuture.completedFuture(false);
+            return runtime.projects().pending(Optional.of(expected)).thenApply(LeaveChecks::settled);
+        }).handleAsync((allowed, error) -> {
+            if (error != null || !allowed || !session.get().equals(Optional.of(expected)) || closed
+                    || selected.stream().anyMatch(tab -> !live(tab) || page(tab).dirty()) || !tasks.pauseIfIdle()) {
+                leaving = false;
+                updateCommands();
+                return Feedback.<Unit>failed(Code.STATE_CONFLICT);
+            }
+            root.setDisable(true);
+            return new Result<>(Status.OK, Unit.DONE, null);
+        }, Platform::runLater);
     }
 
     @Override public CompletionStage<Result<Boolean>> confirm(String title, String prompt) {
@@ -255,12 +392,35 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     @Override public void notifyUser(String message, Optional<Problem> reason) {
-        status.setText(message + reason.map(p -> " · " + p.code()).orElse(""));
+        if (!closed) status.setText(reason.map(p -> Feedback.describe(p.code()) + " · " + p.diagnostic()).orElse(message));
     }
 
     @Override public void showJob(JobView job) {
         if (!closed && session.get().filter(job.session()::equals).isPresent()) {
-            status.setText(job.label() + " · " + job.progress().stage());
+            var item = jobItems.computeIfAbsent(job.job(), id -> {
+                var button = new MenuItem();
+                button.setOnAction(event -> tasks.cancel(job.session(), id));
+                jobs.getItems().add(button);
+                return button;
+            });
+            jobs.setDisable(false);
+            var progress = job.progress();
+            String detail = switch (job.state()) {
+                case QUEUED, RUNNING -> progress.stage() + (progress.total() == null ? ""
+                        : " " + progress.completed() + "/" + progress.total());
+                case CANCELLING -> "正在取消";
+                case CANCELLED -> "已取消";
+                case COMPLETED -> "已完成";
+                case FAILED -> job.message() == null ? "未完成，请核对" : job.message();
+            };
+            boolean cancel = job.cancellable() && switch (job.state()) {
+                case QUEUED, RUNNING -> true;
+                default -> false;
+            };
+            String text = job.label() + " · " + job.job().toString().substring(0, 8) + " · " + detail;
+            item.setDisable(!cancel);
+            item.setText(text + (cancel ? "　取消" : ""));
+            status.setText(text);
         }
     }
 
@@ -277,6 +437,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        pending.clear();
+        tasks.close();
         var selected = tabs.getSelectionModel().getSelectedItem();
         if (selected != null) page(selected).deactivate();
         releaseTools();

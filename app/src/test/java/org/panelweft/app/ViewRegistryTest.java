@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** The same registrations used by the graphical launcher, without starting JavaFX in CI. */
 class ViewRegistryTest {
     private final ViewRegistry registry = new ViewRegistry();
-    private final StartViews pages = new StartViews();
+    private final StartViews pages = new StartViews(null, null);
     private final StartViews.Tools tools = new StartViews.Tools();
 
     @Test void installsNavigationAndProvidersInOrderExactlyOnce() {
@@ -51,7 +51,7 @@ class ViewRegistryTest {
         assertThrows(IllegalArgumentException.class,
                 () -> registry.register(List.of(entry), List.of(tools), List.of(pages)));
         assertThrows(IllegalArgumentException.class,
-                () -> registry.register(StartViews.navigation(), List.of(), List.of(pages, new StartViews())));
+                () -> registry.register(StartViews.navigation(), List.of(), List.of(pages, new StartViews(null, null))));
         registry.register(StartViews.navigation(), List.of(tools), List.of(pages));
         assertSame(pages, registry.provider(View.PROJECTS));
     }
@@ -70,6 +70,28 @@ class ViewRegistryTest {
     @Test void unsavedEditorsHaveDistinctDraftIdentity() {
         var session = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
         assertNotEquals(editorKey(session), editorKey(session));
+    }
+
+    @Test void boundEditorReusesTheAssetRouteAndOriginalDraftWithoutAliasingASecondAsset() {
+        var session = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var draft = editorKey(session);
+        var id = new AssetId(UUID.randomUUID());
+        var bound = new Location(View.EDIT, session, id, null, null, draft.draft(),
+                null, null, null, null, null, null);
+        var fromLibrary = new Location(View.EDIT, session, id, null, null, null,
+                null, null, null, null, UUID.randomUUID(), UUID.randomUUID());
+        assertTrue(ViewRegistry.sameTab(bound, fromLibrary));
+        assertTrue(ViewRegistry.sameTab(bound, draft));
+        assertNotEquals(ViewRegistry.identity(bound), ViewRegistry.identity(editorKey(session)));
+    }
+
+    @Test void comparisonDirectionIsPartOfTheTabIdentity() {
+        var session = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var a = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
+        var b = new Ref(a.asset(), new VersionId(UUID.randomUUID()));
+        var forward = new Location(View.COMPARE, session, null, a, b, null, null, null, null, null, null, null);
+        var reverse = new Location(View.COMPARE, session, null, b, a, null, null, null, null, null, null, null);
+        assertNotEquals(ViewRegistry.identity(forward), ViewRegistry.identity(reverse));
     }
 
     private static Location pageKey(Session session, Ref version, Position slot) {

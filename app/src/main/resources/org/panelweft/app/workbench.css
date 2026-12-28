@@ -78,3 +78,51 @@
     -fx-font-size: 12px;
     -fx-max-width: infinity;
 }
+.footer {
+    -fx-background-color: #205e59;
+    -fx-alignment: center-left;
+    -fx-padding: 3 10 3 0;
+}
+.footer .button, .footer .menu-button {
+    -fx-background-color: #37716b;
+    -fx-text-fill: white;
+    -fx-font-size: 12px;
+    -fx-cursor: hand;
+}
+.footer .menu-button > .label { -fx-text-fill: white; }
+.footer .menu-button .arrow { -fx-background-color: white; }
+.footer .button:hover, .footer .menu-button:hover { -fx-background-color: #4a827c; }
+.pending {
+    -fx-background-color: #fff8e8;
+    -fx-padding: 8 15;
+    -fx-font-size: 13px;
+}
+.pending .button { -fx-background-color: #205e59; -fx-text-fill: white; -fx-cursor: hand; }
+.projects {
+    -fx-background-color: #fdfdfc;
+    -fx-padding: 26 28;
+}
+.projects .text-field, .projects .button {
+    -fx-background-color: white;
+    -fx-background-radius: 5;
+    -fx-border-color: #cdd6d9;
+    -fx-border-radius: 5;
+    -fx-text-fill: #20333c;
+    -fx-padding: 8 12;
+}
+.projects .text-field:focused { -fx-border-color: #16796c; }
+.projects .button { -fx-cursor: hand; }
+.projects .button:hover { -fx-background-color: #edf6f4; }
+.projects .button.primary {
+    -fx-background-color: #16796c;
+    -fx-border-color: #16796c;
+    -fx-text-fill: white;
+}
+.projects .primary:hover { -fx-background-color: #11695f; }
+.projects .list-view, .projects .list-cell { -fx-background-color: transparent; }
+.projects .list-cell:filled {
+    -fx-padding: 12 6;
+    -fx-border-color: transparent transparent #e4e9eb transparent;
+}
+.projects .list-cell:filled:hover { -fx-background-color: #f2f6f5; }
+.projects .project-name { -fx-font-weight: bold; -fx-text-fill: #20333c; }

@@ -1,6 +1,6 @@
 # PanelWeft 工程初始化与并行开发
 
-本次工程从已合并 PR #2 的 `5226065` 建立，使用 [SRS v1.1](../../02-小组文档资料/01%20需求/PanelWeft_软件需求规格说明书.docx)、[概要设计 v1.0](../software-architecture-design-v1.0.md)、[公共接口契约 v1.0](../design/public-interface-contract-v1.0.md)和[公共接口需求清单](../design-preparation/public-interface-requirements.md)。功能范围、职责、R1～R9 和 C01～C09 均沿用冻结结论。当前可运行工作台外壳，可在测试中读写同一个内存项目。真实项目库、AI 和导出服务尚未接入。
+工程从 PR #2 的 `5226065` 建立。当前按[首版开发计划](development-acceptance-plan.md)与[公共接口契约 v1.1](../design/public-interface-contract-v1.0.md)执行。工作台已接入本地 SQLite 项目，文本设定与版本可通过服务读写，详见 [D1～D2 接入与验证](d1-d2-core.md)。第 3～6 节保留初始化阶段的夹具用法和验证记录。
 
 ## 1. 首次运行
 
@@ -11,8 +11,8 @@
 ```sh
 ./mvnw --version
 ./mvnw clean verify
-java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar --smoke
-java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar --smoke
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar
 ```
 
 **Windows PowerShell**　确认 `java -version` 与 Wrapper 输出均为 21。
@@ -20,25 +20,27 @@ java --module-path app/target/lib --add-modules javafx.controls -jar app/target/
 ```powershell
 .\mvnw.cmd --version
 .\mvnw.cmd clean verify
-java --module-path app/target/lib --add-modules javafx.controls -jar app\target\panelweft.jar --smoke
-java --module-path app/target/lib --add-modules javafx.controls -jar app\target\panelweft.jar
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app\target\panelweft.jar --smoke
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app\target\panelweft.jar
 ```
 
 `verify` 可在无桌面环境运行。两条启动命令需要图形环境。第一条启动命令完成 JavaFX 工作台自检后退出。最后一条保持窗口打开。构建后请保留 `app/target/lib/` 与入口 JAR 的相对位置，原生库须在目标平台重新解析。应用保持非 JPMS，推荐命令将 JavaFX 作为命名模块加载，避免直接使用 classpath 启动时的警告。应用入口为 `org.panelweft.app.Main`。尚未制作 jpackage 安装包。
 
-工作台以构造器接收依赖，显式注册导航、工具面板和标签提供者。目前只给出项目和设置两个只读入口。业务菜单没有服务时禁用，关闭时释放标签和面板。后续在 app 中替换对应占位提供者，同一 View 不可重复注册。界面异步完成时须回到 FX 线程，核对会话、请求和标签是否仍然有效。
+启动参数须同时加载 `javafx.controls` 和 `org.slf4j`。SQLite JDBC 由 Java 服务发现机制加载为命名模块，缺少日志模块时可能显示窗口却无法建库。`--smoke` 在独立临时目录验证建库、打开与关闭，不读取个人项目索引。
+
+工作台显式注册导航、工具面板和标签提供者。项目页可创建和打开项目，设置页仍为占位。接入 A 的页面时由 app 替换相应提供者，同一 View 不可重复注册。异步完成后回到 FX 线程，核对会话、请求和标签是否仍然有效。
 
 ## 2. 模块和边界
 
 | Maven 模块 | 主责 | 当前可用内容 | 主代码直接依赖的本项目模块 |
 | --- | --- | --- | --- |
 | core-api | 组长 | org.panelweft.api，领域类型、业务接口、平台端口 | 无，仅 JDK |
-| persistence | 组长 | org.panelweft.persistence，项目存储和事务端口 | 无 |
-| core | 组长 | org.panelweft.core.spi，Core 联合事务参与端口 | core-api、persistence |
-| ui-common | 组长 | org.panelweft.ui，定位、扩展和生命周期契约 | core-api |
+| persistence | 组长 | org.panelweft.persistence，SQLite 项目独占、迁移和事务 | 无 |
+| core | 组长 | org.panelweft.core，文本资产、版本、操作回执及联合事务参与端口 | core-api、persistence |
+| ui-common | 组长 | org.panelweft.ui，定位、异步结果、回执交付及生命周期契约 | core-api |
 | asset-editor | A | org.panelweft.editor 主源集与编辑端测试示例 | core-api、ui-common |
 | generation | B | org.panelweft.generation.api 和 .spi，生成及候选参与端口 | core-api、ui-common、persistence |
-| app | 组长 | org.panelweft.app，JavaFX 外壳和手动装配 | 上述六个模块 |
+| app | 组长 | org.panelweft.app，项目交接、工作台、作业、事件及手动装配 | 上述六个模块 |
 | test-support | 组长 | org.panelweft.testing，共享内存夹具及故障控制 | core-api |
 
 A、B、Core、app 用 test 作用域取得 test-support，生产入口不加载测试夹具。A 无独立持久化需求。B 仅可经 persistence 操作本模块自有数据。业务实现按需注入公共接口，不把夹具或完整服务列表作为业务依赖。
@@ -123,7 +125,7 @@ CandidateService candidates = fixture.candidates();
 
 `HOLD` 可分别挂起查询结果、草稿写入和正式提交后的通知。通过 `deliver` 传入 Query.request、DraftId.value 或 OperationId.value 释放。重名和旧版冲突直接准备同名稿或先提交另一个版本。查不到回执只得到 UNKNOWN。模拟故障只能验证调用方分支，不能证明数据库提交、进程重启或文件恢复的正确性。
 
-## 6. 本轮验证和评审范围
+## 6. 初始化阶段验证和评审范围（历史）
 
 本地使用 macOS arm64、Microsoft OpenJDK 21.0.12.1 和 Wrapper Maven 3.9.11。首次下载时 Central 直连握手失败，改用临时 Maven 镜像设置及 `MVNW_REPOURL` 获取依赖，校验 Maven 分发包后运行。仓库保留 Central 标准地址，未写入本机镜像配置。
 

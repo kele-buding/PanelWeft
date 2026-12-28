@@ -44,4 +44,4 @@ jobs:
           test "$(jdeps --print-module-deps core-api/target/core-api-*.jar | tr -d '\r')" = java.base
       - name: Launch workbench with virtual display
         if: runner.os == 'Linux'
-        run: xvfb-run -a java --module-path app/target/lib --add-modules javafx.controls -jar app/target/panelweft.jar --smoke
+        run: xvfb-run -a java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar --smoke

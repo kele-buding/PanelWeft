@@ -1,0 +1,174 @@
+package org.panelweft.app;
+
+import java.util.Optional;
+import java.util.concurrent.CompletionStage;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import javafx.application.Platform;
+import javafx.geometry.Pos;
+import javafx.scene.control.Button;
+import javafx.scene.control.Label;
+import javafx.scene.control.ScrollPane;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.VBox;
+import org.panelweft.api.Action;
+import org.panelweft.api.Binding;
+import org.panelweft.api.Code;
+import org.panelweft.api.PendingOperation;
+import org.panelweft.api.Receipt;
+import org.panelweft.api.Result;
+import org.panelweft.api.Session;
+import org.panelweft.api.Status;
+import org.panelweft.ui.LatestRequest;
+import org.panelweft.ui.ReceiptDelivery;
+
+/** Rebuild the inbox from persisted keys. Never call a business command while recovering. */
+final class PendingPanel extends ScrollPane {
+    private final ProjectRuntime runtime;
+    private final Predicate<PendingOperation> hasEditor;
+    private final VBox rows = new VBox(4);
+    private long generation;
+
+    PendingPanel(ProjectRuntime runtime, Predicate<PendingOperation> hasEditor) {
+        this.runtime = runtime;
+        this.hasEditor = hasEditor;
+        setContent(rows);
+        setFitToWidth(true);
+        setMaxHeight(128);
+        setVisible(false);
+        managedProperty().bind(visibleProperty());
+        rows.getStyleClass().add("pending");
+    }
+
+    void clear() {
+        generation++;
+        rows.getChildren().clear();
+        setVisible(false);
+    }
+
+    void refresh() {
+        refresh(ignored -> {}, () -> {});
+    }
+
+    void refresh(Consumer<Session> unresolved, Runnable empty) {
+        clear();
+        long ticket = generation;
+        var session = runtime.session();
+        var loading = load(Optional.empty(), ticket, unresolved);
+        if (session.isPresent()) loading = loading.thenCombine(load(session, ticket, unresolved), (a, b) -> null);
+        loading.thenRun(() -> {
+            if (valid(session, ticket) && rows.getChildren().isEmpty()) empty.run();
+        });
+    }
+
+    private boolean valid(Optional<Session> scope, long ticket) {
+        return generation == ticket && (scope.isEmpty() || scope.equals(runtime.session()));
+    }
+
+    private CompletionStage<Void> load(Optional<Session> scope, long ticket, Consumer<Session> unresolved) {
+        return runtime.projects().pending(scope).handleAsync((pending, error) -> {
+            if (!valid(scope, ticket)) return null;
+            boolean failed = error != null || pending.status() != Status.OK;
+            if (failed) {
+                rows.getChildren().add(new Label("未能读取待交付操作，请稍后重新核对。"));
+            } else {
+                for (var operation : pending.value()) show(scope, operation, ticket);
+            }
+            setVisible(!rows.getChildren().isEmpty());
+            if (error != null || !LeaveChecks.settled(pending)) {
+                scope.ifPresent(unresolved);
+            }
+            return null;
+        }, Platform::runLater);
+    }
+
+    private void show(Optional<Session> scope, PendingOperation operation, long ticket) {
+        var key = operation.key();
+        String label = switch (key.action()) {
+            case CREATE_PROJECT -> "创建项目";
+            case SAVE_ASSET -> "保存资产";
+            case SAVE_PAGE -> "保存页面";
+            case SET_ACTIVE -> "调整启停";
+            case SWITCH_VERSION -> "切换版本";
+            case RESTORE_VERSION -> "恢复版本";
+            default -> key.action().name();
+        };
+        label += " · " + key.id().value().toString().substring(0, 8);
+        if (operation.submitted() != null) label += " · 第 " + operation.submitted().sequence() + " 次编辑";
+        var title = new Label(label);
+        var detail = new Label("正在核对原操作…");
+        detail.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(detail, Priority.ALWAYS);
+        var button = new Button("我已核对");
+        button.setDisable(true);
+        var row = new HBox(12, title, detail, button);
+        row.setAlignment(Pos.CENTER_LEFT);
+        rows.getChildren().add(row);
+
+        var delivery = new ReceiptDelivery(scope, key, runtime.projects(), runtime.commands(),
+                Platform::runLater, () -> valid(scope, ticket));
+        delivery.lookup().thenAccept(outcome -> {
+            if (!valid(scope, ticket)) return;
+            if (outcome.isEmpty()) {
+                detail.setText(Feedback.describe(Code.PENDING));
+                return;
+            }
+            var result = outcome.get();
+            if (hasEditor.test(operation)) {
+                detail.setText("请在对应编辑页核对并应用结果");
+                return;
+            }
+            if (result.status() == Status.OK && !result.value().versions().isEmpty()) {
+                showSavedVersion(result.value().versions().getFirst(), scope.orElseThrow(), ticket, detail, button);
+            } else {
+                detail.setText(description(result));
+                button.setDisable(false);
+            }
+        });
+        button.setOnAction(event -> {
+            if (!valid(scope, ticket) || hasEditor.test(operation)) {
+                refresh();
+                return;
+            }
+            button.setDisable(true);
+            // The exact version or terminal problem is already visible. The click confirms the display.
+            delivery.deliver(result -> button.setText("确认中…")).thenAccept(ok -> {
+                if (!valid(scope, ticket)) return;
+                if (ok) {
+                    rows.getChildren().remove(row);
+                    setVisible(!rows.getChildren().isEmpty());
+                } else {
+                    button.setText("确认失败，重试");
+                    button.setDisable(false);
+                }
+            });
+        });
+    }
+
+    private void showSavedVersion(Binding binding, Session session, long ticket, Label detail, Button button) {
+        var requests = new LatestRequest(runtime::session, Platform::runLater);
+        var query = requests.start(session);
+        runtime.queries().detail(query, binding.saved()).whenComplete((result, failure) ->
+                requests.deliver(query, result, found -> {
+                    if (!valid(Optional.of(session), ticket)) return;
+                    if (failure != null || found.status() != Status.OK
+                            || !found.value().info().ref().equals(binding.saved())
+                            || found.value().info().versionNumber() != binding.versionNumber()) {
+                        detail.setText("未能核实原版本，请稍后重新核对");
+                        return;
+                    }
+                    detail.setText(found.value().name() + " · 已保存第 " + binding.versionNumber()
+                            + " 版，当前第 " + found.value().info().currentVersionNumber() + " 版");
+                    button.setDisable(false);
+                }, ignored -> {}));
+    }
+
+    private static String description(Result<Receipt> result) {
+        if (result.status() != Status.OK) return Feedback.describe(result.problem().code());
+        if (result.value().key().action() == Action.CREATE_PROJECT) {
+            return "已创建项目 · " + result.value().key().project().value();
+        }
+        return result.value().changed() ? "操作已完成" : "已核实，无变更";
+    }
+}

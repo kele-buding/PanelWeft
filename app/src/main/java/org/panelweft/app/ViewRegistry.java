@@ -61,8 +61,24 @@ final class ViewRegistry {
     // A second slot or reference on the same version only moves focus.
     static Location identity(Location target) {
         var asset = target.exact() == null ? target.asset() : target.exact().asset();
+        if (editing(target)) {
+            // Binding a new draft moves its editor onto the asset key. Steps are focus context only.
+            return new Location(target.view(), target.session(), asset, null, null,
+                    asset == null ? target.draft() : null, null, null, null, null, null, null);
+        }
         return new Location(target.view(), target.session(), asset, target.exact(),
                 target.compareWith(), target.draft(), null, null, target.task(),
                 target.candidate(), target.plan(), target.step());
+    }
+
+    static boolean sameTab(Location current, Location target) {
+        if (identity(current).equals(identity(target))) return true;
+        return editing(current) && editing(target) && current.view() == target.view()
+                && current.session().equals(target.session()) && current.draft() != null
+                && current.draft().equals(target.draft()) && (current.asset() == null || target.asset() == null);
+    }
+
+    private static boolean editing(Location target) {
+        return target.exact() == null && (target.view() == View.EDIT || target.view() == View.PAGE);
     }
 }
