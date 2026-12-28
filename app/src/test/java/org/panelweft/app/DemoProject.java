@@ -20,16 +20,26 @@ import static java.util.UUID.randomUUID;
 /** Explicit, offline development entry point. Never loaded by the application or packaged in its runtime jar. */
 public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID issue) {
     public static void main(String[] args) {
-        if (args.length != 1) throw new IllegalArgumentException("请指定一个尚不存在的项目目录");
+        boolean update = args.length == 2 && args[1].equals("--update");
+        if (!update && args.length != 1) throw new IllegalArgumentException("请指定新项目目录，可选 --update");
         Path destination = Path.of(args[0]).toAbsolutePath().normalize();
         try (var runtime = new ProjectRuntime()) {
-            var demo = seed(runtime, destination);
+            var demo = seed(runtime, destination, update);
             value(runtime.close(demo.session()));
             System.out.println("已生成《潮汐邮局》  " + destination);
         }
     }
 
     static DemoProject seed(ProjectRuntime runtime, Path newDirectory) {
+        return seed(runtime, newDirectory, false);
+    }
+
+    /** D6 adds two direct shot paths without changing the original two-path D4 fixture. */
+    static DemoProject seedForUpdate(ProjectRuntime runtime, Path newDirectory) {
+        return seed(runtime, newDirectory, true);
+    }
+
+    private static DemoProject seed(ProjectRuntime runtime, Path newDirectory, boolean forUpdate) {
         if (value(runtime.current()).isPresent()) throw new IllegalStateException("请先关闭当前项目");
         try {
             Path directory = Files.createDirectory(newDirectory.toAbsolutePath().normalize());
@@ -39,7 +49,7 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
             var key = new OpKey(request.id(), Action.CREATE_PROJECT, request.operation());
             value(runtime.acknowledge(Optional.empty(), key, Status.OK));
             var opened = value(runtime.open(null, request.id(), directory));
-            return new Story(runtime, opened.session()).create();
+            return new Story(runtime, opened.session()).create(forUpdate);
         } catch (IOException error) {
             throw new UncheckedIOException(error);
         }
@@ -93,9 +103,11 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
             return commit(runtime.structures().saveNovel(edit(), novel));
         }
 
-        ShotMember shot(String name, String body, Ref script, Ref scene) {
+        ShotMember shot(String name, String body, Ref script, Ref scene, Ref role) {
+            var inputs = new ArrayList<>(List.of(link(script, Use.SCRIPT, "剧本"), link(scene, Use.SCENE, "环境")));
+            if (role != null) inputs.add(link(role, Use.CHARACTER, "邮差"));
             var data = new AssetEdit(Kind.SHOT, null, null, name, new TextContent(body, "", ""),
-                    List.of(link(script, Use.SCRIPT, "剧本"), link(scene, Use.SCENE, "环境")), null, null, null);
+                    inputs, null, null, null);
             return new ShotMember(new DraftId(randomUUID()), null, null, data);
         }
 
@@ -129,7 +141,7 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
                     .findFirst().orElseThrow();
         }
 
-        DemoProject create() throws IOException {
+        DemoProject create(boolean forUpdate) throws IOException {
             var book = novel().versions();
             var source = new Link(book.get(2).saved(), Use.SOURCE, "第二章", null, book.getFirst().saved(), 1);
             var chart = illustration("退潮色稿", Kind.IMAGE, 0);
@@ -141,13 +153,14 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
             var letter = text(Kind.PROP, null, "潮信", "沾水仍清晰的蓝色邮戳。");
             var script = text(Kind.SCRIPT, null, "退潮前后", "林遥循铃声找到刚露出海面的路。", source,
                     link(cen, Use.CHARACTER, "守望人"), link(bell, Use.PROP, "腕铃"));
-            var shots = List.of(shot("远眺", "远景，邮差背对镜头。", script, tower),
-                    shot("投递", "近景，邮差抬起左手。", script, road),
-                    shot("回声", "全景，灯塔在暮色里亮灯。", script, tower));
+            Ref role = forUpdate ? yao : null;
+            var shots = List.of(shot("远眺", "远景，邮差背对镜头。", script, tower, role),
+                    shot("投递", "近景，邮差抬起左手。", script, road, role),
+                    shot("回声", "全景，灯塔在暮色里亮灯。", script, tower, null));
             long revision = value(runtime.structures().order(query(), OrderKind.SHOTS)).revision();
             var ordered = commit(runtime.structures().saveShots(edit(),
                     new ShotOrder(revision, shots, List.of(), null))).versions();
-            var badge = link(yao, Use.CHARACTER, "左臂圆形袖章");
+            var badge = link(yao, Use.CHARACTER, forUpdate ? "左臂袖章" : "左臂圆形袖章");
             var a = illustration("甲 · 远眺", Kind.FRAME, 1, link(ordered.get(0).saved(), Use.SOURCE, "远景"), badge);
             var d = illustration("丁 · 投递", Kind.FRAME, 2, link(ordered.get(1).saved(), Use.SOURCE, "近景"), badge);
             var c = illustration("丙 · 回声", Kind.FRAME, 3, link(ordered.get(2).saved(), Use.SOURCE, "全景"),
@@ -169,7 +182,7 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
     }
 
     /** A small, original four-colour coastal scene. Same panel number produces the same drawing offline. */
-    private static BufferedImage draw(int panel) {
+    static BufferedImage draw(int panel) {
         var image = new BufferedImage(960, 540, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = image.createGraphics();
         try {
@@ -201,9 +214,9 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
             g.fillRect(135, 76, 68, 36);
             g.setColor(light);
             g.fillRect(143, 80, 52, 21);
-            if (panel == 1 || panel == 2) {
-                g.translate(panel == 1 ? 725 : 625, panel == 1 ? 354 : 318);
-                double scale = panel == 1 ? 1.0 : 1.72;
+            if (panel == 1 || panel == 2 || panel == 4) {
+                g.translate(panel == 2 ? 625 : 725, panel == 2 ? 318 : 354);
+                double scale = panel == 2 ? 1.72 : 1.0;
                 g.scale(scale, scale);
                 g.setColor(ink);
                 g.fillOval(-59, -115, 120, 123);
@@ -214,9 +227,15 @@ public record DemoProject(Session session, Ref role, Ref frame, Ref page, UUID i
                 g.fillRoundRect(-65, -22, 138, 27, 19, 19);
                 g.fillPolygon(new int[]{57, 150, 205, 146, 40}, new int[]{-16, 5, -9, 28, 0}, 5);
                 g.setColor(light);
-                g.fillOval(-86, 25, 39, 39);
-                g.setColor(coral);
-                g.fillOval(-80, 31, 27, 27);
+                if (panel == 4) {
+                    g.fillPolygon(new int[]{-68, -42, -68, -94}, new int[]{19, 45, 71, 45}, 4);
+                    g.setColor(coral);
+                    g.fillPolygon(new int[]{-68, -50, -68, -86}, new int[]{27, 45, 63, 45}, 4);
+                } else {
+                    g.fillOval(-86, 25, 39, 39);
+                    g.setColor(coral);
+                    g.fillOval(-80, 31, 27, 27);
+                }
             } else if (dusk) {
                 g.setColor(light);
                 g.fillRect(608, 344, 216, 139);

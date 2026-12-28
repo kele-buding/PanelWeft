@@ -68,7 +68,7 @@ final class ViewRegistry {
         }
         return new Location(target.view(), target.session(), asset, target.exact(),
                 target.compareWith(), target.draft(), null, null, target.task(),
-                target.candidate(), target.plan(), target.step());
+                target.candidate(), target.plan(), target.view() == View.PLAN ? null : target.step());
     }
 
     static boolean sameTab(Location current, Location target) {

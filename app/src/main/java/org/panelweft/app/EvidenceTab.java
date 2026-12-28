@@ -118,14 +118,10 @@ abstract class EvidenceTab implements WorkspaceTab {
 
     /** Preserve every command when the sidebars leave little horizontal room. */
     final void compact(double threshold, ButtonBase... buttons) {
-        Consumer<Number> layout = width -> {
-            for (var button : buttons) {
-                button.setContentDisplay(width.doubleValue() < threshold
-                        ? ContentDisplay.GRAPHIC_ONLY : ContentDisplay.LEFT);
-            }
-        };
-        root.widthProperty().addListener((p, before, next) -> layout.accept(next));
-        layout.accept(root.getWidth());
+        // A replaced toolbar must not be retained by the tab's width listener.
+        var display = javafx.beans.binding.Bindings.when(root.widthProperty().lessThan(threshold))
+                .then(ContentDisplay.GRAPHIC_ONLY).otherwise(ContentDisplay.LEFT);
+        for (var button : buttons) button.contentDisplayProperty().bind(display);
     }
 
     /** Fit a virtualized row to the viewport, with room for cell insets and the scrollbar. */

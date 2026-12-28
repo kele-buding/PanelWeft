@@ -91,7 +91,8 @@ final class OperationRepository {
 
     static void locate(long seq, OpKey key, Object intent) {
         UUID subject = switch (key.action()) {
-            case SAVE_NOVEL, SAVE_SHOTS, ORDER_PAGES -> key.project().value();
+            case SAVE_NOVEL, SAVE_SHOTS, ORDER_PAGES, CREATE_PLAN -> key.project().value();
+            case FEEDBACK -> ((Feedback) intent).step();
             case REVIEW -> ((Decision) intent).issue();
             case RECHECK -> (UUID) ((List<?>) intent).getFirst();
             default -> null;
@@ -150,14 +151,15 @@ final class OperationRepository {
 
     static List<PendingOperation> pending(ProjectId project) {
         return sql().query("""
-                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded,batch_id,resource_id,subject_id
+                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded,batch_id,resource_id,subject_id,candidate_id
                 FROM operation WHERE delivered=0 AND action<>'CREATE_PROJECT' AND project_id=?
                 ORDER BY recorded,operation_id""", r -> {
             var key = new OpKey(project, Action.valueOf(r.getString(1)), new OperationId(uuid(r, 2)));
             var mark = r.getString(3) == null ? null : new DraftMark(draft(r.getString(3)), r.getLong(4));
             var asset = r.getString(5) == null ? null : new AssetId(uuid(r, 5));
             return new PendingOperation(key, mark, asset, r.getString(8) == null ? null : uuid(r, 8),
-                    r.getString(9) == null ? null : new ResourceId(uuid(r, 9)), null,
+                    r.getString(9) == null ? null : new ResourceId(uuid(r, 9)),
+                    r.getString(11) == null ? null : new CandidateId(uuid(r, 11)),
                     r.getString(10) == null ? null : uuid(r, 10), null,
                     Status.valueOf(r.getString(6)), Instant.parse(r.getString(7)));
         }, project.value().toString());
@@ -189,7 +191,7 @@ final class OperationRepository {
                        OR EXISTS(SELECT 1 FROM op_object WHERE op=o.seq AND ordinal<>0)))
                    OR (o.status='OK' AND o.action IN
                        ('SAVE_ASSET','SET_ACTIVE','RESTORE_VERSION','SWITCH_VERSION','IMPORT_IMAGE',
-                        'SAVE_PAGE','REPLACE_SLOTS') AND
+                        'SAVE_PAGE','REPLACE_SLOTS','ADOPT') AND
                        (b.op IS NULL OR o.draft_id IS NOT b.local_id
                         OR (o.asset_id IS NOT NULL AND o.asset_id<>v.asset_id)
                         OR r.changed<>(h.op IS NOT NULL)
@@ -220,6 +222,16 @@ final class OperationRepository {
                 AND action IN ('SAVE_ASSET','SWITCH_VERSION','RESTORE_VERSION','SET_ACTIVE','IMPORT_IMAGE',
                        'SAVE_NOVEL','SAVE_SHOTS','ORDER_PAGES','SAVE_PAGE','REPLACE_SLOTS','CORRECT','REVIEW','RECHECK')
                 AND basis LIKE 'text-v1:%'""", row -> row.getLong(1), project.value().toString());
+        // Checked by CandidateTransactions.verify on exclusive reopen. Both participants shared
+        // the same SQLite commit. No inference is made about a provider request or its billing.
+        var localCandidates = sql().query("""
+                SELECT seq FROM operation WHERE project_id=? AND phase='ACCEPTED'
+                    AND action IN ('RETAIN','ADOPT') AND basis LIKE 'candidate-v1:%'
+                    AND candidate_id IS NOT NULL AND resource_id IS NOT NULL AND subject_id IS NOT NULL
+                """, row -> row.getLong(1), project.value().toString());
+        for (long op : localCandidates) {
+            finish(op, Status.FAILED, Results.fail(Code.PERSISTENCE_ERROR).problem());
+        }
         for (long op : incomplete) {
             finish(op, Status.FAILED, Results.fail(Code.PERSISTENCE_ERROR).problem());
         }

@@ -71,6 +71,8 @@ final class GraphProjection {
                     }
                 }
             }
+            case Adoption item -> append(op, null, Kind.FRAME, item.expectedFrame(),
+                    item.selected().source().inputs(), item.selected().image());
             case PageEdit page -> append(op, local, Kind.PAGE, page.base(), LinkRepository.panels(page.layout()), null);
             case Swap swap -> {
                 var panels = new ArrayList<Link>();

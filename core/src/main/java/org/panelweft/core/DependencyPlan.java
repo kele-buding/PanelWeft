@@ -51,7 +51,7 @@ record DependencyPlan(GraphSnapshot before, List<Stored> changes, Set<Ref> resum
         var session = write.session();
         return switch (op.key().action()) {
             case SAVE_ASSET, SAVE_PAGE, SAVE_SHOTS, SAVE_NOVEL, REPLACE_SLOTS, SWITCH_VERSION,
-                    RESTORE_VERSION, SET_ACTIVE, CORRECT ->
+                    RESTORE_VERSION, SET_ACTIVE, CORRECT, ADOPT ->
                 tx.read(session.project().value(), session.id().value(), () -> Basis.read(intent))
                         .thenApplyAsync(basis -> {
                             var after = new GraphProjection(basis.graph()).project(op, write, intent, basis.reused());
@@ -70,6 +70,12 @@ record DependencyPlan(GraphSnapshot before, List<Stored> changes, Set<Ref> resum
                         null, null));
     }
 
+    static CompletionStage<DependencyPlan> content(ProjectTransactions tx, Session session, Ref ref, Access observed) {
+        return tx.read(session.project().value(), session.id().value(), () -> Basis.read(null))
+                .thenApplyAsync(basis -> basis.compute(new GraphProjection(basis.graph()).content(ref, observed),
+                        null, null));
+    }
+
     private record Check(Basis basis, Stored row, Ref recovered) {}
 
     private static CompletionStage<DependencyPlan> recheck(ProjectTransactions tx, ResourceOperations resources,
@@ -84,7 +90,9 @@ record DependencyPlan(GraphSnapshot before, List<Stored> changes, Set<Ref> resum
             if (reason.kind() == IssueKind.BROKEN && reason.resource() == null
                     && GraphSnapshot.broken(basis.graph().versions.get(row.actual()).content())) {
                 // A successful full decode, including any projected layout, is required for restoration.
-                var detail = AssetRepository.detail(row.actual()).value();
+                var snapshot = ContentCheck.read(row.actual());
+                var detail = snapshot != null && snapshot.access() == Access.AVAILABLE
+                        ? AssetRepository.detail(row.actual()).value() : null;
                 if (detail != null && (!(detail.content() instanceof PageLayout layout)
                         || LinkRepository.panels(layout).equals(detail.effective()))) recovered = row.actual();
             }

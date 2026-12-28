@@ -157,7 +157,8 @@ public final class RedesignProbe {
         });
         until(() -> panes.tools.lookupAll(".tree-asset").stream().anyMatch(n -> n instanceof Label label
                 && label.getText().contains("岸与桥")));
-        size(1440, 900);
+        if (Boolean.getBoolean("panelweft.compactScreen")) size(1360, 780);
+        else size(1440, 900);
         var page = graph(story.page(), null);
         loaded(panes.properties, 1);
         pair("overview");
@@ -185,12 +186,14 @@ public final class RedesignProbe {
         change(() -> panes.properties.lookupAll(".button").stream()
                 .filter(b -> "查看历史".equals(b.getAccessibleText())).map(Button.class::cast)
                 .findFirst().orElseThrow().fire());
-        until(() -> panes.properties.lookupAll(".list-view").stream().map(n -> (ListView<?>) n)
-                .anyMatch(v -> v.getItems().size() == 2 && v.getItems().getFirst() instanceof VersionInfo));
+        until(() -> window.host.root().lookup("#history-versions") instanceof TableView<?> v
+                && v.getItems().size() == 2 && v.getItems().getFirst() instanceof VersionInfo
+                && ((VersionInfo) v.getSelectionModel().getSelectedItem()).ref().equals(story.role()));
         pair("history");
         check(fx(() -> page.selected.equals(story.role()) && page.marked.size() == 4), "theme lost graph state");
         change(() -> panes.left(true));
-        size(1920, 1080);
+        if (Boolean.getBoolean("panelweft.compactScreen")) size(1440, 800);
+        else size(1920, 1080);
         var inactive = graph(disabled.output(), disabled);
         select(inactive, disabled.actual());
         pair("disabled");

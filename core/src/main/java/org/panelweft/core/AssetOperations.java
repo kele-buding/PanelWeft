@@ -13,6 +13,7 @@ public final class AssetOperations implements AssetCommandService, AssetQuerySer
     private final WriteCoordinator writes;
     private final DependencyOperations dependencies;
     private final PageOperations pages;
+    private final ResourceOperations resources;
 
     public AssetOperations(WriteCoordinator writes) {
         this(writes, null);
@@ -20,6 +21,7 @@ public final class AssetOperations implements AssetCommandService, AssetQuerySer
 
     public AssetOperations(WriteCoordinator writes, ResourceOperations resources) {
         this.writes = writes;
+        this.resources = resources;
         this.dependencies = new DependencyOperations(writes);
         this.pages = new PageOperations(writes, resources);
     }
@@ -48,7 +50,15 @@ public final class AssetOperations implements AssetCommandService, AssetQuerySer
 
     @Override
     public CompletionStage<Result<Detail>> detail(Query query, Ref exact) {
-        return writes.read(query, () -> AssetRepository.detail(exact));
+        return writes.read(query, () -> AssetRepository.detail(exact)).thenApply(result -> {
+            if (resources != null && result.status() == Status.FAILED && result.problem().code() == Code.PERSISTENCE_ERROR) {
+                resources.verifyContent(query.session(), exact);
+                return new Result<Detail>(Status.FAILED, null, new Problem(Code.PERSISTENCE_ERROR,
+                        "无法读取此版本内容，已安排复核", exact.version().value().toString(),
+                        result.problem().diagnostic(), List.of(exact), List.of(), List.of(), List.of(), null));
+            }
+            return result;
+        });
     }
 
     @Override

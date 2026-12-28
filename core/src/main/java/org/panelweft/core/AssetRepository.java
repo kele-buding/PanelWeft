@@ -164,7 +164,9 @@ final class AssetRepository {
             return new Detail(version(row, Purpose.MANAGE), kind, row.getString("name"),
                     VersionContent.read(kind, exact, row.getString("content"), row.getString("resource_id")),
                     original, revision == 0 ? original : LinkRepository.links(exact, revision),
-                    revision == 0 ? List.of() : LinkRepository.corrections(exact), null, revision);
+                    revision == 0 ? List.of() : LinkRepository.corrections(exact),
+                    Origin.GENERATED.name().equals(row.getString("origin"))
+                            ? GenerationArchive.read(exact, original) : null, revision);
         }, exact.asset().value().toString(), id);
         return found.isEmpty() ? fail(Code.VERSION_MISSING) : ok(found.getFirst());
     }
@@ -181,7 +183,7 @@ final class AssetRepository {
             String before = row.getString("before_id");
             var action = Action.valueOf(row.getString("action"));
             boolean created = switch (action) {
-                case SAVE_ASSET, IMPORT_IMAGE, SAVE_NOVEL, SAVE_SHOTS, SAVE_PAGE, REPLACE_SLOTS, RESTORE_VERSION -> true;
+                case SAVE_ASSET, IMPORT_IMAGE, ADOPT, SAVE_NOVEL, SAVE_SHOTS, SAVE_PAGE, REPLACE_SLOTS, RESTORE_VERSION -> true;
                 default -> false;
             };
             return new HistoryEntry(Instant.parse(row.getString("at")), action,

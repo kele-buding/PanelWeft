@@ -29,17 +29,21 @@ public final class ThumbnailService implements AutoCloseable {
 
     private record Source(Kind kind, ResourceId image, List<Ref> panels) {}
     private record Pixels(ResourceId first, ResourceId second, int width, int height) {}
+    private record Cached(Image pixels, ImageInfo original) {}
     private final AssetQueryService queries;
     private final ResourceService resources;
     private final Supplier<Optional<Session>> current;
     private final Executor ui;
     private final long maxBytes;
+    private final java.util.function.LongSupplier clock;
+    private long expires;
+    private long cacheRevision;
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(256), Thread.ofPlatform().daemon().name("panelweft-thumbnails").factory());
 
     // These maps only belong to the current session. Source metadata never retains a Detail or its content.
     private final LinkedHashMap<Ref, Source> sources = new LinkedHashMap<>(64, .75f, true);
-    private final LinkedHashMap<Pixels, Image> images = new LinkedHashMap<>(32, .75f, true);
+    private final LinkedHashMap<Pixels, Cached> images = new LinkedHashMap<>(32, .75f, true);
     private final Map<Ref, Load> pending = new HashMap<>();
     private Session owner;
     private long generation;
@@ -52,6 +56,12 @@ public final class ThumbnailService implements AutoCloseable {
 
     ThumbnailService(AssetQueryService queries, ResourceService resources, Supplier<Optional<Session>> current,
                      Executor ui, long maxBytes) {
+        this(queries, resources, current, ui, maxBytes, System::nanoTime);
+    }
+
+    ThumbnailService(AssetQueryService queries, ResourceService resources, Supplier<Optional<Session>> current,
+                     Executor ui, long maxBytes, java.util.function.LongSupplier clock) {
+        this.clock = clock;
         this.queries = Objects.requireNonNull(queries);
         this.resources = Objects.requireNonNull(resources);
         this.current = Objects.requireNonNull(current);
@@ -69,6 +79,8 @@ public final class ThumbnailService implements AutoCloseable {
             clear();
             owner = session;
         }
+        // External replacements have no project event. Never extend the window on a cache hit.
+        if (clock.getAsLong() - expires >= 0) invalidateCache();
         Load existing = pending.get(exact);
         Load load = existing == null ? new Load(session, exact, generation) : existing;
         var ticket = new Ticket(load, ready);
@@ -86,8 +98,18 @@ public final class ThumbnailService implements AutoCloseable {
         return ticket;
     }
 
+    /** Dimensions seen by the successful read, never evidence of current file health. */
+    public synchronized Optional<ImageInfo> originalInfo(Session session, ResourceId id) {
+        if (!session.equals(owner) || current.get().filter(session::equals).isEmpty()
+                || clock.getAsLong() - expires >= 0) return Optional.empty();
+        var cached = images.get(new Pixels(id, null, WIDTH, HEIGHT));
+        return cached == null ? Optional.empty() : Optional.of(cached.original());
+    }
+
     /** An explicit refresh must verify the original again without cancelling other views' subscriptions. */
     public synchronized void invalidateCache() {
+        cacheRevision++;
+        expires = clock.getAsLong() + TimeUnit.SECONDS.toNanos(15);
         images.clear();
         sources.clear();
         bytes = 0;
@@ -149,6 +171,7 @@ public final class ThumbnailService implements AutoCloseable {
         private final Session session;
         private final Ref exact;
         private final long epoch;
+        private final long revision = cacheRevision;
         private final Set<Ticket> listeners = new LinkedHashSet<>();
         private final CompletableFuture<Boolean> stopped = new CompletableFuture<>();
 
@@ -227,6 +250,7 @@ public final class ThumbnailService implements AutoCloseable {
             } else throw new Unavailable(EMPTY);
             synchronized (ThumbnailService.this) {
                 check();
+                if (revision != cacheRevision) return resolved;
                 if (sources.size() == MAX_SOURCES) sources.pollFirstEntry();
                 sources.put(ref, resolved);
             }
@@ -254,7 +278,7 @@ public final class ThumbnailService implements AutoCloseable {
                     var second = top.equals(bottom) ? first : single(bottom);
                     check();
                     image = stack(first, second);
-                    store(key, image);
+                    store(key, image, null);
                 }
             }
             return new Preview(image, "", false);
@@ -268,9 +292,11 @@ public final class ThumbnailService implements AutoCloseable {
             var response = await(resources.acquire(query(), request));
             if (response.status() != Status.OK) throw problem(response.problem().code());
             Image image;
+            ImageInfo info;
             try (var handle = response.value()) {
                 check();
-                if (!id.equals(handle.info().id())) throw new Unavailable(FAILED);
+                info = handle.info();
+                if (!id.equals(info.id())) throw new Unavailable(FAILED);
                 try (var stream = handle.stream()) {
                     image = new Image(stream);
                     if (image.isError() || image.getPixelReader() == null
@@ -282,26 +308,28 @@ public final class ThumbnailService implements AutoCloseable {
                 resources.inspect(query(), id);
                 throw new Unavailable(DAMAGED);
             }
-            store(key, image);
+            store(key, image, info);
             return image;
         }
 
         private Image cached(Pixels key) {
             synchronized (ThumbnailService.this) {
                 check();
-                return images.get(key);
+                var hit = images.get(key);
+                return hit == null ? null : hit.pixels();
             }
         }
 
-        private void store(Pixels key, Image image) {
+        private void store(Pixels key, Image image, ImageInfo info) {
             synchronized (ThumbnailService.this) {
                 check();
+                if (revision != cacheRevision) return;
                 long size = size(image);
                 if (size > maxBytes) return;
                 while (bytes + size > maxBytes || images.size() >= MAX_SOURCES) {
-                    bytes -= size(images.pollFirstEntry().getValue());
+                    bytes -= size(images.pollFirstEntry().getValue().pixels());
                 }
-                images.put(key, image);
+                images.put(key, new Cached(image, info));
                 bytes += size;
             }
         }

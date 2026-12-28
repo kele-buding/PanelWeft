@@ -64,6 +64,17 @@ class PageOutputTest {
         return value(runtime.commands().savePage(command(), page)).versions().getFirst().saved();
     }
 
+    @Test void cancelledDeliveryDoesNotResurrectAnExportHold() throws Exception {
+        var a = frame("释放", 0x224466);
+        save(page("首页", 0, new PageLayout(Layout.SINGLE, List.of(new Slot(Position.FULL, a)))));
+        var snapshot = value(runtime.queries().freezeExport(query(), new PageRange(null, null)));
+        var image = (ImageContent) detail(a).content();
+        var read = new ReadImage(image.resource(), ReadUse.EXPORT, null, null, snapshot.lease());
+        runtime.resources().releaseExport(session, snapshot.lease()).toCompletableFuture().cancel(false);
+        assertEquals(Code.FORBIDDEN, await(runtime.resources().acquire(query(), read)).problem().code());
+        value(runtime.resources().releaseExport(session, snapshot.lease()));
+    }
+
     @Test void busyCheckpointPreservesPreparedImageOpenStreamAndExportLeaseUntilSwitchSucceeds() throws Exception {
         var other = new CreateProject(new ProjectId(randomUUID()), new OperationId(randomUUID()),
                 root.resolve("第二个项目"), "远方", null);
@@ -96,6 +107,8 @@ class PageOutputTest {
             var next = value(runtime.open(session, other.id(), other.directory())).session();
             assertThrows(java.io.IOException.class, stream::read);
             session = value(runtime.open(next, null, project)).session();
+            // The new session temporarily owns READ pins during independent verification.
+            runtime.scan().toCompletableFuture().join();
             assertEquals(Code.FORBIDDEN, await(runtime.resources().acquire(query(), request)).problem().code());
             assertEquals(0, org.panelweft.persistence.SqliteProjectStorage.inspect(project, () ->
                     org.panelweft.persistence.SqliteProjectStorage.sql().query("""

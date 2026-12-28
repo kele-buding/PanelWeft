@@ -11,9 +11,39 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
     static void install(ProjectRuntime runtime, FxWorkbench host) {
         var evidence = new EvidenceViews(runtime, host);
         var navigation = new ArrayList<>(StartViews.navigation());
-        navigation.add(1, evidence);
+        navigation.add(1, new ProjectEntry("asset-editor.library", "资产库", View.LIBRARY));
+        navigation.add(2, evidence);
+        navigation.add(3, new ProjectEntry("app.plan", "更新计划", View.PLAN));
+        navigation.add(4, new ProjectEntry("generation.tasks", "AI 生成", View.TASK));
+        navigation.add(5, new ProjectEntry("generation.pages", "漫画排版", View.PAGE));
         host.register(navigation, List.of(new StartViews.Tools(host), evidence.picker()),
                 List.of(new StartViews(runtime, host), evidence));
+    }
+
+    /** Full assembly replaces the local project, settings and missing-module shortcuts in one registration. */
+    static void install(ProjectRuntime runtime, FxWorkbench host, NavigationContribution projects,
+                        NavigationContribution library, NavigationContribution tasks, NavigationContribution pages,
+                        NavigationContribution settings, List<ToolPaneProvider> tools, List<TabProvider> providers) {
+        var evidence = new EvidenceViews(runtime, host);
+        var navigation = List.of(projects, library, evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
+                tasks, pages, settings);
+        var panes = new ArrayList<>(tools);
+        panes.addFirst(evidence.picker());
+        var tabs = new ArrayList<>(providers);
+        tabs.addFirst(evidence);
+        requireAllViews(tabs);
+        host.register(navigation, panes, tabs);
+    }
+
+    static void requireAllViews(List<TabProvider> providers) {
+        var missing = EnumSet.allOf(View.class);
+        for (var provider : providers) missing.removeAll(provider.views());
+        if (!missing.isEmpty()) throw new IllegalArgumentException("联合装配缺少视图 " + missing);
+    }
+
+    private record ProjectEntry(String key, String label, View view) implements NavigationContribution {
+        @Override public boolean visible(Optional<Session> session) { return session.isPresent(); }
+        @Override public Location destination(Optional<Session> session) { return at(view, session.orElseThrow(), null); }
     }
 
     EvidenceViews(ProjectRuntime runtime, FxWorkbench host) {
@@ -30,10 +60,21 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
     @Override public String label() { return "变更清单"; }
     @Override public boolean visible(Optional<Session> session) { return session.isPresent(); }
     @Override public Location destination(Optional<Session> session) { return at(View.IMPACT, session.orElseThrow(), null); }
-    @Override public Set<View> views() { return Set.of(View.TRACE, View.IMPACT); }
+    @Override public Set<View> views() { return Set.of(View.TRACE, View.IMPACT, View.HISTORY, View.COMPARE, View.PLAN); }
 
     @Override public WorkspaceTab create(Location target) {
-        return target.view() == View.TRACE ? new TraceTab(runtime, host, target) : new ImpactTab(runtime, host, target);
+        return switch (target.view()) {
+            case TRACE -> new TraceTab(runtime, host, target);
+            case IMPACT -> new ImpactTab(runtime, host, target);
+            case HISTORY -> new HistoryTab(runtime, host, target);
+            case COMPARE -> new CompareTab(runtime, host, target);
+            case PLAN -> new PlanTab(runtime, host, target);
+            default -> throw new IllegalArgumentException("Unsupported view");
+        };
+    }
+
+    static Location plan(Session session, UUID plan, UUID step) {
+        return new Location(View.PLAN, session, null, null, null, null, null, null, null, null, plan, step);
     }
 
     static String kind(Kind kind) {

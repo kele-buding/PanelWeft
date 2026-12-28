@@ -64,6 +64,34 @@ class ThumbnailServiceTest {
         assertEquals(0, ports.inspected.get());
     }
 
+    @Test void switchingTabsReusesPixelsButExternalDamageIsRecheckedEvenWithoutEvents() throws Exception {
+        var time = new java.util.concurrent.atomic.AtomicLong();
+        try (var view = new ThumbnailService(ports, ports, current::get, ui::add, 1024, time::get)) {
+            var cached = load(view, old);
+            for (int n = 1; n < 15; n++) {
+                time.set(TimeUnit.SECONDS.toNanos(n));
+                assertSame(cached.image(), load(view, old).image());
+            }
+            assertEquals(1, ports.acquired.get());
+            ports.error = Code.RESOURCE_UNREADABLE;
+            time.set(TimeUnit.SECONDS.toNanos(15));
+            assertNull(load(view, old).image());
+            assertEquals(2, ports.acquired.get());
+        }
+    }
+
+    @Test void originalDimensionsTravelWithTheirPixelsAndNeverLeakBetweenSessions() throws Exception {
+        assertTrue(service.originalInfo(session, red).isEmpty());
+        assertEquals(RED, pixel(load(service, old), 0));
+        assertEquals(new ImageInfo(red, Media.PNG, 2, 2, Access.AVAILABLE), service.originalInfo(session, red).orElseThrow());
+        assertTrue(service.originalInfo(session, blue).isEmpty());
+        assertTrue(service.originalInfo(new Session(session.project(), new SessionId(randomUUID())), red).isEmpty());
+        service.invalidateCache();
+        assertTrue(service.originalInfo(session, red).isEmpty());
+        assertEquals(1, ports.acquired.get());
+        assertEquals(0, ports.inspected.get());
+    }
+
     @Test void stackedPagesRespectSlotVersionsAndReturnTheFirstHandleBeforeAcquiringTheSecond() throws Exception {
         var page = ref();
         ports.details.put(page, detail(page, page, Kind.PAGE, new PageLayout(Layout.STACKED,

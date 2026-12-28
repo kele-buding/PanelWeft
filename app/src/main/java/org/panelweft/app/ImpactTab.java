@@ -12,6 +12,8 @@ import org.panelweft.ui.*;
 
 final class ImpactTab extends EvidenceTab {
     private final TableView<Issue> table = new TableView<>();
+    private final Map<UUID, Issue> selection = new LinkedHashMap<>();
+    private final Button plan = flat("更新预案", Icon.LAYOUT, () -> host.plan(List.copyOf(selection.values())));
     private final List<Issue> loaded = new ArrayList<>();
     private final ComboBox<String> filter = new ComboBox<>();
     private final Label totals = text("", "muted");
@@ -30,7 +32,10 @@ final class ImpactTab extends EvidenceTab {
     private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
     private final HBox controls = line(trace, source, highlight, nextPath, recheck);
     private final HBox choices = line(decision, reason, submit);
-    private final Map<UUID, String> notes = new HashMap<>();
+    private record Form(long revision, int choice, String reason) {}
+    private final Map<UUID, Form> forms = new HashMap<>();
+    private Map<UUID, Form> leaving;
+    private boolean restoring;
     private final EvidencePages<Impact> list = new EvidencePages<>(this, more::setDisable);
     private final EvidencePages<Trace> pathPages = new EvidencePages<>(this, nextPath::setDisable);
     private Issue detail;
@@ -38,6 +43,13 @@ final class ImpactTab extends EvidenceTab {
     private String listStatus = "";
     private String pathStatus = "";
     private UUID focused;
+    private final Label preflight = text("");
+    private final Button verify = Ui.icon(Icon.PAGE, "核实导出资源", this::verifyExport);
+    private final ExportPreflight checks;
+    private final Subscription notices;
+    private final javafx.animation.PauseTransition reload =
+            new javafx.animation.PauseTransition(javafx.util.Duration.millis(180));
+    private boolean visible;
 
     ImpactTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
@@ -48,17 +60,50 @@ final class ImpactTab extends EvidenceTab {
         filter.setPrefWidth(120);
         filter.getSelectionModel().selectFirst();
         filter.setOnAction(e -> display());
-        var bar = Ui.toolbar(heading, totals, Ui.spacer(), Icon.FILTER.node(), filter, more,
-                Ui.icon(Icon.REFRESH, "刷新清单", this::refresh));
+        plan.setDisable(true);
+        totals.setMinWidth(0);
+        compact(700, plan);
+        checks = new ExportPreflight(runtime, session, javafx.application.Platform::runLater);
+        verify.setId("export-verify");
+        preflight.setWrapText(true);
+        preflight.setPadding(new javafx.geometry.Insets(4, 12, 4, 12));
+        preflight.setId("export-preflight");
+        preflight.visibleProperty().bind(preflight.textProperty().isNotEmpty());
+        preflight.managedProperty().bind(preflight.visibleProperty());
+        var bar = Ui.toolbar(heading, totals, Ui.spacer(), plan, Icon.FILTER.node(), filter, more,
+                verify, Ui.icon(Icon.REFRESH, "刷新清单", this::refresh));
         if (exact != null) {
             var all = flat("全部待处理", Icon.HISTORY, () -> open(View.IMPACT, null));
             compact(820, all);
             bar.getChildren().add(all);
         }
         compact(680, more);
-        root.setTop(bar);
+        root.setTop(new VBox(bar, preflight));
+        reload.setOnFinished(e -> {
+            if (visible && alive() && !deliveryBusy() && !checks.pending()) refresh();
+        });
+        notices = runtime.events().subscribe(Optional.of(session), ExportPreflight.CHANGES,
+                e -> javafx.application.Platform.runLater(() -> {
+                    if (!visible || !alive()) return;
+                    if (checks.changed(e)) stalePreflight();
+                    if (e.topic() == Topic.ISSUES_CHANGED && !checks.pending() && !deliveryBusy()) reload.playFromStart();
+                }));
         table.getStyleClass().add("evidence-table");
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
+        var select = column("选", 46, 38, (Issue issue) -> {
+            var box = new CheckBox();
+            box.setAccessibleText("加入更新范围 " + name(issue.output()));
+            box.setSelected(selection.containsKey(issue.id()));
+            box.setDisable(issue.state() == IssueState.KEPT || issue.state() == IssueState.RESOLVED);
+            box.setOnAction(e -> {
+                if (box.isSelected()) selection.put(issue.id(), issue);
+                else selection.remove(issue.id());
+                selectionChanged();
+            });
+            return box;
+        }, i -> "按原因选择更新范围");
+        select.setMaxWidth(52);
+        table.getColumns().add(select);
         table.getColumns().add(column("受影响资产", 210, 102, i -> asset(i.output()), i -> name(i.output())));
         table.getColumns().add(column("原因", 138, 100, ImpactTab::cause, i -> kind(i.kind())));
         var reference = column("引用版本与变更", 245, 105, this::reference, this::description);
@@ -77,6 +122,8 @@ final class ImpactTab extends EvidenceTab {
         reason.setPromptText("填写本次复核的理由");
         reason.setAccessibleText("复核理由");
         reason.setMinWidth(70);
+        reason.textProperty().addListener((p, old, next) -> remember());
+        decision.getSelectionModel().selectedIndexProperty().addListener((p, old, next) -> remember());
         HBox.setHgrow(reason, Priority.ALWAYS);
         submit.getStyleClass().add("primary");
         paths.setId("issue-paths");
@@ -127,6 +174,68 @@ final class ImpactTab extends EvidenceTab {
         split.setDividerPositions(.55);
         root.setCenter(split);
         show(null);
+    }
+
+    // This is a diagnostic only. A later export must freeze its own freshly confirmed selection.
+    private void verifyExport() {
+        if (!visible || !alive() || !host.acceptingWork() || checks.pending() || deliveryBusy()) return;
+        verify.setDisable(true);
+        preflight.getStyleClass().removeAll("issue-danger", "issue-done", "issue-change");
+        preflight.setText("正在核实所有页面的导出原件…");
+        checks.start(reply -> {
+            if (!visible || !alive()) return;
+            verify.setDisable(deliveryBusy());
+            if (reply.status() == Status.OK) {
+                var report = reply.value();
+                preflight.getStyleClass().add(report.sample() ? "issue-change" : "issue-done");
+                preflight.setText("已核实 " + report.pages() + " 页原件"
+                        + (report.sample() ? "，仍有待处理原因，仅可导出样稿。" : "。")
+                        + "本次未写入文件。正式导出时会重新核实。");
+            } else if (reply.problem().code() == Code.STALE_QUERY) {
+                stalePreflight();
+            } else {
+                preflight.getStyleClass().add("issue-danger");
+                preflight.setText(exportFailure(reply.problem()));
+            }
+            if (!deliveryBusy()) refresh();
+        });
+    }
+
+    private void stalePreflight() {
+        verify.setDisable(deliveryBusy());
+        preflight.getStyleClass().removeAll("issue-danger", "issue-done", "issue-change");
+        preflight.getStyleClass().add("issue-change");
+        preflight.setText("项目内容已变化，请重新核实导出资源。");
+    }
+
+    private void clearPreflight() {
+        checks.clear();
+        verify.setDisable(deliveryBusy());
+        preflight.setText("");
+    }
+
+    static String exportFailure(Problem problem) {
+        var location = java.util.regex.Pattern.compile("page\\[([1-9][0-9]*)\\](?:\\.(TOP|BOTTOM|FULL))?")
+                .matcher(Objects.toString(problem.location(), ""));
+        String at = location.matches() ? "第 " + location.group(1) + " 页"
+                + (location.group(2) == null ? "" : EvidenceViews.position(location.group(2))) + " · " : "";
+        String action = switch (problem.code()) {
+            case RESOURCE_UNREADABLE -> "请检查引用断点，恢复原件后重新核实。";
+            case INVALID_ARGUMENT -> "请先保存至少一页漫画。";
+            default -> Feedback.describe(problem.code());
+        };
+        return "导出检查未通过    " + at + action + "未输出文件。";
+    }
+
+    @Override public void activate(Location location) {
+        visible = true;
+        super.activate(location);
+    }
+
+    @Override public void deactivate() {
+        visible = false;
+        reload.stop();
+        clearPreflight();
     }
 
     private static Label cause(Issue issue) {
@@ -249,6 +358,7 @@ final class ImpactTab extends EvidenceTab {
             }
             return refs;
         }, (batch, names) -> {
+            if (checks.newerBatch(batch.revision())) stalePreflight();
             labels.putAll(names);
             more.setText("加载更多");
             listStatus = "";
@@ -263,7 +373,19 @@ final class ImpactTab extends EvidenceTab {
         });
     }
 
+    private void selectionChanged() {
+        plan.setText("更新预案 (" + selection.size() + ")");
+        Ui.describe(plan, plan.getText());
+        plan.setDisable(selection.isEmpty() || deliveryBusy());
+    }
+
     private void display() {
+        for (var item : loaded) {
+            var old = selection.get(item.id());
+            if (old != null && old.revision() != item.revision()) selection.remove(item.id());
+        }
+        if (!list.more()) selection.keySet().retainAll(loaded.stream().map(Issue::id).toList());
+        selectionChanged();
         int index = filter.getSelectionModel().getSelectedIndex();
         var items = loaded.stream().filter(i -> index == 0 || kind(i.kind()).equals(filter.getValue())).toList();
         var count = items.stream().map(Issue::output).distinct().count();
@@ -296,7 +418,7 @@ final class ImpactTab extends EvidenceTab {
 
     private void show(Issue issue) {
         if (issue != null && issue == detail) return;
-        if (detail != null) notes.put(detail.id(), reason.getText());
+
         // The immutable row already contains the complete issue history. Only its paths need a query.
         detail = issue;
         pathPages.clear();
@@ -315,11 +437,16 @@ final class ImpactTab extends EvidenceTab {
             return;
         }
         focused = issue.id();
-        reason.setText(notes.getOrDefault(focused, ""));
+        restoring = true;
+        var form = forms.get(focused);
+        boolean changed = form != null && form.revision() != issue.revision();
+        reason.setText(form == null ? "" : form.reason());
         var caption = labels.get(issue.output());
         decision.getItems().setAll("保留实际用版", "暂缓处理", "标记手动改稿");
         if (caption != null && caption.kind() == Kind.FRAME) decision.getItems().add("标记重新生成");
         decision.getSelectionModel().clearSelection();
+        if (form != null && !changed && form.choice() >= 0) decision.getSelectionModel().select(form.choice());
+        restoring = false;
         choices.setVisible(issue.kind() == IssueKind.CHANGED && issue.state() != IssueState.RESOLVED
                 && issue.state() != IssueState.KEPT);
         deliveryChanged(deliveryBusy());
@@ -336,6 +463,14 @@ final class ImpactTab extends EvidenceTab {
             history.setText("最近记录    " + issue.history().getLast().reason());
             history.setTooltip(new Tooltip(issue.history().stream().map(r -> r.time() + "   " + state(r.state())
                     + "   " + r.reason()).collect(Collectors.joining("\n"))));
+        }
+        if (changed || issue.kind() == IssueKind.BROKEN) {
+            history.setVisible(true);
+            history.setGraphic(Icon.WARNING.node(14));
+            history.setText(changed ? "问题修订已变化，请核对后重选处理方式。保留了上次理由。"
+                    : issue.resource() == null ? "版本内容不可读，核实原始快照后重新检查"
+                    : "请恢复原件 resources/" + issue.resource().value() + "，再点重新核实");
+            history.setTooltip(new Tooltip(history.getText()));
         }
         loadPaths(true);
     }
@@ -372,14 +507,44 @@ final class ImpactTab extends EvidenceTab {
     }
 
     @Override void deliveryChanged(boolean busy) {
+        verify.setDisable(busy || checks.pending());
+        selectionChanged();
         submit.setDisable(busy || detail == null);
         recheck.setDisable(busy || detail == null || detail.state() == IssueState.RESOLVED);
     }
 
     @Override public void close() {
+        notices.close();
+        deactivate();
         list.clear();
         pathPages.clear();
         super.close();
+    }
+
+    private void remember() {
+        if (restoring || detail == null || !choices.isVisible()) return;
+        int index = decision.getSelectionModel().getSelectedIndex();
+        if (index < 0 && reason.getText().isBlank()) forms.remove(detail.id());
+        else forms.put(detail.id(), new Form(detail.revision(), index, reason.getText()));
+        host.updateDirty();
+    }
+
+    @Override public boolean dirty() { return super.dirty() || !forms.isEmpty(); }
+
+    @Override public java.util.concurrent.CompletionStage<Result<Leave>> requestLeave() {
+        if (deliveryBusy()) return super.requestLeave();
+        clearPreflight();
+        leaving = Map.copyOf(forms);
+        var choice = forms.isEmpty() ? Leave.CLEAN : Leave.DISCARD;
+        return checks.drained().thenApply(ignored -> org.panelweft.core.Results.ok(choice));
+    }
+
+    @Override public java.util.concurrent.CompletionStage<Result<Unit>> discardConfirmed() {
+        if (deliveryBusy() || !forms.equals(leaving)) return FxWorkbench.failure(Code.STATE_CONFLICT, "复核输入已变化");
+        forms.clear();
+        reason.clear();
+        decision.getSelectionModel().clearSelection();
+        return super.discardConfirmed();
     }
 
     private void decide() {
@@ -393,7 +558,11 @@ final class ImpactTab extends EvidenceTab {
         var choice = List.of(Choice.KEEP, Choice.DEFER, Choice.MANUAL, Choice.GENERATE).get(index);
         var request = new Decision(issue.id(), issue.revision(), issue.output(), issue.actual(),
                 issue.target(), choice, reason.getText().strip());
-        commit(Action.REVIEW, w -> runtime.dependencies().review(w, request), this::finished);
+        var submitted = forms.get(issue.id());
+        commit(Action.REVIEW, w -> runtime.dependencies().review(w, request), result -> {
+            if (result.status() == Status.OK) forms.remove(issue.id(), submitted);
+            finished(result);
+        });
     }
 
     private void recheck() {
@@ -404,6 +573,8 @@ final class ImpactTab extends EvidenceTab {
 
     private void finished(Result<Receipt> result) {
         if (result.status() == Status.OK) {
+            clearPreflight();
+            host.thumbnails().invalidateCache();
             host.notifyUser("已核实所选原因", Optional.empty());
             refresh();
         } else {

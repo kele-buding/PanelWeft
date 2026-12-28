@@ -10,7 +10,6 @@ import java.util.concurrent.*;
 import java.util.function.Supplier;
 import org.panelweft.api.*;
 import org.panelweft.app.OutputFiles.Evidence;
-import org.panelweft.core.Results;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.util.concurrent.CompletableFuture.completedFuture;
@@ -42,22 +41,42 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
 
     private synchronized <T> CompletionStage<Result<T>> submit(Session session, Task<T> task) {
         if (paused || worker.isShutdown()) return completedFuture(fail(Code.RESOURCE_BUSY));
+        // Cancelling a reply must never cancel the worker's accounting or strand a new grant.
+        var reply = new CompletableFuture<Result<T>>();
         operations++;
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                var current = active.get().filter(c -> c.session().equals(session));
-                if (current.isEmpty()) return Results.<T>fail(Code.SESSION_INVALID);
-                return task.run(current.get().project().directory().toRealPath());
-            } catch (AccessDeniedException | SecurityException denied) {
-                return Results.<T>fail(Code.FORBIDDEN);
-            } catch (NoSuchFileException | FileAlreadyExistsException changed) {
-                return Results.<T>fail(Code.STATE_CONFLICT);
-            } catch (IOException | RuntimeException error) {
-                return Results.<T>fail(Code.PERSISTENCE_ERROR);
-            } finally {
-                synchronized (this) { operations--; }
+        try {
+            worker.execute(() -> run(session, task, reply));
+        } catch (RejectedExecutionException closing) {
+            operations--;
+            return completedFuture(fail(Code.RESOURCE_BUSY));
+        }
+        return reply;
+    }
+
+    private <T> void run(Session session, Task<T> task, CompletableFuture<Result<T>> reply) {
+        Result<T> result;
+        try {
+            if (reply.isDone()) return;
+            var current = active.get().filter(c -> c.session().equals(session));
+            result = current.isEmpty() ? fail(Code.SESSION_INVALID)
+                    : task.run(current.get().project().directory().toRealPath());
+            if (result.value() instanceof OutputTarget grant) {
+                if (!reply.complete(result)) discard(session, grant);
+                return;
             }
-        }, worker);
+        } catch (AccessDeniedException | SecurityException denied) {
+            result = fail(Code.FORBIDDEN);
+        } catch (NoSuchFileException | FileAlreadyExistsException changed) {
+            result = fail(Code.STATE_CONFLICT);
+        } catch (IOException | RuntimeException error) {
+            result = fail(Code.PERSISTENCE_ERROR);
+        } catch (Error error) {
+            reply.completeExceptionally(error);
+            throw error;
+        } finally {
+            synchronized (this) { operations--; }
+        }
+        reply.complete(result);
     }
 
     synchronized boolean pauseIfIdle() {
@@ -178,6 +197,12 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
         if (!lock.owned() || !prepared.equals(evidence(temporary)) || !Objects.equals(evidence(seen.path()), grant.previous())
                 || !grant.directory().equals(identity(temporary.getParent(), true))) return fail(Code.STATE_CONFLICT);
         tagged(temporary, seen.stamp(), true);
+        // Hashing a large existing target may take time. Recheck both directory entries after it.
+        if (!lock.owned() || !grant.directory().equals(identity(temporary.getParent(), true))
+                || !grant.temporary().equals(identity(temporary, false))
+                || (seen.exists() && !grant.previous().identity().equals(identity(seen.path(), false)))) {
+            return fail(Code.STATE_CONFLICT);
+        }
         try {
             if (seen.exists()) {
                 Files.move(temporary, seen.path(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -202,17 +227,20 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> abandon(Session session, OutputTarget seen) {
-        return submit(session, project -> {
-            var grant = grants.get(seen.stamp());
-            if (grant == null) return ok(Unit.DONE);
-            if (!grant.session().equals(session) || !grant.target().equals(seen)) return fail(Code.FORBIDDEN);
-            grants.remove(seen.stamp());
-            try (var owner = grant.owner()) {
-                if (!removeTemporary(grant, false)) return fail(Code.STATE_CONFLICT);
-                Files.deleteIfExists(record(seen.stamp()));
-                return ok(Unit.DONE);
-            }
-        });
+        // An already requested release must run even when its caller stops waiting in the queue.
+        return submit(session, project -> discard(session, seen)).thenApply(result -> result);
+    }
+
+    private Result<Unit> discard(Session session, OutputTarget seen) throws IOException {
+        var grant = grants.get(seen.stamp());
+        if (grant == null) return ok(Unit.DONE);
+        if (!grant.session().equals(session) || !grant.target().equals(seen)) return fail(Code.FORBIDDEN);
+        grants.remove(seen.stamp());
+        try (var owner = grant.owner()) {
+            if (!removeTemporary(grant, false)) return fail(Code.STATE_CONFLICT);
+            Files.deleteIfExists(record(seen.stamp()));
+            return ok(Unit.DONE);
+        }
     }
 
     private static boolean removeTemporary(Grant grant, boolean publishedPair) throws IOException {

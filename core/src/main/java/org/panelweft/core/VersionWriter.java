@@ -36,7 +36,7 @@ final class VersionWriter {
     }
 
     static Result<Receipt> store(Operation op, Write write, AssetEdit edit, Origin origin) {
-        if (write.step() != null || edit.name().isBlank()) return fail(Code.INVALID_ARGUMENT);
+        if (edit.name().isBlank()) return fail(Code.INVALID_ARGUMENT);
         DraftMark mark = write.submitted();
         Ref base = edit.base();
         AssetId asset = base == null ? null : base.asset();
@@ -173,6 +173,7 @@ final class VersionWriter {
                 VersionContent.encode(edit.content()),
                 edit.content() instanceof ImageContent image ? image.resource().value().toString() : null);
         LinkRepository.insert(saved, 0, edit.inputs());
+        if (restored != null && origin == Origin.GENERATED) GenerationArchive.copy(restored, saved);
         if (restored != null && edit.kind() == Kind.NOVEL) StructureOperations.copyChapters(restored, saved);
         if (base != null) move(base, saved, revision);
         history(op, base, saved, revision);

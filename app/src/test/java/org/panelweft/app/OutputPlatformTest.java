@@ -11,8 +11,10 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.util.UUID.randomUUID;
 import static org.junit.jupiter.api.Assertions.*;
@@ -55,6 +57,43 @@ class OutputPlatformTest {
 
     private Path journal(OutputTarget target) {
         return home.resolve("output-recovery").resolve(target.stamp() + ".grant");
+    }
+
+    @Test void cancellingRunningInspectionAndQueuedReplyLeavesNoGrantOrBusyProject() throws Exception {
+        var context = new Context(session, new ProjectInfo(session.project(), "画格", null, project, true, true));
+        var block = new AtomicBoolean();
+        var entered = new CompletableFuture<Void>();
+        var proceed = new CompletableFuture<Void>();
+        try (var port = new OutputPlatform(home, () -> {
+            if (block.compareAndSet(true, false)) {
+                entered.complete(null);
+                await(proceed);
+            }
+            return Optional.of(context);
+        })) {
+            var directory = value(port.authorizeDirectory(session, external));
+            var target = directory.resolve("不应发布.png");
+            var previous = value(port.inspectOutput(session, directory.resolve("已放弃.png")));
+            block.set(true);
+            var running = port.inspectOutput(session, target).toCompletableFuture();
+            try {
+                await(entered);
+                var queued = port.exportDirectory(session).toCompletableFuture();
+                assertTrue(queued.cancel(false));
+                assertTrue(port.abandon(session, previous).toCompletableFuture().cancel(false));
+                assertTrue(running.cancel(false));
+                assertFalse(port.pauseIfIdle());
+            } finally {
+                proceed.complete(null);
+            }
+            value(port.authorizeDirectory(session, directory)); // Drain both tasks on the serial worker.
+            assertTrue(port.pauseIfIdle());
+            port.resume();
+            try (var entries = Files.list(directory)) { assertEquals(0, entries.count()); }
+            try (var entries = Files.list(home.resolve("output-recovery"))) { assertEquals(0, entries.count()); }
+            var next = value(port.inspectOutput(session, target));
+            value(port.abandon(session, next));
+        }
     }
 
     @Test void aliasesOtherProjectsAndUnauthorisedLocationsAreExcluded() throws Exception {

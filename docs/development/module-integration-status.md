@@ -1,0 +1,64 @@
+# 三方接入和联合验收条件
+
+2026-12-28 复核远端。INT-S3-04 完成组长侧独立开发，INT-S3-05、INT-S3-06 仍待三人同版复验。以[任务书](development-acceptance-plan.md#int-s3-04)、[冻结契约](../design/public-interface-contract-v1.0.md)和[已批首版范围](release-scope-review.md)为准。
+
+## 同步顺序
+
+1. [集成 PR #16](https://github.com/kele-buding/PanelWeft/pull/16) 已保留历史合入 main 的 `25a8e7d`，与 `97ed16e` 文件树一致。[开发 PR #17](https://github.com/kele-buding/PanelWeft/pull/17) 仍以 main 为目标。合入前复核 `git diff --stat origin/main...origin/codex/core-s3-update-history` 和最新 CI，保留人工审核。
+2. 两个模块都需要 PR #16 的工作台、ui-common、资源、版本、依赖、草稿、结构与回执实现，再接第三阶段的 V8/V9、计划和候选装配以及 `aff113c` 的交接修订。合入前可基于同一提交在隔离副本联测，正式协作以审过的 main 为准。保留每位成员原提交。升级用关闭后的测试副本，禁止低版本程序回写。
+3. 每人交可检出的确切提交、模块测试、入口构造方式、已知失败和复现步骤。联合记录列出三方 SHA、组装 SHA、操作号、任务与尝试、候选、步骤、版本和页格前后值。样本、日志及截图不得出现凭据或签名地址。
+
+## 工作台
+
+[EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 的完整装配重载汇集项目、资产库、影响复核、更新计划、AI 生成、漫画排版六个入口，以及设置、工具和标签贡献。完整接入要求 15 个 View 齐备，标识和视图归属唯一，调用 Workbench.register 一次。当前本地启动沿用项目和工作台设置，资产库入口可打开公共资源树，未装的创作和生成界面给出提示。C15 是 TRACE 的只读展示。核心独立路由为 IMPACT、PLAN、HISTORY、COMPARE、TRACE。
+
+- [Location 校验](../../app/src/main/java/org/panelweft/app/RouteChecks.java)按会话、版本、位置、草稿、计划与步骤定位。后发请求优先，失效目标不抢焦点。进入 TASK 时调用 GenerationPort.status，候选归属及可用状态仍由 B 校验。带计划的生成入口仅允许未绑定任务、输入有效的 READY 步骤，分镜必须与 SOURCE 实际版本相同。检查已绑定任务会核对尝试、分镜及返回时的计划修订。进入编辑器仍需 A 核对脏稿与编辑基准。
+- [本轮复验](d5-d6-core.md#pr-17-合并前复验)覆盖错误路由保留焦点、逐因图谱返回和预检晚到。影响清单只显示当前会话的数据及页序修订所对应的检查结果。B 必须在正式输出时重新冻结、核验并释放，不能消费界面成功提示或复用旧租约。
+- 专属面板只在相应标签激活期间存活。后台工作走 TaskManager，通知走项目 EventBus。标签页负责 requestLeave、保存和 discardConfirmed，保留较新输入。工作台核对未交付的 UNKNOWN 并停稳作业。切换前请求 GenerationPort.quiesce，若 B 报状态冲突，用户同意保留未决后才可再次请求停稳，实际停稳仍由 B 判断。未通过则保留原项目。resume 失败不开放生成操作，离线服务可用。
+- 正式接入前需实测编辑中前往生成、原编辑未保存、放弃确认被取消、目标打开失败、候选已就绪未采纳、旧回调晚到、ACK 失败重试、原任务核对。控制器测试和缺模块提示都不能替代这一项。
+
+## A · 资产编辑
+
+目前远端可见设计分支 `design/asset-editor-detailed@c281506`，未见新的 A 实现分支。A 可继续独立完成项目列表、资产库、手动章版、分镜编排、图片手修、筛选和编辑器。交 A-S3-03、05～08 对应代码和真实界面。
+
+| 交接点 | 组长已提供 | A 的验收样例 |
+| --- | --- | --- |
+| 身份、暂存与正式保存 | ProjectService、AssetQueryService、DraftService、AssetCommandService、StructureService。按 DraftMark、Binding、原键 receipt 与 acknowledge 交付 | 编辑第 8 次提交后继续输入第 9 次，重开保留较新稿。坏图夹在两个好文件中时按独立键处理。 |
+| 实际用版与计划 | DependencyService、VersionService、UpdatePlanService，精确版本树、历史、比较、图谱、公共反馈 | 旧引用点开仍为林遥 V1。进入手改步骤重读 get，明确开始后发 STARTED。正式保存携带 Write.step 与原草稿次序。失败核对原键，不能重复建版。 |
+| 工作台 | PROJECTS、LIBRARY、EDIT 由 A 贡献。使用公共主题、图标、Typography、缩略图与离开保护 | 编辑中从正式分镜进入 GENERATE，脏稿不覆盖原提交。历史详情用 HISTORY，左右对照传同资产两个确切版本。 |
+
+## B · 生成、候选与输出
+
+已核对 `feature/B-S1-01-02@68194f3` 与 `feature/B-S1-03-04@5abedf7`。后者与 main 共同祖先为 `f479f70`。复用 generation 迁移、GenerationRepository、任务与发送意图、候选预登记、图片适配接口和模拟提供方。实际参与端、完整任务端口、设置及业务页面尚缺。详见[接入示例、事务约束和百炼风险](candidate-integration.md)。
+
+| 交接点 | B 须交付 | 验收样例 |
+| --- | --- | --- |
+| B-S3-01～02 | CandidateParticipant.attach、lock、link，按 task、attempt、candidate、资源和修订复核。接 ResourceService.prepare 和 CandidateService.retain/adopt | 两次确认只采纳第二张。输入与原稿同时过期要一次展示，确认后再变则重新核对。link 拒绝回滚，两边计数一致。 |
+| B-S3-03～07、09 | GENERATE、TASK、CANDIDATE、FRAME、SETTINGS，GenerationPort.status/reconcile/quiesce/resume 与逐调用记录 | 候选已出但未采纳时后继继续等。未知不重发。已确认归档失败时只恢复本地保存。生成成功但下载失败记录交付失败，禁止自动再次付费。 |
+| B-S2-02～05、B-S3-10 | PAGE、EXPORT、PNG 逐页渲染、预览与启动时两次 freezeExport、原件读取、确切授权和逐文件发布、finally 释放 | 乙页上格换甲 V2，下格仍为丁 V1。移走原件后整批零发布，拒绝覆盖时目标字节不变。部分成功不得重发已完成文件。 |
+
+## 两条链实际进度
+
+**离线手工链**　DemoProject 在真实临时库保存小说、三章、人物场景、脚本、三分镜、手工 PNG 和两页。核实依赖后修改角色，保留丁图。VerificationRoundTest、PageOutputTest 和 PlanProbe 使用正式冻结、读取与释放，输出授权及中断恢复另做文件专项。A 的人机编辑链和 B 的 PNG 成品渲染、回读未接通。
+
+**模拟生成链**　[组合探针](combination/BCompatibilityTest.java) 在独立副本走 B 的真实预览、任务、发送意图和 MockImageProvider，验证重复提交只有一次派发。通过测试参与端衔接 Core 后正式采纳与重开，B 自有候选仍为 EXPECTED。另以 PlanAdoptionTest 和 PlanProbe 验证角色变更、影响、计划、候选、正式结果、指定格位换图、比较、重开。两段尚未串成三方应用内的一次操作。未改成员分支、未读密钥、未外发生成。
+
+## D7～D11
+
+| 日期 | 复验安排与放行条件 |
+| --- | --- |
+| D7 | 当前可分段复验，完整双链风险高。先做 INT-S3-06。A 和 B 在联合时段前交齐上述实现、停稳与失败续作，三人用同一提交复演两链、负例和手动三平台 CI，才可提验 INT-S3-05。否则留差异单，D8 优先补。 |
+| D8 | 组长修阻断、试装包、独立进程中断与重启，补历史正式验收。A 复验章节、草稿、多选。B 复验响应与任务恢复，缺授权只测离线。 |
+| D9 | 双端凭据及授权、性能和内存预算、页序交错、目录授权与发布故障。百炼的账号、地域、模型、素材许可、次数和费用上限另行确认。 |
+| D10 | 锁定同版候选，补入口、回归两链和全部 P0，手动三平台 CI，缺失证据逐项登记。 |
+| D11 | Windows 11 x86-64 与 Apple Silicon 实机打包、启动、项目双向移交、来源许可与贡献核对、演示签收。 |
+
+### 后续扩展评估
+
+按[首版范围与扩展池](release-scope-review.md#pool)执行。本轮均未扩建。
+
+- 项目健康检查可先复用只读资源、影响和计划计数。扫描须可中止，费用统计区分币种与缺报。
+- 全局搜索需确定正文、历史、停用和版本范围，评测索引体积、中文命中和编辑后的更新成本。目前资源树仅按名称查找。
+- 项目备份优先验证停稳后一致副本、恢复到新目录及完整性，明确排除凭据、会话和外部授权。不能直接热拷贝正在写入的库。
+- 参考图生成涉及素材授权、外发确认、图片预算、模型能力和新来源证据。维持已批单图文字生成边界。
+- 自动分章建议由 A 按 P1 评估，验证不丢字、不改序、可纠错和回退。PDF 由 B 按 P1 评估，复用冻结与版面，补字体许可、打包、跨平台阅读和故障用例。先保 PNG。

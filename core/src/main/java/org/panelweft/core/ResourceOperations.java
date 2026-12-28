@@ -27,6 +27,8 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
     private final ExecutorService workers = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(64), Thread.ofPlatform().daemon().name("project-images-", 0).factory());
     private volatile Session detached;
+    private record CheckKey(Session session, ResourceId resource) {}
+    private final Map<CheckKey, CompletionStage<Result<ImageInfo>>> pending = new HashMap<>();
 
     @FunctionalInterface
     public interface FileIdentity {
@@ -196,13 +198,65 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
     }
 
     @Override public CompletionStage<Result<ImageInfo>> inspect(Query query, ResourceId id) {
-        return schedule(query.session(), files -> inspect(files, query.session(), id));
+        var key = new CheckKey(query.session(), id);
+        synchronized (pending) {
+            var check = pending.computeIfAbsent(key, ignored ->
+                    schedule(query.session(), files -> inspect(files, query.session(), id)));
+            check.whenComplete((result, error) -> {
+                synchronized (pending) { pending.remove(key, check); }
+            });
+            return check.thenApply(result -> result);
+        }
     }
 
     private Result<ImageInfo> inspect(ResourceFiles files, Session session, ResourceId id) {
         var result = observe(files, session, id, true);
         if (result.status() != Status.OK) return fail(result.problem().code());
         return ok(result.value().row().observed(result.value().access()));
+    }
+
+    /** Re-read immutable content outside a write transaction. Revalidate the raw snapshot and
+     * graph revisions before committing the access metadata together with its issue deltas. */
+    CompletionStage<Result<Unit>> verifyContent(Session session, Ref exact) {
+        return schedule(session, files -> {
+            while (accepts(session)) {
+                var snapshot = read(session, () -> ContentCheck.read(exact));
+                if (snapshot == null) return fail(Code.VERSION_MISSING);
+                var observed = snapshot.access();
+                if (snapshot.previous() == observed) return ok(Unit.DONE);
+                var plan = DependencyPlan.content(transactions, session, exact, observed).toCompletableFuture().join();
+                List<Event> changes = write(session, () -> {
+                    if (!plan.current() || !snapshot.update(observed)) return null;
+                    VersionWriter.advance();
+                    return plan.commitResource(session);
+                });
+                if (changes == null) continue;
+                for (var change : changes) events.publish(change);
+                return ok(Unit.DONE);
+            }
+            return fail(Code.SESSION_INVALID);
+        });
+    }
+
+    /** One resource at a time. Session handover can stop the scan between any two items. */
+    public CompletionStage<Void> scan(Session session, List<Ref> suspects) {
+        return CompletableFuture.runAsync(() -> {
+            if (!accepts(session)) return;
+            var versions = new LinkedHashSet<>(suspects);
+            versions.addAll(read(session, () -> sql().query(
+                    "SELECT asset_id,id FROM asset_version WHERE content_access<>'AVAILABLE'",
+                    row -> LinkRepository.ref(row.getString(1), row.getString(2)))));
+            for (var ref : versions) {
+                if (!accepts(session)) return;
+                verifyContent(session, ref).toCompletableFuture().join();
+            }
+            var images = read(session, () -> sql().query("SELECT id FROM resource WHERE retired=0 ORDER BY id",
+                    row -> new ResourceId(UUID.fromString(row.getString(1)))));
+            for (var id : images) {
+                if (!accepts(session)) return;
+                inspect(new Query(session, UUID.randomUUID()), id).toCompletableFuture().join();
+            }
+        });
     }
 
     record Observation(Stored row, Access access) {}
@@ -221,7 +275,8 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
             try (var ignored = files.read(stored, null)) {
                 observed = Access.AVAILABLE;
             } catch (IOException failure) {
-                observed = access(failure);
+                observed = files.verify(stored);
+                if (observed == Access.UNCHECKED || observed != access(failure)) return fail(Code.RESOURCE_BUSY);
             }
             if (record) recordObservation(session, stored, observed);
             return ok(new Observation(stored, observed));
@@ -283,7 +338,9 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
                 handedOff = true;
                 return ok(handle);
             } catch (IOException failure) {
-                recordObservation(session, stored, access(failure));
+                var confirmed = files.verify(stored);
+                if (confirmed == Access.UNCHECKED || confirmed != access(failure)) return fail(Code.RESOURCE_BUSY);
+                recordObservation(session, stored, confirmed);
                 return fail(failure instanceof AccessDeniedException ? Code.FORBIDDEN : Code.RESOURCE_UNREADABLE);
             } finally {
                 if (!handedOff) {
@@ -295,14 +352,22 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
     }
 
     @Override public CompletionStage<Result<Unit>> release(Session session, PreparationId prep) {
-        return schedule(session, files -> write(session, () -> ResourceLedger.release(session, prep)));
+        return releaseHold(session, () -> ResourceLedger.release(session, prep));
     }
 
     @Override public CompletionStage<Result<Unit>> releaseExport(Session session, UUID lease) {
-        return schedule(session, files -> write(session, () -> {
+        return releaseHold(session, () -> {
             dropExport(session, lease);
             return ok(Unit.DONE);
-        }));
+        });
+    }
+
+    // Release is a session-bound metadata write. A full decode queue or a cancelled consumer
+    // must not prevent cleanup once the caller has handed the lease back.
+    private CompletionStage<Result<Unit>> releaseHold(Session session, Supplier<Result<Unit>> task) {
+        if (!accepts(session)) return CompletableFuture.completedFuture(fail(Code.SESSION_INVALID));
+        return transactions.write(session.project().value(), session.id().value(), task, result -> true)
+                .handleAsync((result, error) -> error == null ? result : Results.storageFailure(error));
     }
 
     /** New commands only. A replay never calls this method or revalidates a consumed preparation. */
@@ -352,7 +417,12 @@ public final class ResourceOperations implements ResourceService, AutoCloseable 
         if (intent instanceof Collection<?> values) {
             for (Object value : values) if (value instanceof ResourceId id) ids.add(id);
             if (intent instanceof List<?> list && list.size() > 1 && list.getFirst() instanceof Ref base) {
-                if (list.get(1) instanceof Ref target) refs.add(target); // Switch or restore.
+                if (list.get(1) instanceof Ref target) {
+                    refs.add(target);
+                    for (var link : LinkRepository.links(target, 0)) {
+                        if (link.use() == Use.PANEL) refs.add(link.input());
+                    }
+                }
                 if (list.size() == 4 && list.get(1) instanceof Long revision && list.get(2) instanceof List<?> links) {
                     additions(refs, base, revision, links); // Correct effective links.
                 }
