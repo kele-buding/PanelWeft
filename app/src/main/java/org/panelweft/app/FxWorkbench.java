@@ -1,9 +1,7 @@
 package org.panelweft.app;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.EnumMap;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -17,13 +15,11 @@ import java.util.function.Supplier;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.value.ChangeListener;
-import javafx.geometry.Side;
 import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
-import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
@@ -59,17 +55,18 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     private final LocalTaskManager tasks;
     private final Desktop desktop;
     private final ChangeListener<Theme> globalTheme;
-    private final ContextMenu jobs = new ContextMenu();
-    private final Map<UUID, MenuItem> jobItems = new HashMap<>();
+    private final BottomPanel activity;
     private final PendingPanel pending;
     private final Set<Tab> executing = new HashSet<>();
     private final ViewRegistry registry = new ViewRegistry();
     private final BorderPane root = new BorderPane();
-    private final VBox tools = new VBox();
+    private SidePanels panels;
+    private Node inspector;
+    private final RecentGraphs recent = new RecentGraphs();
     private final ActivityBar navigation;
     private final TabPane tabs = new TabPane();
     private final Label status = StartViews.label("未打开项目", "status");
-    private final List<PaneHandle> handles = new ArrayList<>();
+    private final EmptyEditor editor = new EmptyEditor(tabs, this::overview, this::search);
     private final Map<TabAction, MenuItem> actions = new EnumMap<>(TabAction.class);
     private final MenuItem closeTab = new MenuItem("关闭标签页");
     private Location pendingFocus;
@@ -81,21 +78,18 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     private final ThemeManager themes;
     private final ThumbnailService thumbnails;
     private final WorkspacePanes panes;
-    private final Label project = Ui.label("", "project-name");
+    private final Button project = Ui.button("", Icon.HOME, this::overview);
     private final Label context = Ui.label("", "muted");
     private final Label mode = Ui.label("", "muted");
     private final Button search = Ui.icon(Icon.SEARCH, "搜索项目资源", this::search);
     private final Button left = Ui.icon(Icon.LEFT, "显示或隐藏工具面板", this::toggleLeft);
     private final Button right = Ui.icon(Icon.RIGHT, "显示或隐藏属性", () -> toggleRight());
-    private final Button bottom = Ui.icon(Icon.BOTTOM, "显示或隐藏图片预览", () -> toggleStrip());
+    private final Button bottom = Ui.icon(Icon.BOTTOM, "显示或隐藏底部面板", this::toggleStrip);
     private final javafx.animation.PauseTransition saveLayout =
             new javafx.animation.PauseTransition(javafx.util.Duration.millis(300));
     private boolean changes;
-    private ResourcesTree explorer;
-    private ResourcesTree projectTree;
     private org.panelweft.api.Subscription invalidations;
     private long route;
-    private Ref focused;
     private Optional<Session> previousSession = Optional.empty();
 
     FxWorkbench(ProjectRuntime runtime) { this(runtime, null); }
@@ -108,33 +102,40 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 "请求可能已执行并计费，离开后原图可能无法取回。仅在本地任务已停稳时继续离开？"));
         themes = new ThemeManager(root, desktop == null ? runtime.layout().theme() : desktop.themeProperty().get());
         navigation = new ActivityBar(desktop == null ? new SimpleBooleanProperty(false) : desktop.compactProperty(),
-                this::showJobs, () -> open(StartViews.SETTINGS), this::toggleTheme);
-        navigation.theme(themes.current());
+                this::showJobs, () -> open(StartViews.SETTINGS));
         globalTheme = (p, before, after) -> {
             if (!closed && themes.current() != after) themes.set(after);
         };
         if (desktop != null) desktop.themeProperty().addListener(globalTheme);
         thumbnails = new ThumbnailService(runtime.queries(), runtime.resources(), session);
-        panes = new WorkspacePanes(tabs, runtime.layout(), this::persist);
+        panes = new WorkspacePanes(editor, desktop == null ? runtime.layout() : UiPreferences.DEFAULT, this::persist);
         panes.onVisibilityChange(this::navigation);
         saveLayout.setOnFinished(e -> saveNow());
         themes.themeProperty().addListener((p, before, after) -> {
             if (desktop == null) persist();
             else desktop.themeProperty().set(after);
-            navigation.theme(after);
         });
         tasks = new LocalTaskManager(session, Platform::runLater, this::showJob);
+        activity = new BottomPanel(job -> tasks.cancel(job.session(), job.job()), () -> panes.strip(false));
         pending = new PendingPanel(runtime, this::hasEditor, () -> {
             if (selected() instanceof OverviewTab home) home.refreshRecovery();
         });
         var brand = Ui.label("PanelWeft", "brand");
         brand.setGraphic(Icon.PROJECT.node(20));
-        project.setMinWidth(0);
+        project.setId("project-home");
+        project.getStyleClass().addAll("project-name", "flat");
+        Ui.describe(project, "返回项目概览");
+        project.setMinWidth(36);
+        left.setId("toggle-left");
+        right.setId("toggle-right");
+        bottom.setId("toggle-bottom");
         project.setMaxWidth(260);
         context.setMinWidth(0);
         context.setMaxWidth(290);
         var bar = Ui.row(8, brand, menu(), Ui.spacer(), project, context, Ui.spacer(), search, left, right, bottom);
-        context.visibleProperty().bind(root.widthProperty().greaterThan(840));
+        brand.visibleProperty().bind(root.widthProperty().greaterThan(775));
+        brand.managedProperty().bind(brand.visibleProperty());
+        context.visibleProperty().bind(root.widthProperty().greaterThan(1024));
         context.managedProperty().bind(context.visibleProperty());
         bar.getStyleClass().add("app-bar");
         root.setTop(bar);
@@ -156,14 +157,13 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 Motion.cancel(previous.getContent());
                 page(previous).deactivate();
             }
-            releaseTools();
+            context.setText("");
             if (next != null && live(next)) {
                 var focus = pendingFocus == null ? page(next).location() : pendingFocus;
                 activate(page(next), focus);
                 if (previous != null) Motion.fade(next.getContent());
             } else {
-                focused = null;
-                docks();
+                editorChanged(null);
             }
             updateCommands();
             navigation();
@@ -182,12 +182,15 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     ThemeManager themes() { return themes; }
     ThumbnailService thumbnails() { return thumbnails; }
     WorkspacePanes panes() { return panes; }
-    private void persist() { changes = true; saveLayout.playFromStart(); }
+    private void persist() {
+        // Desktop saves the per-project snapshot after safe close. Standalone hosts own their preferences.
+        if (desktop == null && !closed) { changes = true; saveLayout.playFromStart(); }
+    }
     private void saveNow() {
         if (!changes) return;
         changes = false;
         var layout = panes.preferences(themes.current());
-        (desktop == null ? runtime.remember(layout) : desktop.remember(layout)).exceptionally(failed -> {
+        runtime.remember(layout).exceptionally(failed -> {
             Platform.runLater(() -> notifyUser("本机布局保存失败", Optional.empty()));
             return null;
         });
@@ -195,7 +198,9 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     void resetLayout() {
         navigation.reset();
-        panes.reset();
+        if (panels != null) panels.restore("library", UiPreferences.DEFAULT);
+        else panes.reset();
+        persist();
         if (selected() instanceof GraphTab g) g.canvas.dots(true);
     }
 
@@ -208,51 +213,27 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     void docks() {
         GraphTab graph = selected() instanceof GraphTab g ? g : null;
-        Node strip = graph == null ? null : graph.strip();
-        panes.content(!handles.isEmpty(), graph == null ? null : graph.inspector(), strip);
-        bottom.setDisable(strip == null);
-        right.setDisable(graph == null);
-        search.setDisable(session.get().isEmpty());
-        left.setDisable(session.get().isEmpty() && handles.isEmpty());
+        boolean projectOpen = session.get().isPresent();
+        activity.preview(graph == null ? null : graph.strip());
+        panes.content(panels != null && panels.available(), inspector, projectOpen ? activity : null);
+        bottom.setDisable(!projectOpen);
+        right.setDisable(inspector == null);
+        search.setDisable(!projectOpen);
+        left.setDisable(panels == null || !panels.available());
+        project.setDisable(!projectOpen);
         mode.setText(graph == null ? "" : "只读图谱");
     }
 
-    private void toggleLeft() {
-        if (panes.leftShown()) {
-            if (explorer != null) explorer.cancelPicker();
-            panes.left(false);
-        } else if (handles.isEmpty()) showExplorer();
-        else panes.left(true);
-    }
-
-    /** The overview has no dock by default. Attach the shared tree only on explicit request. */
-    void showExplorer() {
-        var scope = session.get();
-        if (scope.isEmpty()) return;
-        if (explorer == null) {
-            if (projectTree == null) projectTree = new ResourcesTree(runtime, this, scope.get(), focused);
-            explorer = projectTree;
-            explorer.select(focused);
-            handles.add(explorer);
-            tools.getChildren().addFirst(explorer.node());
-            VBox.setVgrow(explorer.node(), Priority.ALWAYS);
-            if (tools.getParent() != panes.tools) panes.tools.getChildren().setAll(tools);
-            VBox.setVgrow(tools, Priority.ALWAYS);
-        }
-        panes.revealTools();
-    }
+    private void toggleLeft() { panes.left(!panes.leftShown()); }
 
     private void search() {
-        showExplorer();
-        if (explorer != null) explorer.search();
+        var library = panels == null ? null : panels.library();
+        if (library != null) library.search();
     }
 
     void showCategory(Kind kind) {
-        showExplorer();
-        if (explorer != null) {
-            highlight(null);
-            explorer.showCategory(kind);
-        }
+        var library = panels == null ? null : panels.library();
+        if (library != null) library.showCategory(kind);
     }
 
     void showIssues(IssueKind kind) {
@@ -266,22 +247,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     void reveal(Path directory) { if (desktop != null) desktop.reveal(directory); }
     void copyPath(Path directory) { if (desktop != null) desktop.copyPath(directory); }
 
-    private static final String PICK_GRAPH = "在左侧搜索并选择资产，按 Enter 打开依赖图";
-
-    void pickerClosed() {
-        if (PICK_GRAPH.equals(status.getText())) status.setText(project.getText());
-    }
-
-    private void navigateGraph() {
-        if (focused != null) {
-            graph(focused, null);
-        } else {
-            showExplorer();
-            if (explorer != null) {
-                explorer.chooseGraph();
-                notifyUser(PICK_GRAPH, Optional.empty());
-            }
-        }
+    private void overview() {
+        session.get().ifPresent(scope -> open(StartViews.overview(scope)).thenAccept(this::failedRoute));
     }
 
     private void failedRoute(Result<Unit> result) {
@@ -290,17 +257,44 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         }
     }
 
-    void pick(Ref ref) {
-        focused = ref;
-        if (ref != null && selected() instanceof GraphTab g && g.ready() && g.scene.nodes().containsKey(ref)) {
-            g.select(ref, false);
-            g.canvas.center(ref);
-        }
+    String currentPanel() { return panels == null ? null : panels.current(); }
+    List<Ref> recentGraphs() { return recent.snapshot(); }
+
+    CompletionStage<Void> restorePanels(Session scope, String id, UiPreferences layout, List<Ref> graphs) {
+        CompletionStage<List<Ref>> valid = graphs.isEmpty() ? CompletableFuture.completedFuture(List.of())
+                : runtime.display().captions(new Query(scope, UUID.randomUUID()), Set.copyOf(graphs))
+                    .thenApply(reply -> reply.status() == Status.OK
+                            ? graphs.stream().filter(reply.value()::containsKey).toList() : List.<Ref>of())
+                    .exceptionally(error -> List.of());
+        return valid.thenAcceptAsync(refs -> {
+            if (closed || panels == null || session.get().filter(scope::equals).isEmpty()) return;
+            recent.restore(refs);
+            panels.restore(id, layout);
+            if (selected() instanceof GraphTab graph) graph.canvas.dots(panes.dots());
+            contextChanged(selected());
+        }, Platform::runLater);
     }
 
-    void highlight(Ref ref) {
-        focused = ref;
-        if (explorer != null) explorer.select(ref);
+    /** Inspector selection, graph center, history row and local tree selection are separate identities. */
+    void contextChanged(WorkspaceTab source) {
+        if (closed || panels == null || source != selected()) return;
+        Location at = switch (source) {
+            case null -> null;
+            case HistoryTab history -> history.resumeAt();
+            case ImpactTab impact -> impact.contextLocation();
+            case CompareTab ignored -> null; // Two versions, no unambiguous primary.
+            default -> source.location();
+        };
+        panels.context(at);
+    }
+
+    private void editorChanged(WorkspaceTab page) {
+        var target = page == null ? null : page.location();
+        if (target != null && target.view() == View.TRACE && target.exact() != null) recent.visit(target.exact());
+        contextChanged(page);
+        inspector = panels == null ? null : panels.inspect(registry, target,
+                page instanceof GraphTab graph ? graph.inspector() : null);
+        docks();
     }
 
     void updateDirty() {
@@ -361,16 +355,13 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         leaving = false;
         root.setDisable(false);
         tasks.resume();
-        jobs.getItems().clear();
-        jobItems.clear();
-        jobs.hide();
         var active = session.get();
         if (!active.equals(previousSession)) {
-            dropTree();
+            route++;
+            releaseSession();
             thumbnails.clear();
             active.ifPresent(scope -> invalidations = runtime.events().subscribe(active,
                     Set.of(org.panelweft.api.Topic.ISSUES_CHANGED), e -> thumbnails.invalidateCache()));
-            focused = null;
             previousSession = active;
         }
         project.setText("");
@@ -384,10 +375,10 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 }));
         status.setText(active.isPresent() ? "项目已打开" : "未打开项目");
         active.ifPresent(owner -> runtime.current().thenAcceptAsync(result -> {
-            if (result.status() == Status.OK && session.get().equals(active)) {
+            if (!closed && result.status() == Status.OK && session.get().equals(active)) {
                 result.value().ifPresent(c -> {
                     project.setText(c.project().name());
-                    project.setTooltip(new javafx.scene.control.Tooltip(c.project().name()));
+                    Ui.describe(project, "返回项目概览\n" + c.project().name());
                     status.setText(c.project().name());
                 });
             }
@@ -400,7 +391,11 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     @Override public void register(List<NavigationContribution> entries, List<ToolPaneProvider> panes,
                                    List<TabProvider> providers) {
         registry.register(entries, panes, providers);
-        buildNavigation();
+        if (previousSession.isPresent()) {
+            if (panels != null) panels.close();
+            panels = null;
+            buildNavigation();
+        }
     }
 
     static Icon icon(View view) {
@@ -420,67 +415,31 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     private void buildNavigation() {
-        navigation.begin();
-        var scope = session.get();
-        if (scope.isEmpty()) return;
-        navigation.add("overview", "概览", Icon.HOME, "项目概览",
-                () -> open(StartViews.overview(scope.get())).thenAccept(this::failedRoute));
-        var entries = new ArrayList<NavigationContribution>();
-        for (var entry : registry.entries()) {
-            if (entry.visible(scope)) entries.add(entry);
+        if (panels == null) {
+            navigation.begin();
+            session.get().ifPresent(scope -> {
+                panels = new SidePanels(scope, registry, navigation, panes,
+                        location -> open(location).thenAccept(this::failedRoute));
+                editor.library(registered(View.LIBRARY)
+                        ? () -> open(EvidenceViews.at(View.LIBRARY, scope, null)).thenAccept(this::failedRoute) : null);
+                if (desktop != null) panes.restore(UiPreferences.DEFAULT);
+            });
         }
-        var library = entries.stream().filter(e -> e.destination(scope).view() == View.LIBRARY)
-                .findFirst().orElse(null);
-        entries.remove(library);
-        navigation.add("library", "资产库", Icon.FOLDER, "资产库", () -> {
-            if (registered(View.LIBRARY) && library != null) {
-                open(library.destination(scope)).thenAccept(this::failedRoute);
-            } else if (explorer != null && panes.leftShown()) toggleLeft();
-            else showExplorer();
-        });
-        navigation.add("graph", "依赖图", Icon.GRAPH, "资产依赖图", this::navigateGraph);
-        contribution(entries, scope, "impact", "变更", Set.of(View.IMPACT));
-        contribution(entries, scope, "plan", "计划", Set.of(View.PLAN));
-        contribution(entries, scope, "generate", "AI 生成", Set.of(View.TASK, View.GENERATE));
-        contribution(entries, scope, "page", "排版", Set.of(View.PAGE));
-        for (var entry : entries) {
-            var view = entry.destination(scope).view();
-            if (view != View.PROJECTS && view != View.SETTINGS) {
-                addEntry(scope, entry, "extra-" + entry.key(), entry.label(), view);
-            }
-        }
-        navigation();
-    }
-
-    private void contribution(List<NavigationContribution> entries, Optional<Session> scope,
-                              String id, String text, Set<View> views) {
-        var item = entries.stream().filter(e -> views.contains(e.destination(scope).view())).findFirst();
-        item.ifPresent(entry -> {
-            entries.remove(entry);
-            addEntry(scope, entry, id, text, entry.destination(scope).view());
-        });
-    }
-
-    private void addEntry(Optional<Session> scope, NavigationContribution entry, String id, String text, View view) {
-        Runnable action = registered(view) ? () -> open(entry.destination(scope)).thenAccept(this::failedRoute) : null;
-        navigation.add(id, text, icon(view), entry.label(), action);
+        editorChanged(selected());
     }
 
     private void navigation() {
         if (closed) return;
-        var tab = selected();
-        navigation.select(tab == null ? null : tab.location().view(), explorer != null && panes.leftShown());
+        if (panels != null) panels.sync();
+        navigation.select(panes.leftShown() ? currentPanel() : null);
         ActivityBar.mark(left, "active-pane", panes.leftShown());
         ActivityBar.mark(right, "active-pane", panes.rightShown());
         ActivityBar.mark(bottom, "active-pane", panes.stripShown());
     }
 
-    private void showJobs(Button origin) {
-        if (jobs.isShowing()) jobs.hide();
-        else {
-            if (jobItems.isEmpty()) jobs.getItems().setAll(unavailable("当前没有后台任务"));
-            jobs.show(origin, Side.RIGHT, 2, 0);
-        }
+    private void showJobs() {
+        activity.tasks();
+        panes.strip(true);
     }
 
     private void toggleTheme() {
@@ -520,16 +479,17 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         var view = new Menu("视图");
         var attributes = command("显示或隐藏属性", Icon.RIGHT, this::toggleRight);
         attributes.disableProperty().bind(right.disableProperty());
-        var strip = command("显示或隐藏图片预览", Icon.BOTTOM, this::toggleStrip);
+        var strip = command("显示或隐藏底部面板", Icon.BOTTOM, this::toggleStrip);
         strip.disableProperty().bind(bottom.disableProperty());
         var toggle = command("切换浅色或深色主题", Icon.MOON, this::toggleTheme);
         var panel = command("显示或隐藏工具面板", Icon.LEFT, this::toggleLeft);
         panel.disableProperty().bind(left.disableProperty());
         panel.setAccelerator(KeyCombination.keyCombination("Shortcut+B"));
-        var overview = command("项目概览", Icon.HOME, () -> session.get().ifPresent(
-                scope -> open(StartViews.overview(scope)).thenAccept(this::failedRoute)));
-        overview.setAccelerator(KeyCombination.keyCombination("Shortcut+1"));
-        view.getItems().addAll(overview, command("资产依赖图", Icon.GRAPH, this::navigateGraph),
+        var overview = command("项目概览", Icon.HOME, this::overview);
+        overview.setAccelerator(KeyCombination.keyCombination("Shortcut+Shift+H"));
+        view.getItems().addAll(overview, command("依赖关系", Icon.GRAPH, () -> {
+                    if (panels != null) panels.show("graph");
+                }),
                 new SeparatorMenuItem(), panel, attributes, strip,
                 command("切换标准或紧凑导航栏", Icon.LEFT, navigation::toggleMode),
                 toggle, command("恢复默认布局", Icon.LAYOUT, this::resetLayout));
@@ -697,9 +657,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             if (ViewRegistry.sameTab(existing.location(), target)) {
                 if (existing instanceof GraphTab diagram) diagram.focus(issue);
                 if (tab == tabs.getSelectionModel().getSelectedItem()) {
-                    existing.activate(target);
-                    if (existing instanceof HistoryTab history) highlight(history.resumeAt().exact());
-                    else if (target.exact() != null) highlight(target.exact());
+                    activate(existing, target);
                     updateCommands();
                 } else {
                     // The selection listener performs exactly one activation at the requested slot.
@@ -761,45 +719,25 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     private void activate(WorkspaceTab tab, Location target) {
-        focused = tab instanceof GraphTab graph ? graph.selected : target.exact();
         tab.activate(target);
-        if (tab instanceof HistoryTab history) focused = history.resumeAt().exact();
         context.setText(tab instanceof GraphTab ? " /  资产依赖图" : switch (target.view()) {
             case TRACE -> " /  依赖追溯";
             case IMPACT -> " /  变更清单";
             default -> "";
         });
-        for (var provider : registry.panes()) {
-            if (target.view() == View.PROJECTS || !provider.supports(target)) continue;
-            var handle = provider.key().equals("app.resources") && projectTree != null
-                    ? projectTree : provider.create(target);
-            handles.add(handle);
-            if (handle instanceof ResourcesTree tree) {
-                projectTree = explorer = tree;
-                tree.select(focused);
-            }
-            tools.getChildren().add(handle.node());
-            VBox.setVgrow(handle.node(), Priority.ALWAYS);
-        }
-        panes.tools.getChildren().setAll(tools);
-        VBox.setVgrow(tools, Priority.ALWAYS);
-        docks();
+        editorChanged(tab);
     }
 
-    private void releaseTools() {
-        if (explorer != null) explorer.cancelPicker();
-        explorer = null;
-        panes.content(false, null, null);
-        context.setText("");
-        tools.getChildren().clear();
-        handles.stream().filter(handle -> handle != projectTree).forEach(PaneHandle::close);
-        handles.clear();
-    }
-
-    private void dropTree() {
+    private void releaseSession() {
         if (invalidations != null) invalidations.close();
-        if (projectTree != null) projectTree.close();
-        projectTree = explorer = null;
+        invalidations = null;
+        if (panels != null) panels.close();
+        panels = null;
+        inspector = null;
+        recent.restore(List.of());
+        activity.clear();
+        editor.library(null);
+        panes.content(false, null, null);
     }
 
     private boolean live(Tab tab) {
@@ -896,36 +834,15 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     @Override public void notifyUser(String message, Optional<Problem> reason) {
         if (closed) return;
         status.setText(reason.map(p -> Feedback.describe(p.code())).orElse(message));
+        activity.notice(status.getText());
         status.setTooltip(new javafx.scene.control.Tooltip(reason.map(p -> message + " · " + p.diagnostic()).orElse(message)));
         updateDirty();
     }
 
     @Override public void showJob(JobView job) {
         if (!closed && session.get().filter(job.session()::equals).isPresent()) {
-            if (jobItems.isEmpty()) jobs.getItems().clear();
-            var item = jobItems.computeIfAbsent(job.job(), id -> {
-                var button = new MenuItem();
-                button.setOnAction(event -> tasks.cancel(job.session(), id));
-                jobs.getItems().add(button);
-                return button;
-            });
-            var progress = job.progress();
-            String detail = switch (job.state()) {
-                case QUEUED, RUNNING -> progress.stage() + (progress.total() == null ? ""
-                        : " " + progress.completed() + "/" + progress.total());
-                case CANCELLING -> "正在取消";
-                case CANCELLED -> "已取消";
-                case COMPLETED -> "已完成";
-                case FAILED -> job.message() == null ? "未完成，请核对" : job.message();
-            };
-            boolean cancel = job.cancellable() && switch (job.state()) {
-                case QUEUED, RUNNING -> true;
-                default -> false;
-            };
-            String text = job.label() + " · " + detail;
-            item.setDisable(!cancel);
-            item.setText(text + (cancel ? "　取消" : ""));
-            status.setText(text);
+            activity.update(job);
+            status.setText(BottomPanel.describe(job));
         }
     }
 
@@ -945,19 +862,17 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         saveLayout.stop();
         saveNow();
         pending.clear();
-        jobs.hide();
         navigation.close();
         if (desktop != null) desktop.themeProperty().removeListener(globalTheme);
         tasks.close();
         var selected = tabs.getSelectionModel().getSelectedItem();
         if (selected != null) page(selected).deactivate();
-        releaseTools();
+        releaseSession();
         tabs.getTabs().forEach(tab -> {
             Motion.cancel(tab.getContent());
             page(tab).close();
         });
         tabs.getTabs().clear();
-        dropTree();
         thumbnails.close();
         themes.close();
     }

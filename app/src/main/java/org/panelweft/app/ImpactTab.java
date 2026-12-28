@@ -13,7 +13,7 @@ import org.panelweft.ui.*;
 final class ImpactTab extends EvidenceTab {
     private final TableView<Issue> table = new TableView<>();
     private final Map<UUID, Issue> selection = new LinkedHashMap<>();
-    private final Button plan = flat("更新预案", Icon.LAYOUT, () -> host.plan(List.copyOf(selection.values())));
+    private final Button plan = flat("更新预案", Icon.LAYOUT, this::startPlan);
     private final List<Issue> loaded = new ArrayList<>();
     private final ComboBox<String> filter = new ComboBox<>();
     private final Label totals = text("", "muted");
@@ -44,6 +44,7 @@ final class ImpactTab extends EvidenceTab {
     private String pathStatus = "";
     private UUID focused;
     private final Label preflight = text("");
+    private final Label planHint = text("", "accent");
     private final Button verify = Ui.icon(Icon.PAGE, "核实导出资源", this::verifyExport);
     private final ExportPreflight checks;
     private final Subscription notices;
@@ -78,7 +79,11 @@ final class ImpactTab extends EvidenceTab {
             bar.getChildren().add(all);
         }
         compact(680, more);
-        root.setTop(new VBox(bar, preflight));
+        planHint.setWrapText(true);
+        planHint.setPadding(new javafx.geometry.Insets(4, 12, 4, 12));
+        planHint.visibleProperty().bind(planHint.textProperty().isNotEmpty());
+        planHint.managedProperty().bind(planHint.visibleProperty());
+        root.setTop(new VBox(bar, planHint, preflight));
         reload.setOnFinished(e -> {
             if (visible && alive() && !deliveryBusy() && !checks.pending()) refresh();
         });
@@ -332,8 +337,31 @@ final class ImpactTab extends EvidenceTab {
     }
 
     void setFilter(IssueKind type) {
+        planHint.setText("");
         if (type == null) filter.getSelectionModel().selectFirst();
         else filter.getSelectionModel().select(kind(type));
+    }
+
+    void guidePlan() {
+        setFilter(null);
+        planHint.setText("勾选待处理的变更原因，再点「更新预案」选择处理方式和输入版本。");
+    }
+
+    private void startPlan() {
+        planHint.setText("");
+        host.plan(List.copyOf(selection.values()));
+    }
+
+    Location contextLocation() {
+        return detail == null ? location() : EvidenceViews.at(View.IMPACT, session, detail.output());
+    }
+
+    // The side panel supplies identity, never a Decision or a cached revision.
+    void focusIssue(UUID id) {
+        if (deliveryBusy()) return;
+        setFilter(null);
+        focused = id;
+        if (!loaded.isEmpty()) display();
     }
 
     private Issue selected() { return table.getSelectionModel().getSelectedItem(); }
@@ -415,6 +443,7 @@ final class ImpactTab extends EvidenceTab {
             displaying = false;
         }
         show(row);
+        if (row != null && exact != null) table.scrollTo(row);
         if (row == null) {
             pathStatus = "清单已更新";
             status();
@@ -426,7 +455,7 @@ final class ImpactTab extends EvidenceTab {
 
         // The immutable row already contains the complete issue history. Only its paths need a query.
         detail = issue;
-        if (visible && alive()) host.highlight(issue == null ? null : issue.output());
+        if (visible && alive()) host.contextChanged(this);
         pathPages.clear();
         pathStatus = "";
         controls.setVisible(issue != null);

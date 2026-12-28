@@ -10,14 +10,16 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
 
     static void install(ProjectRuntime runtime, FxWorkbench host) {
         var evidence = new EvidenceViews(runtime, host);
-        var navigation = new ArrayList<>(StartViews.navigation());
-        navigation.add(1, new ProjectEntry("asset-editor.library", "资产库", View.LIBRARY));
-        navigation.add(2, evidence);
-        navigation.add(3, new ProjectEntry("app.plan", "更新计划", View.PLAN));
-        navigation.add(4, new ProjectEntry("generation.tasks", "AI 生成", View.TASK));
-        navigation.add(5, new ProjectEntry("generation.pages", "漫画排版", View.PAGE));
-        host.register(navigation, List.of(evidence.picker()),
-                List.of(new StartViews(runtime, host), evidence));
+        host.register(evidence.navigation(), evidence.panels(), List.of(new StartViews(runtime, host), evidence));
+    }
+
+    List<NavigationContribution> navigation() {
+        return List.of(new ProjectEntry("asset-editor.library", "资产库", View.LIBRARY),
+                new ProjectEntry("app.graph", "依赖关系", View.TRACE), this,
+                new ProjectEntry("app.plan", "更新计划", View.PLAN),
+                new ProjectEntry("generation.tasks", "AI 生成", View.TASK),
+                new ProjectEntry("generation.pages", "漫画排版", View.PAGE),
+                StartViews.navigation().getFirst());
     }
 
     /** Keep the legacy module bundle signature. Only the application owns project entry. */
@@ -25,10 +27,11 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
                         NavigationContribution library, NavigationContribution tasks, NavigationContribution pages,
                         NavigationContribution settings, List<ToolPaneProvider> tools, List<TabProvider> providers) {
         var evidence = new EvidenceViews(runtime, host);
-        var navigation = List.of(library, evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
+        var navigation = List.of(library, new ProjectEntry("app.graph", "依赖关系", View.TRACE),
+                evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
                 tasks, pages, settings);
         var panes = new ArrayList<>(tools);
-        panes.addFirst(evidence.picker());
+        panes.addAll(0, evidence.panels());
         var tabs = new ArrayList<TabProvider>();
         var start = new StartViews(runtime, host);
         tabs.add(evidence);
@@ -119,13 +122,21 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
         };
     }
 
-    ToolPaneProvider picker() {
-        return new ToolPaneProvider() {
-            @Override public String key() { return "app.resources"; }
+    List<ToolPaneProvider> panels() {
+        return List.of(
+                panel("app.resources", View.LIBRARY, s -> new ResourcesTree(runtime, host, s)),
+                panel("app.dependencies", View.TRACE, s -> new DependencyPanel(runtime, host, s)),
+                panel("app.changes", View.IMPACT, s -> new ChangesPanel(runtime, host, s)),
+                panel("app.plans", View.PLAN, s -> new PlansPanel(runtime, host, s)));
+    }
+
+    private static SidePanelProvider panel(String key, View activity,
+                                           java.util.function.Function<Session, SidePanelHandle> factory) {
+        return new SidePanelProvider() {
+            @Override public String key() { return key; }
+            @Override public View activity() { return activity; }
             @Override public boolean supports(Location target) { return target.session() != null; }
-            @Override public PaneHandle create(Location target) {
-                return new ResourcesTree(runtime, host, target.session(), target.exact());
-            }
+            @Override public SidePanelHandle create(Location target) { return factory.apply(target.session()); }
         };
     }
 }

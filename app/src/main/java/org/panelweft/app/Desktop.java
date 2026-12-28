@@ -54,7 +54,7 @@ final class Desktop implements AutoCloseable {
         theme = new SimpleObjectProperty<>(catalog.layout().theme());
         compact.set(Boolean.parseBoolean(options.getProperty("compact")));
         reopen.set(Boolean.parseBoolean(options.getProperty("reopen")));
-        restore.set(Boolean.parseBoolean(options.getProperty("restore")));
+        restore.set(Boolean.parseBoolean(options.getProperty("restore", "true")));
         Motion.reducedProperty().set(Boolean.getBoolean("panelweft.reduceMotion")
                 || Boolean.parseBoolean(options.getProperty("reduced")));
         placement = WindowPlacement.read(options);

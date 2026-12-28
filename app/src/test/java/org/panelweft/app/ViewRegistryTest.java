@@ -27,7 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ViewRegistryTest {
     private final ViewRegistry registry = new ViewRegistry();
     private final StartViews pages = new StartViews(null, null);
-    private final org.panelweft.ui.ToolPaneProvider tools = new EvidenceViews(null, null).picker();
+    private final org.panelweft.ui.ToolPaneProvider tools = new EvidenceViews(null, null).panels().getFirst();
 
     @Test void jointRegistrationRequiresAllModuleRoutesInAdditionToFiveCoreViews() {
         var evidence = new EvidenceViews(null, null);

@@ -9,7 +9,8 @@ import org.panelweft.api.*;
 import org.panelweft.ui.*;
 
 /** A per-project allowlist of read-only entry points. No command, session or module state is serialized. */
-record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences panes, boolean overviewTree) {
+record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences panes,
+                        String panel, List<Ref> recent, boolean blank) {
     record Entry(Location location, boolean graph) {}
     private static final int LIMIT = 200;
     private static final Set<View> SAFE = Set.of(View.PROJECTS, View.LIBRARY, View.HISTORY, View.COMPARE,
@@ -35,11 +36,35 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
             if (pane.getSelectionModel().getSelectedItem() == tab) active = entries.size();
             entries.add(new Entry(at, page instanceof GraphTab));
         }
-        if (active >= 0 && entries.get(active).location().view() == View.PROJECTS && host.panes().leftShown()) {
-            data.setProperty("overviewTree", "true");
-        }
+        if (pane.getTabs().isEmpty()) data.setProperty("blank", "true");
+        encodePanels(data, host.currentPanel(), host.recentGraphs());
         encode(data, scope.project(), entries, active);
         return data;
+    }
+
+    static void encodePanels(Properties data, String id, List<Ref> recent) {
+        if (id != null) data.setProperty("panel", id);
+        int index = 0;
+        for (var ref : recent) {
+            var key = "recent." + index++ + ".";
+            data.setProperty(key + "asset", ref.asset().value().toString());
+            data.setProperty(key + "version", ref.version().value().toString());
+            if (index == RecentGraphs.LIMIT) break;
+        }
+    }
+
+    private static List<Ref> recent(Properties data) {
+        var refs = new LinkedHashSet<Ref>();
+        for (int i = 0; i < RecentGraphs.LIMIT; i++) {
+            String key = "recent." + i + ".";
+            try {
+                UUID asset = uuid(data, key + "asset"), version = uuid(data, key + "version");
+                if (asset != null && version != null) refs.add(new Ref(new AssetId(asset), new VersionId(version)));
+            } catch (IllegalArgumentException invalid) {
+                // Isolate an invalid recent item from the usable editor routes.
+            }
+        }
+        return List.copyOf(refs);
     }
 
     static void encode(Properties data, ProjectId project, List<Entry> entries, int active) {
@@ -78,7 +103,7 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
         if (version != null && id == null || (view == View.COMPARE) != (other != null)
                 || view != View.PLAN && plan != null || step != null && plan == null
                 || (view == View.HISTORY || view == View.TRACE || view == View.COMPARE) && version == null
-                || id != null && !Set.of(View.HISTORY, View.TRACE, View.COMPARE, View.IMPACT).contains(view)
+                || id != null && !Set.of(View.LIBRARY, View.HISTORY, View.TRACE, View.COMPARE, View.IMPACT).contains(view)
                 || id != null && version == null || (slot != null || link != null) && version == null) {
             throw new IllegalArgumentException();
         }
@@ -91,7 +116,7 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
 
     static WorkspaceHistory decode(Properties data, Session scope) {
         List<Entry> tabs = new ArrayList<>();
-        if (data.isEmpty()) return new WorkspaceHistory(List.of(), -1, 0, null, false);
+        if (data.isEmpty()) return new WorkspaceHistory(List.of(), -1, 0, null, "library", List.of(), false);
         int index = -1, skipped = 0;
         try {
             if (!scope.project().value().equals(uuid(data, "project"))) throw new IllegalArgumentException();
@@ -109,15 +134,15 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
                 }
             }
         } catch (IllegalArgumentException corrupt) {
-            return new WorkspaceHistory(List.of(), -1, 1, null, false);
+            return new WorkspaceHistory(List.of(), -1, 1, null, "library", List.of(), false);
         }
         return new WorkspaceHistory(List.copyOf(tabs), index, skipped, UiPreferences.from(data),
-                Boolean.parseBoolean(data.getProperty("overviewTree")));
+                data.getProperty("panel", "library"), recent(data),
+                tabs.isEmpty() && skipped == 0 && Boolean.parseBoolean(data.getProperty("blank")));
     }
 
     /** Route checks are sequential because a newer user choice supersedes an in-flight workbench route. */
     CompletionStage<Integer> restore(FxWorkbench host, Session scope) {
-        if (panes != null) host.panes().restore(panes);
         var restored = new HashMap<Integer, Tab>();
         CompletionStage<Void> tail = CompletableFuture.completedFuture(null);
         for (int i = 0; i < tabs.size(); i++) {
@@ -133,7 +158,7 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
         }
         return tail.thenComposeAsync(ignored -> {
             int missed = skipped + tabs.size() - restored.size();
-            if (restored.isEmpty()) {
+            if (restored.isEmpty() && !blank) {
                 return host.open(StartViews.overview(scope)).thenApply(result -> {
                     if (result.status() != Status.OK) throw new IllegalStateException("概览不可用");
                     return missed;
@@ -141,9 +166,12 @@ record WorkspaceHistory(List<Entry> tabs, int active, int skipped, UiPreferences
             }
             if (restored.containsKey(active)) {
                 host.tabs().getSelectionModel().select(restored.get(active));
-                if (overviewTree && restored.get(active).getUserData() instanceof OverviewTab) host.showExplorer();
             }
             return CompletableFuture.completedFuture(missed);
+        }, Platform::runLater).thenComposeAsync(missed -> {
+            if (panes == null) return CompletableFuture.completedFuture(missed);
+            // Opening the tabs above is replay, not a new sequence of user visits.
+            return host.restorePanels(scope, panel, panes, recent).thenApply(done -> missed);
         }, Platform::runLater);
     }
 }

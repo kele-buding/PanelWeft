@@ -5,6 +5,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import javafx.application.Platform;
+import javafx.beans.property.ReadOnlyObjectProperty;
+import javafx.beans.property.ReadOnlyObjectWrapper;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.scene.control.*;
@@ -28,8 +30,9 @@ final class PlanTab extends EvidenceTab {
     private final ThumbnailView thumbnail = new ThumbnailView(host.thumbnails(), Icon.IMAGE.node());
     private final Subscription notices;
     private final Map<UUID, Step> index = new LinkedHashMap<>();
-    private PlanEditor editor;
-    PlanEditor editor() { return editor; }
+    private final ReadOnlyObjectWrapper<PlanEditor> editor = new ReadOnlyObjectWrapper<>();
+    PlanEditor editor() { return editor.get(); }
+    ReadOnlyObjectProperty<PlanEditor> editorProperty() { return editor.getReadOnlyProperty(); }
     private Plan plan;
     private UUID focus;
     private boolean visible;
@@ -57,11 +60,11 @@ final class PlanTab extends EvidenceTab {
 
     EvidenceRead reader() { return new EvidenceRead(session, runtime::session, Platform::runLater); }
 
-    private static String progress(Plan plan) {
+    static String progress(Plan plan) {
         return plan.ordered().stream().filter(s -> s.state() == StepState.DONE).count() + " / " + plan.ordered().size();
     }
 
-    private static String summary(Plan plan) {
+    static String summary(Plan plan) {
         var groups = plan.ordered().stream().collect(Collectors.groupingBy(Step::state, Collectors.counting()));
         if (groups.getOrDefault(StepState.DONE, 0L) == plan.ordered().size()) return "全部完成";
         return List.of(StepState.READY, StepState.RUNNING, StepState.AWAITING_ACCEPTANCE,
@@ -197,7 +200,7 @@ final class PlanTab extends EvidenceTab {
     }
 
     @Override void refresh() {
-        if (editor != null) { editor.recheckPreview(); return; }
+        if (editor() != null) { editor().recheckPreview(); return; }
         if (id == null) { list(true); return; }
         status.setText("正在核对计划…");
         read.start(q -> runtime.plans().get(q, id), item -> {
@@ -455,8 +458,8 @@ final class PlanTab extends EvidenceTab {
     void choose(List<Issue> scope) {
         if (dirty()) { status.setText("已有未确认的预案，请继续修改或先取消原预案。"); return; }
         pages.clear();
-        editor = new PlanEditor(this, scope);
-        editor.start();
+        editor.set(new PlanEditor(this, scope));
+        editor().start();
         host.updateDirty();
     }
 
@@ -467,15 +470,15 @@ final class PlanTab extends EvidenceTab {
     }
 
     private void clearEditor() {
-        if (editor != null) editor.close();
-        editor = null;
+        if (editor() != null) editor().close();
+        editor.set(null);
         host.updateDirty();
     }
 
     void cancel() {
-        var prior = editor;
+        var prior = editor();
         host.confirm("取消预案", "放弃本次范围与前置选择？已保存的计划不受影响。").thenAccept(answer -> {
-            if (alive() && answer.status() == Status.OK && answer.value() && editor == prior && !deliveryBusy()) {
+            if (alive() && answer.status() == Status.OK && answer.value() && editor() == prior && !deliveryBusy()) {
                 clearEditor();
                 list(true);
             }
@@ -483,10 +486,10 @@ final class PlanTab extends EvidenceTab {
     }
 
     void back() {
-        var prior = editor;
+        var prior = editor();
         host.confirm("修改更新范围", "返回清单后将保留勾选项。再次进入预案时需重新选择前置和处理方式。")
                 .thenAccept(answer -> {
-                    if (alive() && answer.status() == Status.OK && answer.value() && editor == prior && !deliveryBusy()) {
+                    if (alive() && answer.status() == Status.OK && answer.value() && editor() == prior && !deliveryBusy()) {
                         clearEditor();
                         list(true);
                         open(View.IMPACT, null);
@@ -500,14 +503,14 @@ final class PlanTab extends EvidenceTab {
             default -> Feedback.describe(code);
         });
     }
-    @Override public boolean dirty() { return super.dirty() || editor != null; }
+    @Override public boolean dirty() { return super.dirty() || editor() != null; }
     @Override public CompletionStage<Result<Leave>> requestLeave() {
-        if (deliveryBusy() || editor == null) return super.requestLeave();
-        leaving = editor.revision();
+        if (deliveryBusy() || editor() == null) return super.requestLeave();
+        leaving = editor().revision();
         return FxWorkbench.success(Leave.DISCARD);
     }
     @Override public CompletionStage<Result<Unit>> discardConfirmed() {
-        if (deliveryBusy() || editor == null || leaving != editor.revision()) {
+        if (deliveryBusy() || editor() == null || leaving != editor().revision()) {
             return FxWorkbench.failure(Code.STATE_CONFLICT, "请重新核对预案");
         }
         clearEditor();
@@ -530,7 +533,7 @@ final class PlanTab extends EvidenceTab {
         read.invalidate();
         detail.invalidate();
         captions.invalidate();
-        if (editor != null) editor.close();
+        if (editor() != null) editor().close();
         thumbnail.close();
         super.close();
     }
