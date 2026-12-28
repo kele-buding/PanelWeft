@@ -94,10 +94,15 @@ public final class EditorTestKit {
     /** Advances an existing text asset to a new version with a fresh draft mark. */
     public static Ref reviseText(ContractFixture fixture, Session session, Ref base, Kind kind,
                                  String name, String text, long baseLinkRevision) {
+        return reviseText(fixture, session, base, kind, name, text, baseLinkRevision, null);
+    }
+
+    public static Ref reviseText(ContractFixture fixture, Session session, Ref base, Kind kind,
+                                 String name, String text, long baseLinkRevision, String sourceNote) {
         DraftId draft = new DraftId(UUID.randomUUID());
         DraftMark mark = new DraftMark(draft, 1);
         AssetEdit edit = new AssetEdit(kind, base, baseLinkRevision, name, new TextContent(text, "", ""),
-                java.util.List.of(), null, null, null);
+                java.util.List.of(), null, sourceNote, null);
         var saved = fixture.commands().save(new Write(session, new OperationId(UUID.randomUUID()),
                 null, mark, null), edit).toCompletableFuture().join();
         assertEquals(Status.OK, saved.status());

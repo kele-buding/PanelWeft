@@ -51,6 +51,17 @@ public final class DelayedDetailQueries implements AssetQueryService {
     public void releaseNext() {
         Held next = held.poll();
         if (next == null) throw new IllegalStateException("no held detail");
+        complete(next);
+    }
+
+    /** Completes the most recently held detail first. */
+    public void releaseLast() {
+        Held next = held.pollLast();
+        if (next == null) throw new IllegalStateException("no held detail");
+        complete(next);
+    }
+
+    private void complete(Held next) {
         delegate.detail(new Query(next.query.session(), java.util.UUID.randomUUID()), next.ref)
                 .whenComplete((result, error) -> {
                     if (error != null || result == null) next.answer.completeExceptionally(error);

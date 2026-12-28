@@ -186,6 +186,18 @@ class SettingsEditorControllerTest {
         assertEquals(Status.CHECK, again.status());
         assertEquals(3, fixture.inspect(session.project()).versions());
 
+        // Rebase requires showing the current official version first; zero writes before confirmation.
+        var blocked = controller.rebaseAndSave().toCompletableFuture().join();
+        assertEquals(Status.FAILED, blocked.status());
+        assertEquals(Code.STATE_CONFLICT, blocked.problem().code());
+        assertEquals(3, fixture.inspect(session.project()).versions());
+        var preview = controller.loadRebasePreview().toCompletableFuture().join();
+        assertEquals(Status.OK, preview.status());
+        assertEquals(v2, preview.value().info().ref());
+        assertTrue(controller.rebaseReady());
+        assertTrue(controller.rebaseComparisonText().contains("当前正式稿"));
+        assertTrue(controller.rebaseComparisonText().contains("本地稿"));
+
         var rebased = controller.rebaseAndSave().toCompletableFuture().join();
         assertEquals(Status.OK, rebased.status());
         assertEquals(4, fixture.inspect(session.project()).versions());

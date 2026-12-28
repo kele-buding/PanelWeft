@@ -35,6 +35,8 @@ public final class RecordingWorkbench implements Workbench {
     public final Map<View, TabProvider> routes = new EnumMap<>(View.class);
     public boolean registered;
     public Result<Unit> openResult = new Result<>(org.panelweft.api.Status.OK, Unit.DONE, null);
+    /** Optional route check run before accepting an open (mirrors FxWorkbench's RouteChecks). */
+    public java.util.function.Function<Location, Result<Unit>> openCheck;
 
     @Override
     public void register(List<NavigationContribution> entries, List<ToolPaneProvider> panes,
@@ -66,6 +68,12 @@ public final class RecordingWorkbench implements Workbench {
 
     @Override
     public CompletionStage<Result<Unit>> open(Location target) {
+        if (openCheck != null) {
+            Result<Unit> check = openCheck.apply(target);
+            if (check != null && check.status() != org.panelweft.api.Status.OK) {
+                return CompletableFuture.completedFuture(check);
+            }
+        }
         opened.add(target);
         return CompletableFuture.completedFuture(openResult);
     }

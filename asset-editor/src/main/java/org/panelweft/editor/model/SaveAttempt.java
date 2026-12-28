@@ -30,6 +30,8 @@ public final class SaveAttempt {
     private Receipt receipt;
     private Problem problem;
     private boolean terminalApplied;
+    private boolean applying;
+    private Result<org.panelweft.api.Lookup> lastLookup;
 
     public SaveAttempt(OperationId opId, Action action, DraftMark submitted, Write write,
                        Edit snapshot, long snapshotSeq, PendingCheck origin) {
@@ -54,6 +56,15 @@ public final class SaveAttempt {
     public Receipt receipt() { return receipt; }
     public Problem problem() { return problem; }
     public boolean terminalApplied() { return terminalApplied; }
+    public boolean applying() { return applying; }
+    public boolean beginApply() {
+        if (applying || terminalApplied) return false;
+        applying = true;
+        return true;
+    }
+    public void endApply() { applying = false; }
+    public Result<org.panelweft.api.Lookup> lastLookup() { return lastLookup; }
+    public void lastLookup(Result<org.panelweft.api.Lookup> lookup) { this.lastLookup = lookup; }
     public CompletionStage<Result<Receipt>> future() { return future; }
     public CompletableFuture<Result<Receipt>> completer() { return future; }
 

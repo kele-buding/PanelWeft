@@ -18,12 +18,16 @@ public final class EditorResults {
     }
 
     public static <T> Result<T> failed(Code code, String message) {
+        return failed(code, message, null);
+    }
+
+    public static <T> Result<T> failed(Code code, String message, String location) {
         Status status = switch (code) {
             case PENDING -> Status.UNKNOWN;
             case DUPLICATE_NAME, VERSION_CONFLICT, STRUCTURE_CONFLICT -> Status.CHECK;
             default -> Status.FAILED;
         };
-        return new Result<>(status, null, problem(code, message, null));
+        return new Result<>(status, null, problem(code, message, location));
     }
 
     public static <T> Result<T> failed(Code code) {
@@ -48,5 +52,20 @@ public final class EditorResults {
         if (stage == null) return completedFailure(Code.INTERNAL);
         return stage.handle((result, error) ->
                 error != null || result == null ? EditorResults.<T>failed(Code.PERSISTENCE_ERROR) : result);
+    }
+
+    /**
+     * A dispatched write whose future fails exceptionally is not a definitive failure:
+     * the command may have committed. Keep the original key and report UNKNOWN so callers
+     * verify through receipt()/creation()/current() before allowing a new operation.
+     */
+    public static <T> CompletionStage<Result<T>> guardWrite(CompletionStage<Result<T>> stage) {
+        if (stage == null) {
+            return completed(new Result<>(Status.UNKNOWN, null,
+                    problem(Code.PENDING, "写入结果待核对", null)));
+        }
+        return stage.handle((result, error) -> error != null || result == null
+                ? new Result<T>(Status.UNKNOWN, null, problem(Code.PENDING, "写入结果待核对", null))
+                : result);
     }
 }

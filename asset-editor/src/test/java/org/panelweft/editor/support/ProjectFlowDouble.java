@@ -49,6 +49,7 @@ public final class ProjectFlowDouble implements ProjectService {
     public CompletableFuture<Result<ProjectInfo>> heldCreate;
     public CompletableFuture<Result<Context>> heldOpen;
     public java.util.function.Function<CreateProject, Result<ProjectInfo>> createHandler;
+    public boolean failNextCreateWithException;
 
     public static <T> Result<T> ok(T value) {
         return new Result<>(Status.OK, value, null);
@@ -77,6 +78,10 @@ public final class ProjectFlowDouble implements ProjectService {
         }
         if (createHandler != null) {
             return CompletableFuture.completedFuture(createHandler.apply(request));
+        }
+        if (failNextCreateWithException) {
+            failNextCreateWithException = false;
+            return CompletableFuture.failedFuture(new RuntimeException("connection reset"));
         }
         Result<ProjectInfo> result = createResults.isEmpty() ? fail(Code.STATE_CONFLICT) : createResults.poll();
         return CompletableFuture.completedFuture(result);

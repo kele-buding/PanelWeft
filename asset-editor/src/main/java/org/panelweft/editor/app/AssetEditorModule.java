@@ -31,7 +31,7 @@ public final class AssetEditorModule {
         this.contributions = new EditorContributions(
                 List.of(new ProjectNavigation(), new LibraryNavigation()),
                 List.of(new ProjectToolPaneProvider(intents, workbench),
-                        new LibraryToolPaneProvider(services, intents, workbench)),
+                        new LibraryToolPaneProvider(services, intents, workbench, ui)),
                 List.of(tabs));
     }
 

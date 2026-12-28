@@ -1,6 +1,7 @@
 package org.panelweft.editor.ui;
 
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import javafx.geometry.Pos;
@@ -22,6 +23,7 @@ import org.panelweft.api.Result;
 import org.panelweft.api.Unit;
 import org.panelweft.editor.app.EditorServices;
 import org.panelweft.editor.model.ProjectForm;
+import org.panelweft.editor.model.ProjectFormState;
 import org.panelweft.editor.runtime.UiScheduler;
 import org.panelweft.editor.service.EditorResults;
 import org.panelweft.editor.service.ProjectEntryController;
@@ -36,10 +38,13 @@ import org.panelweft.ui.WorkspaceTab;
 
 /**
  * Project list, new-project form and UNKNOWN verification inside the workbench.
- * JavaFX controls are created lazily in content() so controller tests stay headless.
+ * The form is a plain model so controller/headless tests can drive it. JavaFX controls are
+ * created lazily in content(); the controller submission clears the form only while the
+ * fields still match the submitted snapshot, so newer typing is kept and stays leave-protected.
  */
 public final class ProjectsTab implements WorkspaceTab {
     private final ProjectEntryController controller;
+    private final ProjectFormState form = new ProjectFormState();
     private VBox root;
     private Label currentLabel;
     private Label statusLabel;
@@ -52,7 +57,8 @@ public final class ProjectsTab implements WorkspaceTab {
     private Button verifyButton;
     private Button openDirectoryButton;
     private Button refreshButton;
-    private Path chosenDirectory;
+    private boolean refreshing;
+    private ProjectForm pendingSubmitted;
     private boolean closed;
 
     public ProjectsTab(EditorServices services, Workbench workbench, UiScheduler ui) {
@@ -61,6 +67,11 @@ public final class ProjectsTab implements WorkspaceTab {
 
     public ProjectEntryController controller() {
         return controller;
+    }
+
+    /** The plain form state; UI listeners and tests both drive this model. */
+    public ProjectFormState form() {
+        return form;
     }
 
     private void onControllerChanged() {
@@ -82,14 +93,23 @@ public final class ProjectsTab implements WorkspaceTab {
 
         nameField = new TextField();
         nameField.setPromptText("项目名称（必填）");
+        nameField.textProperty().addListener((property, previous, next) -> {
+            if (!refreshing) form.name(next);
+        });
         descriptionField = new TextField();
         descriptionField.setPromptText("简介（可选）");
+        descriptionField.textProperty().addListener((property, previous, next) -> {
+            if (!refreshing) form.description(next);
+        });
         directoryField = new TextField();
         directoryField.setEditable(false);
         directoryField.setPromptText("项目目录（选择一个空文件夹）");
         var chooseButton = Ui.button("选择目录…", Icon.FOLDER, this::chooseDirectory);
         HBox.setHgrow(directoryField, Priority.ALWAYS);
         autoOpenBox = new CheckBox("创建后打开");
+        autoOpenBox.selectedProperty().addListener((property, previous, next) -> {
+            if (!refreshing) form.autoOpen(next);
+        });
         createButton = Ui.button("创建", Icon.PLUS, this::create);
         createButton.getStyleClass().add("primary");
         verifyButton = Ui.button("核对原创建结果", Icon.CHECK, this::verifyCreation);
@@ -122,33 +142,52 @@ public final class ProjectsTab implements WorkspaceTab {
         chooser.setTitle("选择空项目文件夹");
         var folder = root.getScene() == null ? null : chooser.showDialog(root.getScene().getWindow());
         if (folder != null) {
-            chosenDirectory = folder.toPath();
-            directoryField.setText(chosenDirectory.toString());
+            form.directory(folder.toPath());
             refresh();
         }
     }
 
-    private void create() {
-        var form = new ProjectForm(nameField == null ? "" : nameField.getText(),
-                descriptionField == null ? "" : descriptionField.getText(),
-                chosenDirectory, autoOpenBox != null && autoOpenBox.isSelected());
-        controller.create(form).whenComplete((result, error) -> {
-            if (root == null || closed) return;
-            if (error == null && result != null && result.status() == org.panelweft.api.Status.OK) {
-                nameField.clear();
-                descriptionField.clear();
-                directoryField.clear();
-                chosenDirectory = null;
+    /** Submits the current form snapshot; clears only when the form still matches on success. */
+    public void create() {
+        ProjectForm submitted = form.snapshot();
+        controller.create(submitted).whenComplete((result, error) -> {
+            if (closed) return;
+            if (error == null && result != null) {
+                if (result.status() == org.panelweft.api.Status.OK) {
+                    if (form.sameAs(submitted)) form.clear();
+                    pendingSubmitted = null;
+                } else if (result.status() == org.panelweft.api.Status.UNKNOWN) {
+                    pendingSubmitted = submitted;
+                }
             }
             refresh();
         });
         refresh();
     }
 
-    private void verifyCreation() {
+    /** Verifies an UNKNOWN creation, an UNKNOWN open, or retries a failed delivery acknowledgement. */
+    public void verifyCreation() {
+        if (controller.hasPendingDelivery()) {
+            controller.retryDelivery().whenComplete((result, error) -> {
+                if (root != null && !closed) refresh();
+            });
+            refresh();
+            return;
+        }
         var pending = controller.pendingCreation();
         if (pending != null) {
-            controller.verifyCreation(pending);
+            ProjectForm submitted = pendingSubmitted != null ? pendingSubmitted : form.snapshot();
+            controller.verifyCreation(pending).whenComplete((lookup, error) -> {
+                if (closed) return;
+                if (error == null && lookup != null && lookup.status() == org.panelweft.api.Status.OK) {
+                    var inner = lookup.value().outcome();
+                    if (inner.status() == org.panelweft.api.Status.OK && form.sameAs(submitted)) {
+                        form.clear();
+                    }
+                    if (inner.status() != org.panelweft.api.Status.UNKNOWN) pendingSubmitted = null;
+                }
+                refresh();
+            });
             refresh();
         } else if (controller.openPending()) {
             controller.verifyOpen();
@@ -173,19 +212,33 @@ public final class ProjectsTab implements WorkspaceTab {
 
     private void refresh() {
         if (root == null || closed) return;
-        var session = controller.currentSession();
-        currentLabel.setText(session == null ? "未打开项目"
-                : "当前项目：" + controller.currentProjectName() + "（" + EditorText.shortId(session.project().value()) + "）");
+        refreshing = true;
+        try {
+            var session = controller.currentSession();
+            currentLabel.setText(session == null ? "未打开项目"
+                    : "当前项目：" + controller.currentProjectName() + "（" + EditorText.shortId(session.project().value()) + "）");
+            if (!nameField.getText().equals(form.name())) nameField.setText(form.name());
+            if (!descriptionField.getText().equals(form.description())) descriptionField.setText(form.description());
+            String dir = form.directory() == null ? "" : form.directory().toString();
+            if (!directoryField.getText().equals(dir)) directoryField.setText(dir);
+            if (autoOpenBox.isSelected() != form.autoOpen()) autoOpenBox.setSelected(form.autoOpen());
+        } finally {
+            refreshing = false;
+        }
         recentList.getItems().setAll(controller.recent());
         recentList.refresh();
         boolean pending = controller.hasPendingCreation();
-        verifyButton.setVisible(pending || controller.openPending());
-        verifyButton.setText(pending ? "核对原创建结果" : "核对当前项目");
+        boolean delivery = controller.hasPendingDelivery();
+        verifyButton.setVisible(pending || controller.openPending() || delivery);
+        verifyButton.setText(delivery ? "重试确认交付" : pending ? "核对原创建结果" : "核对当前项目");
         createButton.setDisable(controller.creationInFlight() || controller.openInFlight());
         createButton.setText(pending ? "核对原创建结果" : "创建");
         nameField.setEditable(!pending);
         String status = controller.lastMessage();
         boolean error = false;
+        if (status != null && !status.isBlank() && controller.lastProblem() != null) {
+            status = status + "：" + EditorText.describe(controller.lastProblem());
+        }
         if (status == null || status.isBlank()) {
             if (controller.recentProblem() != null) {
                 status = "最近项目读取失败：" + EditorText.describe(controller.recentProblem());
@@ -243,16 +296,9 @@ public final class ProjectsTab implements WorkspaceTab {
 
     @Override public void deactivate() { }
 
-    private boolean formDirty() {
-        if (root == null) return false;
-        return (nameField != null && !nameField.getText().isBlank())
-                || (descriptionField != null && !descriptionField.getText().isBlank())
-                || chosenDirectory != null;
-    }
-
     @Override
     public boolean dirty() {
-        return controller.hasUnresolvedOperation() || formDirty();
+        return controller.hasUnresolvedOperation() || form.isDirty();
     }
 
     @Override
@@ -267,8 +313,10 @@ public final class ProjectsTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Leave>> requestLeave() {
+        // openInFlight is the handoff itself (the workbench calls prepareLeave from inside open());
+        // only a creation/delivery/open-verification result blocks leaving this page.
         if (controller.hasUnresolvedOperation()) return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
-        if (formDirty()) return EditorResults.completed(EditorResults.ok(Leave.DISCARD));
+        if (form.isDirty()) return EditorResults.completed(EditorResults.ok(Leave.DISCARD));
         return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
     }
 
@@ -277,12 +325,8 @@ public final class ProjectsTab implements WorkspaceTab {
         if (controller.hasUnresolvedOperation()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "创建或打开结果待核对"));
         }
-        if (root != null) {
-            nameField.clear();
-            descriptionField.clear();
-            directoryField.clear();
-        }
-        chosenDirectory = null;
+        form.clear();
+        pendingSubmitted = null;
         controller.clearForm();
         refresh();
         return EditorResults.completed(EditorResults.ok(Unit.DONE));

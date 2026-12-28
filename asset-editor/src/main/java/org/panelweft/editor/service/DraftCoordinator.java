@@ -3,6 +3,7 @@ package org.panelweft.editor.service;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -13,6 +14,7 @@ import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
 import org.panelweft.api.Edit;
+import org.panelweft.api.AssetEdit;
 import org.panelweft.api.Problem;
 import org.panelweft.api.Query;
 import org.panelweft.api.Receipt;
@@ -21,6 +23,7 @@ import org.panelweft.api.Session;
 import org.panelweft.api.Status;
 import org.panelweft.api.Unit;
 import org.panelweft.editor.model.DraftReconcile;
+import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftState;
 import org.panelweft.editor.model.SaveAttempt;
 import org.panelweft.editor.model.SaveStatus;
@@ -61,6 +64,7 @@ public final class DraftCoordinator implements AutoCloseable {
     private static final class PutInFlight {
         final DraftMark mark;
         final Edit snapshot;
+        final CompletableFuture<Result<DraftHead>> future = new CompletableFuture<>();
 
         PutInFlight(DraftMark mark, Edit snapshot) {
             this.mark = mark;
@@ -144,6 +148,13 @@ public final class DraftCoordinator implements AutoCloseable {
         changed();
     }
 
+    /** Explicit retry of the latest failed/stuck autosave; same sequence is retried only on request. */
+    public void retryAutosave() {
+        if (closed || !dirty || savePaused || inFlight != null || latestSnapshot == null) return;
+        cancelTimer();
+        scheduleAutosave();
+    }
+
     private void scheduleAutosave() {
         if (closed || !dirty || savePaused || inFlight != null || latestSnapshot == null) return;
         cancelTimer();
@@ -164,7 +175,10 @@ public final class DraftCoordinator implements AutoCloseable {
         var put = new PutInFlight(mark, latestSnapshot);
         inFlight = put;
         CompletionStage<Result<DraftHead>> stage = drafts.put(session, mark, put.snapshot);
-        EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> onPutResult(put, result)));
+        EditorResults.guardWrite(stage).whenComplete((result, error) -> ui.run(() -> {
+            put.future.complete(result);
+            onPutResult(put, result);
+        }));
     }
 
     /** Explicit flush: sends the current snapshot without waiting for the debounce timer. */
@@ -173,12 +187,19 @@ public final class DraftCoordinator implements AutoCloseable {
         if (mark == null || snapshot == null || !draftId.equals(mark.draft())) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "草稿标记不匹配"));
         }
-        if (inFlight != null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "暂存仍在进行"));
+        if (inFlight != null) {
+            if (inFlight.mark.equals(mark) && inFlight.snapshot.equals(snapshot)) return inFlight.future;
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "暂存仍在进行"));
+        }
         cancelTimer();
         var put = new PutInFlight(mark, snapshot);
         inFlight = put;
         CompletionStage<Result<DraftHead>> stage = drafts.put(session, mark, snapshot);
-        return EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> onPutResult(put, result)));
+        EditorResults.guardWrite(stage).whenComplete((result, error) -> ui.run(() -> {
+            put.future.complete(result);
+            onPutResult(put, result);
+        }));
+        return put.future;
     }
 
     private void onPutResult(PutInFlight put, Result<DraftHead> result) {
@@ -207,8 +228,12 @@ public final class DraftCoordinator implements AutoCloseable {
             lastProblem = result.problem();
             if (!dirty) {
                 // Already saved or discarded: a late failed put must not change the clean state.
+            } else if (put.mark.sequence() < sequence) {
+                // An older request failed while newer input is queued: schedule the latest snapshot.
+                status = SaveStatus.DIRTY;
+                scheduleAutosave();
             } else if (sequence > lastAckedSequence) {
-                // Keep the dirty input and the last verified draft; no automatic spin retry.
+                // The latest snapshot failed: keep input and the last verified draft; retry on request or next edit.
                 status = SaveStatus.DIRTY;
             } else {
                 status = SaveStatus.DRAFT_SAVED;
@@ -235,10 +260,9 @@ public final class DraftCoordinator implements AutoCloseable {
                 status = sequence <= lastAckedSequence ? SaveStatus.DRAFT_SAVED : SaveStatus.DIRTY;
                 if (sequence > lastAckedSequence) scheduleAutosave();
             } else {
-                // Keep input; retry the same mark/content later (put is idempotent).
+                // Keep input; do not spin on the same mark. Retry is explicit (retryAutosave) or next edit.
                 lastProblem = EditorResults.problem(Code.PENDING, "草稿结果待核对", null);
                 status = SaveStatus.DIRTY;
-                scheduleAutosave();
             }
             changed();
         }));
@@ -268,8 +292,15 @@ public final class DraftCoordinator implements AutoCloseable {
                 firstPendingAt = -1;
             } else {
                 dirty = true;
-                status = SaveStatus.DIRTY;
-                scheduleAutosave();
+                boolean alreadyStored = lastHead != null && lastHead.sequence() == sequence
+                        && status == SaveStatus.DRAFT_SAVED;
+                if (alreadyStored) {
+                    // The newer snapshot was already re-staged under a valid new sequence.
+                    firstPendingAt = -1;
+                } else {
+                    status = SaveStatus.DIRTY;
+                    scheduleAutosave();
+                }
             }
         } else if (dirty && latestSnapshot != null) {
             scheduleAutosave();
@@ -288,6 +319,158 @@ public final class DraftCoordinator implements AutoCloseable {
     public CompletionStage<Result<Optional<Draft>>> restore() {
         if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
         return EditorResults.guard(drafts.read(new Query(session, UUID.randomUUID()), draftId));
+    }
+
+    /**
+     * Safely rebinds a newer local snapshot after a formal save committed. Reads the stored draft:
+     * an exact match is reused; an older snapshot with the same content but old basis gets a fresh
+     * sequence; a higher sequence or different same-sequence content is a conflict and never overwritten.
+     */
+    public CompletionStage<DraftRebase> rebindAfterSave(DraftMark submitted, Edit rebound) {
+        if (closed) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+        return ui.deliver(() -> {
+            if (closed) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+            if (sequence <= submitted.sequence()) {
+                latestSnapshot = rebound;
+                return CompletableFuture.completedFuture(DraftRebase.NONE);
+            }
+            return EditorResults.guard(drafts.read(new Query(session, UUID.randomUUID()), draftId))
+                    .thenCompose(read -> ui.deliver(() -> {
+                        if (closed) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+                        if (read == null || read.status() != Status.OK) {
+                            lastProblem = EditorResults.problem(Code.PENDING, "草稿状态待核对，请重试核对原操作", null);
+                            changed();
+                            return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+                        }
+                        if (read.value().isEmpty()) {
+                            latestSnapshot = rebound;
+                            conflict = false;
+                            lastProblem = null;
+                            // No stored draft: stage the rebound snapshot under the current (newer) sequence.
+                            return persistRebound(rebound, DraftRebase.REBASED);
+                        }
+                        Draft stored = read.value().get();
+                        long storedSeq = stored.head().sequence();
+                        if (stored.edit().equals(rebound)) {
+                            latestSnapshot = rebound;
+                            lastAckedSequence = Math.max(lastAckedSequence, storedSeq);
+                            lastHead = stored.head();
+                            conflict = false;
+                            lastProblem = null;
+                            changed();
+                            return CompletableFuture.completedFuture(DraftRebase.REUSED);
+                        }
+                        if (storedSeq > sequence) {
+                            conflict = true;
+                            lastProblem = EditorResults.problem(Code.STATE_CONFLICT, "草稿序号已被更高输入占用，请核对", null);
+                            changed();
+                            return CompletableFuture.completedFuture(DraftRebase.CONFLICT);
+                        }
+                        if (storedSeq == sequence) {
+                            if (!sameContentIgnoringBase(stored.edit(), rebound)) {
+                                conflict = true;
+                                lastProblem = EditorResults.problem(Code.STATE_CONFLICT, "草稿同序内容不一致，已保留本地输入", null);
+                                changed();
+                                return CompletableFuture.completedFuture(DraftRebase.CONFLICT);
+                            }
+                            // Same local content with the old basis: discard only the verified stale
+                            // stored snapshot, allocate a fresh sequence, then stage the rebound input.
+                            return replaceStaleStored(rebound, storedSeq, true);
+                        }
+                        // Stored draft is an older snapshot of this draft: discard the stale snapshot
+                        // first, then keep the current sequence with the new basis.
+                        return replaceStaleStored(rebound, storedSeq, false);
+                    }));
+        });
+    }
+
+    /** Discards a verified stale stored snapshot, then stages the rebound local input. */
+    private CompletionStage<DraftRebase> replaceStaleStored(Edit rebound, long storedSequence, boolean allocateNewSequence) {
+        return discard(new DraftMark(draftId, storedSequence)).thenCompose(discarded -> ui.deliver(() -> {
+            if (!live()) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+            if (discarded.status() != Status.OK) {
+                conflict = true;
+                lastProblem = discarded.problem() != null ? discarded.problem()
+                        : EditorResults.problem(Code.PENDING, "旧草稿清理失败，已保留本地输入", null);
+                changed();
+                return CompletableFuture.completedFuture(DraftRebase.CONFLICT);
+            }
+            conflict = false;
+            lastProblem = null;
+            if (allocateNewSequence || sequence <= storedSequence) markNewEdit(rebound);
+            return persistRebound(rebound, DraftRebase.REBASED);
+        }));
+    }
+
+    /**
+     * Persists a rebound snapshot and verifies the result. If a previous put is still in flight
+     * the normal queued autosave handles it; deterministic failure keeps local input and reports
+     * the draft problem for explicit retry.
+     */
+    private CompletionStage<DraftRebase> persistRebound(Edit rebound, DraftRebase success) {
+        if (closed) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+        latestSnapshot = rebound;
+        changed();
+        if (inFlight != null) {
+            // An older-basis put is still running; onPutResult will schedule the newest snapshot.
+            return CompletableFuture.completedFuture(success);
+        }
+        cancelTimer();
+        var mark = new DraftMark(draftId, sequence);
+        var put = new PutInFlight(mark, rebound);
+        inFlight = put;
+        CompletionStage<Result<DraftHead>> stage = drafts.put(session, mark, rebound);
+        EditorResults.guardWrite(stage).whenComplete((result, error) -> ui.run(() -> {
+            put.future.complete(result);
+            onPutResult(put, result);
+        }));
+        return put.future.thenCompose(result -> ui.deliver(() -> {
+            if (!live()) return CompletableFuture.completedFuture(DraftRebase.READ_FAILED);
+            if (result.status() == Status.OK) {
+                lastAckedSequence = Math.max(lastAckedSequence, mark.sequence());
+                conflict = false;
+                return CompletableFuture.completedFuture(success);
+            }
+            if (result.problem() != null && result.problem().code() == Code.STATE_CONFLICT) {
+                conflict = true;
+                lastProblem = result.problem();
+                changed();
+                return CompletableFuture.completedFuture(DraftRebase.CONFLICT);
+            }
+            // Failed/UNKNOWN draft put keeps local input and dirty state; the save receipt itself is
+            // already committed, so return the rebase outcome and surface the draft problem.
+            lastProblem = result.problem() != null ? result.problem()
+                    : EditorResults.problem(Code.PENDING, "草稿改绑后暂存失败", null);
+            changed();
+            return CompletableFuture.completedFuture(success);
+        }));
+    }
+
+    private static boolean sameContentIgnoringBase(Edit first, Edit second) {
+        if (first instanceof AssetEdit a && second instanceof AssetEdit b) {
+            return a.kind() == b.kind() && a.name().equals(b.name()) && a.content().equals(b.content())
+                    && a.inputs().equals(b.inputs()) && Objects.equals(a.preparation(), b.preparation())
+                    && Objects.equals(a.sourceNote(), b.sourceNote())
+                    && Objects.equals(a.changeNote(), b.changeNote());
+        }
+        return first.equals(second);
+    }
+
+    /** Removes an untouched sequence-0 placeholder created by NewDraftOpener when the tab closes. */
+    public CompletionStage<Result<Unit>> discardPlaceholder() {
+        if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (sequence != 0 || dirty) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "草稿已有输入，不能按占位稿清理"));
+        }
+        return ui.deliver(() -> EditorResults.guardWrite(drafts.discard(session, new DraftMark(draftId, 0))))
+                .thenCompose(result -> ui.deliver(() -> {
+                    if (result.status() == Status.OK) {
+                        lastAckedSequence = Math.max(lastAckedSequence, 0);
+                        lastProblem = null;
+                        changed();
+                    }
+                    return CompletableFuture.completedFuture(result);
+                }));
     }
 
     /** Installs a restored draft snapshot; it stays dirty relative to the formal version. */
@@ -310,9 +493,9 @@ public final class DraftCoordinator implements AutoCloseable {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "草稿标记不匹配"));
         }
         cancelTimer();
-        return EditorResults.guard(drafts.discard(session, through)).whenComplete((result, error) -> ui.run(() -> {
-            if (!live()) return;
-            if (result.status() == Status.OK) {
+        var answer = new CompletableFuture<Result<Unit>>();
+        EditorResults.guardWrite(drafts.discard(session, through)).whenComplete((result, error) -> ui.run(() -> {
+            if (live() && result != null && result.status() == Status.OK) {
                 lastAckedSequence = Math.max(lastAckedSequence, through.sequence());
                 if (sequence <= through.sequence()) {
                     dirty = false;
@@ -322,7 +505,9 @@ public final class DraftCoordinator implements AutoCloseable {
                 }
                 changed();
             }
+            answer.complete(result);
         }));
+        return answer;
     }
 
     /**

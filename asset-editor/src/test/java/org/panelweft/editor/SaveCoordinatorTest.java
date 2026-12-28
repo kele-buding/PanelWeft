@@ -160,10 +160,8 @@ class SaveCoordinatorTest {
         assertEquals(1, controller.state().versionNumber());
         assertTrue(controller.dirty(), "输入 9 改绑后仍脏");
         assertEquals(SaveStatus.DIRTY, controller.saveStatus());
-        assertEquals(1, ui.pendingScheduled());
-
-        // Autosave of the newer input uses the rebound base (v1), not the old base.
-        ui.fireAll();
+        // The rebind already re-staged the newer input under a valid new sequence with the new base.
+        assertEquals(0, ui.pendingScheduled());
         var stored = fixture.drafts().read(new Query(session, UUID.randomUUID()), controller.draftId())
                 .toCompletableFuture().join().value().orElseThrow();
         assertEquals(3, stored.head().sequence());

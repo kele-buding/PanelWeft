@@ -29,6 +29,50 @@ Windows 11 x86-64、JDK 25 运行（`--release 21` 编译）、Maven Wrapper 3.9
 - 页面改用新公共 UI 组件：`Ui.button/Ui.icon/Ui.label/Ui.row/Ui.toolbar/Ui.spacer/Ui.badge`、`Icon.kind(kind)` 与状态徽标；`EditTab.location()` 在未保留 exact 时不再带 `position/linkPosition`，满足 `RouteChecks` 约束。
 - 真实 Core 的草稿 `submit` 行为已对照：`DraftOperations.submit`/`DraftHandoff.rebase` 与本地“先改绑再暂存第 9 次”的顺序一致；`DraftStore.Floor.accepts` 要求已绑定草稿的 `base` 指向绑定资产，本地 `onSaveOk` 已用回执 `saved` 重建后续快照。
 
+## PR #18 组长评审整改（2026-12-29）
+
+评审基于 `2c74f5b`，共 28 条行级意见。整改仍只改 `asset-editor` 源码与测试源集、本文件和 `d3-d4-a.md`，未改公共模块；保留原有提交历史。
+
+| 评审项 | 修复方法 | 回归测试 |
+| --- | --- | --- |
+| P1 项目页否决自身切换（#1） | `openInFlight` 不再计入 `hasUnresolvedOperation()`，`ProjectsTab.dirty/requestLeave` 只拦截创建/交付/打开核对等真正未决；切换失败或取消复位 | `ProjectReviewTest.projectSwitchHandoffIsNotVetoedByOwnLeaveCheck`、`failedSwitchKeepsOldContextAndFormProtectionStillWorks`、`creationAutoOpenCompletesWithActualPreviousSession` |
+| P1 同资产不同草稿领取回执（#2） | `ownsPending` 严格匹配 `DraftMark.draft == 当前草稿`、项目、`SAVE_ASSET`、提交序号（无本地稿时才按原键恢复）和目标资产；`recover`/`verifyUnknown` 统一登记/移除；`onSaveOk` 只按 `Binding.local` 改绑 | `SettingsReviewTest.pendingReceiptNeverLeaksToAnotherDraftOfTheSameAsset` |
+| P1 重载忽略放弃结果与新输入（#3） | `reloadFrom` 冻结请求代次、`DraftMark`、冲突依据与原序号；读取后、发起放弃前、应用前三次复核；`DraftCoordinator.discard` 在状态落实后完成 future；传入编辑变化即 `STATE_CONFLICT` 且不再放弃；失败/UNKNOWN 保留输入与草稿 | `SettingsReviewTest.reloadHonorsDiscardFailureAndAbortsWhenNewInputArrives` |
+| P1 后台回调直接刷新控件（#4） | 新增 `UiScheduler.deliver(Supplier<CompletionStage>)`；`SettingsEditorController` 保存应用、预览、重载、放弃、交付重试全部经 `ui.deliver` 回到 UI 队列；`SaveCoordinator` 的 ACK 回调与 `ProjectEntryController` 全部经调度器；执行前复核 `alive/closed/session` | `SettingsReviewTest.backgroundCompletionOnlyUpdatesStateOnUiQueue`、`ProjectReviewTest.verificationDeliversOnUiSchedulerAndResolvesOnce`、`NewDraftOpenerHonorsLivenessAndUiQueue` |
+| P1 关键绑定失败仍确认交付（#5） | `SaveCoordinator` 区分业务提交与应用：`onSaveOk` 异常/缺绑定/详情失败统一转 `EditorApplyException`，进入 `AWAITING_VERIFY` 保留原键与冻结输入、不 ACK、不换号；`SettingsEditorController` 先校验精确版本与 `versionNumber`，再一次性写入 `base + baseLinkRevision + assetId`；仅摘要失败降级 | `SettingsReviewTest.criticalApplyFailureKeepsPendingAndRetriesWithoutNewWrite`、`summaryOnlyFailureStillAppliesBinding` |
+| P1 核对成功覆盖清空名称与新描述（#6） | 仅当 `drafts.sequence() <= submitted.sequence()` 时从正式版回填表单；有较新输入（含空名称）时只更新正式身份/基准/修订，字段全部保留 | `SettingsReviewTest.unknownEditsKeepClearedNameAndRebindNewerDraftUnderNewSequence` |
+| P1 UNKNOWN 期间新稿同序冲突（#7） | `DraftCoordinator.rebindAfterSave`：读已落盘稿，内容完全一致复用；旧基准同内容先 `discard` 旧稿再用新序号 `putNow` 验证；更高序号或同序异内容返回 `CONFLICT` 保留输入；改绑超时返回 `READ_FAILED` 继续待核对 | 同上 |
+| P1 正式写异常完成误判失败（#8） | 新增 `EditorResults.guardWrite`：写入 future 异常 -> `UNKNOWN(PENDING)`；`SaveCoordinator.dispatch`、`ProjectEntryController.create/open`、`DraftCoordinator.put/discard`、`NewDraftOpener` 使用它；UNKNOWN 只按原键核对 | `SettingsReviewTest.writeFutureExceptionBecomesUnknownAndConcurrentVerifyAppliesOnce`、`ProjectReviewTest.exceptionalCreateFutureKeepsPendingCreation` |
+| P1 项目核对在后台改写页面（#9） | `ProjectEntryController` 所有读/写/核对/ACK 续接经 `UiScheduler.deliver`；`NewDraftOpener` 同样；`ProjectEntryController.verifyCreation` 按原键合并并发核对，`resolvedCreations`/`autoOpenedKey` 防止重复确认与重复打开 | `ProjectReviewTest.verificationDeliversOnUiSchedulerAndResolvesOnce` |
+| P1 新建草稿后台回调直接进入工作台（#10） | `NewDraftOpener` 注入 `UiScheduler` 与存活检查，UI 线程复核后再 `Workbench.open`；失败/过期忘掉意图并安全清理占位稿；`LibraryToolPaneProvider` 传面板 `alive` 与 `ui`，关闭后不反馈旧错误 | `ProjectReviewTest.newDraftOpenerHonorsLivenessAndUiQueue`、`newDraftOpenerFailureOnBackgroundStaysFailedWithoutOpen` |
+| P1 重编参考图丢失注释（#11） | `ReferenceSlot` 保留完整 `Link`（含 position/note/source 字段），`applyDetail`/`applyDraft` 统一保真，`toLink()` 输出未改动槽位原 Link；测试覆盖同一图片两个位置不同注释，保存与草稿恢复后逐项比对 | `SettingsReviewTest.referenceImageNotesAndPositionsSurviveSaveAndDraftRestore` |
+| P2 版本事件把历史页换成当前版（#12） | `EditTab.onEvent` 对只读历史页调用 `refreshPinned()` 重读原精确版本；`applyDetail(..., true)` 保持只读/定位并更新当前版提示；`LibraryTab.onEvent` 仅对相关资产、固定详情保持 exact | `BrowseReviewTest.pinnedHistoryPageStaysOnItsVersionAfterEvents` |
+| P2 ACK 失败无重试入口（#13） | `SaveCoordinator` 独立 `pendingAcks` 保留已应用终态与原键，`retryAcknowledge()` 只重试确认不重应用/不写新版本；面板显示「重试确认交付」 | `SettingsReviewTest.ackFailureIsRetryableWithoutReapplying` |
+| P2 连续核对重复应用（#14） | `SaveAttempt.applying` + `verifications` 按 `OpKey` 复用查询；应用进行中再次核对返回原结果，不二次详情读取/apply；`completed` 阻止已核对键再次恢复 | `SettingsReviewTest.writeFutureExceptionBecomesUnknownAndConcurrentVerifyAppliesOnce` |
+| P2 旧暂存失败漏掉排队输入（#15） | `DraftCoordinator.onPutResult`：旧序号失败且存在更高序号时合并调度最新稿；最新稿失败停止自动重试并提供 `retryAutosave()`/面板「重试暂存」；`started`/`UNKNOWN` 分支保持暂停与单在途 | `DraftCoordinatorTest`（原 7 项）+ 面板状态断言 |
+| P2 重定基准前未展示正式稿（#16） | `SettingsEditorController.loadRebasePreview()` 读取并展示当前稿/有效引用/引用修订与本地输入对照；`rebaseAndSave` 仅当 `rebaseReady()`（同一冲突、序号、Ref）时提交；编辑/取消/换稿使预览失效；同 Ref 的引用修订冲突文案标明「引用修订变化」 | `SettingsReviewTest.previewInvalidatedByNewEditBeforeRebase`、`sameRefConflictTextMentionsReferenceRevision`、`SettingsEditorControllerTest` 更新 |
+| P2 正式来源备注未回填/重载残留（#17） | `applyDetail` 回填 `sourceNote` 并清空每次变更说明；`applySaveOk` 在无更新输入时同步正式信息且仅在新建/恢复时清变更说明；草稿恢复保留草稿字段 | `SettingsReviewTest.sourceNoteRoundTripAndReloadClearsChangeNote` |
+| P2 版本历史请求取消详情（#18） | `AssetBrowserController` 拆分 `detailToken`/`versionsToken`；详情、版本加载互不取消；`versionsFor` 在详情返回时保留同资产已加载历史；换资产仍丢弃旧响应 | `BrowseReviewTest.versionHistoryAndDetailLoadIndependently` |
+| P2 重复打开当前版创建多个可写页（#19） | `EditTab.location()` 加载期间与可写态都保留稳定身份：草稿态用 draft id（asset 为空），普通编辑/当前 exact 打开保留 exact 并随保存后的 base 更新；`activate` 校验草稿/资产身份，拒绝把其他草稿静默套入本页 | `BrowseReviewTest.editableExactTabKeepsIdentityAndFollowsCurrentAfterSave`、`draftIdentityLocationBeforeAndAfterFirstSave`、`duplicateOpenLocationIdentityIsStableWhileLoadingAndAfterLoad` |
+| P2 新建未输入关闭留空稿（#20） | `SettingsEditorController` 记录 seq 0 占位稿来源，`close()` 仅对未编辑、无未决操作的占位稿调用 `discardPlaceholder()`；有输入或已保存的草稿保留 | `BrowseReviewTest.untouchedNewDraftPlaceholderIsCleanedOnClose` |
+| P2 首存恢复测试绕过真实路由（#21） | 新增带存在性校验的 `RecordingWorkbench.openCheck` 场景：有较新草稿时路由通过并按原键恢复；无稿时路由按设计 `STATE_CONFLICT`，由工作台 `PendingPanel`（组长侧）核对原键后按正式绑定定位；文档已列明入口分工 | `BrowseReviewTest.routeCheckRequiresDraftForRecovery` |
+| P2 资产库缺少打开编辑（#22） | 详情区为可编辑设定/原文提供「打开编辑」/历史「查看此版本」，通过 `Workbench.open` 传当前资产或精确历史 Ref；失败保留选择并提示 | `BrowseReviewTest.libraryOpenEditorRoutesCurrentAndHistoricalTargets` |
+| P2 版本历史续页请求号/加载更多（#23） | 保留首批 `Query` 与 revision，续页沿用同一请求号/过滤/修订/nextOffset；返回身份校验，`STALE_QUERY` 从头重读并去重；`LibraryTab` 提供「加载更多版本」并显示失败原因 | `BrowseReviewTest.versionHistoryPagingReusesRequestAndRecoversFromStaleRevision` |
+| P2 创建成功清掉新输入（#24） | `ProjectsTab` 抽出 `ProjectFormState`，提交时冻结 `ProjectForm` 快照，仅当表单仍与提交一致才清空；UNKNOWN 待核对与后续输入保留 | `ProjectReviewTest.creationSuccessKeepsNewerFormInput` |
+| P2 直接创建失败未确认交付（#25） | `ProjectEntryController` 对 FAILED 通过 `creation(key)` 核对完整持久问题后按空作用域确认；受理前拒绝/结果不一致不确认；ACK 失败保留 `pendingDeliveryKey` 可 `retryDelivery()`；`creation()` 并发核对合并为一个 | `ProjectReviewTest.failedCreationAcknowledgedOnlyWhenDurableProblemMatches`、`registrationPrecedingRejectionIsNotAcknowledged` |
+| P2 保存期间锁住全部字段（#26） | `SettingsEditorController.fieldsEditable()` 仅受只读/关闭约束，`SettingsEditorPane` 保存/UNKNOWN 期间仍可编辑；快照冻结与重复提交拦截不变 | `SettingsReviewTest.unknownEditsKeepClearedNameAndRebindNewerDraftUnderNewSequence`、`SettingsEditorPane` 改用该判断 |
+| P2 同名确认后果文案错误（#27） | `SettingsEditorPane.describeConflict` 按冻结快照是否带 `base` 区分「新建独立档案」与「为原资产 X 追加同名版本」；原 Evidence 校验不变 | `SettingsReviewTest.duplicatePromptExplainsActualTarget` |
+| P3 核对按钮统一提示已核对（#28） | `SettingsEditorPane.verifyMessage` 区分查询异常/失败、内层 PENDING、CHECK、FAILED、应用进行中与已应用；面板按结果反馈 | `SettingsReviewTest.verifyMessagesDistinguishOutcomes` |
+
+新增回归测试类：`SettingsReviewTest`(14)、`ProjectReviewTest`(10)、`BrowseReviewTest`(8)，新增测试替身：`QueuedUiScheduler`、`ToggleFailQueries`、`ToggleFailDrafts`、`ToggleFailProjects`、`ExceptionalSaveCommands`，并扩展 `DelayedDetailQueries`、`ProjectFlowDouble`、`RecordingWorkbench`。
+
+### 本轮执行结果与待联调
+
+- 环境：Windows 11 x86-64，JDK 25 运行（`--release 21`），Maven Wrapper 3.9.11，离线依赖。
+- `.\mvnw.cmd -o -B -ntp -pl asset-editor -am test`：asset-editor 137 项全部通过（原 104 + 新增 33），失败/错误/跳过 0；上游 core-api/persistence/core/ui-common 及其测试通过。
+- `.\mvnw.cmd -o -B -ntp verify`：9 个模块全部 SUCCESS（结果见提交前记录）。
+- 以上均为控制器/状态机与模块替身的 headless 验证；真实 JavaFX 实窗、真实 Core SQLite 持久事务与 app 全量装配仍属待联调项（见下节与 `d3-d4-a.md`），不以此替代实窗验证。
+
 ## 暂缓 / 待联调（未做，不虚报）
 
 - **app 装配接线待组长**：`PanelWeftApplication` 仍调用 `EvidenceViews.install(runtime, host)`（`StartViews` 占 PROJECTS/SETTINGS + 占位 LIBRARY 入口），按职责边界 A 未改 `app`。main 已提供 `EvidenceViews.install(…, projects, library, tasks, pages, settings, tools, providers)` 全量装配重载，需组长把 `AssetEditorModule.contributions()` 的三类贡献（`ProjectNavigation`/`LibraryNavigation`、两个工具面板、`EditorTabProvider` 的 PROJECTS/LIBRARY/EDIT）传入并补齐其余视图；真实 `FxWorkbench` 的 JavaFX 冒烟（A-DD-T41 实窗部分）在此之后执行，当前仅用记录型 `Workbench` 做了 headless 注册/路由/关闭断言。

@@ -1,9 +1,12 @@
 package org.panelweft.editor.service;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -18,6 +21,7 @@ import org.panelweft.api.DraftMark;
 import org.panelweft.api.Edit;
 import org.panelweft.api.Evidence;
 import org.panelweft.api.Lookup;
+import org.panelweft.api.NovelEdit;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.PendingOperation;
@@ -29,6 +33,8 @@ import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
+import org.panelweft.api.StructureService;
+import org.panelweft.api.Unit;
 import org.panelweft.api.Write;
 import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.SaveAttempt;
@@ -41,7 +47,9 @@ import org.panelweft.ui.ReceiptDelivery;
  * The single entry for formal saves of one editor. It freezes the clicked snapshot,
  * reuses one operation id per confirmation, routes OK/CHECK/FAILED/UNKNOWN through one
  * terminal path, keeps UNKNOWN blocked on the original key and acknowledges only after
- * the terminal result has been applied locally.
+ * the terminal result has been applied locally. State changes and listeners always run on
+ * the UI thread; a committed receipt whose local application fails keeps the original key
+ * and retries only the receipt read/application, never a new formal write.
  */
 public final class SaveCoordinator implements AutoCloseable {
     /** The editor-specific adapter: encode the frozen snapshot and apply terminal results. */
@@ -51,6 +59,11 @@ public final class SaveCoordinator implements AutoCloseable {
         Action action();
         long sequence();
         Result<Edit> encode(long sequence);
+        /**
+         * Applies a committed OK receipt on the UI thread. Critical failures must complete the
+         * returned stage exceptionally (EditorApplyException); the coordinator then keeps the
+         * original key and retries only this application.
+         */
         CompletionStage<Void> onSaveOk(Receipt receipt, SaveAttempt attempt);
         void onCheck(Problem problem, SaveAttempt attempt);
         void onFailed(Problem problem, SaveAttempt attempt);
@@ -58,7 +71,7 @@ public final class SaveCoordinator implements AutoCloseable {
         boolean canRebase(Code code);
         void installRebase(Ref current, long linkRevision);
 
-        /** Whether a persisted pending operation belongs to this editor (same draft or same asset). */
+        /** Whether a persisted pending operation belongs to this editor (strict draft identity). */
         default boolean ownsPending(PendingOperation operation) {
             return operation != null && operation.submitted() != null
                     && operation.submitted().draft().equals(draftId());
@@ -69,8 +82,11 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private record Rebase(Ref current, long linkRevision) { }
 
+    private record PendingAck(OpKey key, Status status, Result<Receipt> displayed) { }
+
     private final Session session;
     private final AssetCommandService commands;
+    private final StructureService structures;
     private final ProjectService projects;
     private final DraftCoordinator drafts;
     private final UiScheduler ui;
@@ -79,6 +95,9 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private SaveAttempt inFlight;
     private final Map<DraftId, SaveAttempt> pendingUnknown = new LinkedHashMap<>();
+    private final Map<OpKey, PendingAck> pendingAcks = new LinkedHashMap<>();
+    private final Map<OpKey, CompletionStage<Result<Lookup>>> verifications = new LinkedHashMap<>();
+    private final Set<OpKey> completed = new LinkedHashSet<>();
     private PendingCheck pendingCheck;
     private SaveStatus status = SaveStatus.CLEAN;
     private Problem lastProblem;
@@ -87,8 +106,19 @@ public final class SaveCoordinator implements AutoCloseable {
 
     public SaveCoordinator(Session session, AssetCommandService commands, ProjectService projects,
                            DraftCoordinator drafts, UiScheduler ui, BooleanSupplier alive, Runnable listener) {
+        this(session, commands, null, projects, drafts, ui, alive, listener);
+    }
+
+    /** Structure-backed saves (SAVE_NOVEL / SAVE_SHOTS) go through the same four-state path. */
+    public SaveCoordinator(Session session, AssetCommandService commands, StructureService structures,
+                           ProjectService projects, DraftCoordinator drafts, UiScheduler ui,
+                           BooleanSupplier alive, Runnable listener) {
         this.session = Objects.requireNonNull(session, "session");
-        this.commands = Objects.requireNonNull(commands, "commands");
+        this.commands = commands;
+        this.structures = structures;
+        if (commands == null && structures == null) {
+            throw new NullPointerException("commands or structures");
+        }
         this.projects = Objects.requireNonNull(projects, "projects");
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.ui = Objects.requireNonNull(ui, "ui");
@@ -98,12 +128,15 @@ public final class SaveCoordinator implements AutoCloseable {
 
     public Session session() { return session; }
     public SaveStatus status() { return status; }
+    public boolean saving() { return status == SaveStatus.SAVING; }
     public Problem lastProblem() { return lastProblem; }
     public PendingCheck pendingCheck() { return pendingCheck; }
     public SaveAttempt inFlight() { return inFlight; }
     public boolean hasPendingUnknown() { return !pendingUnknown.isEmpty(); }
     public SaveAttempt pendingUnknown(DraftId draftId) { return pendingUnknown.get(draftId); }
     public Problem acknowledgementProblem() { return ackProblem; }
+    public boolean hasPendingAck() { return !pendingAcks.isEmpty(); }
+    public Set<OpKey> pendingAcknowledgements() { return Set.copyOf(pendingAcks.keySet()); }
     public boolean closed() { return closed; }
 
     private void changed() {
@@ -112,6 +145,15 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private boolean live() {
         return !closed && alive.getAsBoolean();
+    }
+
+    private static Problem pendingProblem() {
+        return EditorResults.problem(Code.PENDING, "保存结果待核对，请只核对原操作", null);
+    }
+
+    private void rememberCompleted(OpKey key) {
+        completed.add(key);
+        while (completed.size() > 256) completed.remove(completed.iterator().next());
     }
 
     /** Called by the editor after every local edit so stale CHECK confirmations become invalid. */
@@ -153,12 +195,14 @@ public final class SaveCoordinator implements AutoCloseable {
         if (!live() || target == null || !session.equals(target.session())) {
             return EditorResults.completedFailure(Code.SESSION_INVALID);
         }
-        if (!pendingUnknown.isEmpty()) {
-            SaveAttempt pending = pendingUnknown.getOrDefault(target.draftId(),
-                    pendingUnknown.values().iterator().next());
-            Problem problem = pending.problem() != null ? pending.problem()
-                    : EditorResults.problem(Code.PENDING, "保存结果待核对，请只核对原操作", null);
-            return EditorResults.completed(new Result<>(Status.UNKNOWN, null, problem));
+        SaveAttempt pending = pendingUnknown.get(target.draftId());
+        if (pending != null) {
+            Problem problem = pending.problem() != null ? pending.problem() : pendingProblem();
+            // Only the original key may be verified; never submit a new operation for this draft.
+            Result<Receipt> blocked = problem.code() == Code.PENDING
+                    ? new Result<>(Status.UNKNOWN, null, problem)
+                    : new Result<>(Status.UNKNOWN, null, pendingProblem());
+            return EditorResults.completed(blocked);
         }
         if (inFlight != null) {
             if (sameConfirmation(inFlight, intent, target, check)) return inFlight.future();
@@ -238,7 +282,6 @@ public final class SaveCoordinator implements AutoCloseable {
         inFlight = attempt;
         status = SaveStatus.SAVING;
         lastProblem = null;
-        ackProblem = null;
         drafts.saveStarted();
         changed();
         dispatch(target, attempt);
@@ -258,13 +301,39 @@ public final class SaveCoordinator implements AutoCloseable {
     }
 
     private void dispatch(Target target, SaveAttempt attempt) {
-        if (!(attempt.snapshot() instanceof AssetEdit edit) || attempt.action() != Action.SAVE_ASSET) {
-            ui.run(() -> onResult(target, attempt, EditorResults.failed(Code.INVALID_ARGUMENT, "不支持的保存类型"), false));
+        CompletionStage<Result<Receipt>> stage;
+        try {
+            if (attempt.action() == Action.SAVE_ASSET && attempt.snapshot() instanceof AssetEdit edit) {
+                if (commands == null) {
+                    ui.run(() -> onResult(target, attempt,
+                            EditorResults.failed(Code.INVALID_ARGUMENT, "不支持的保存类型"), false));
+                    return;
+                }
+                stage = commands.save(attempt.write(), edit);
+            } else if (attempt.action() == Action.SAVE_NOVEL && attempt.snapshot() instanceof NovelEdit edit) {
+                if (structures == null) {
+                    ui.run(() -> onResult(target, attempt,
+                            EditorResults.failed(Code.INVALID_ARGUMENT, "不支持整书保存"), false));
+                    return;
+                }
+                stage = structures.saveNovel(attempt.write(), edit);
+            } else {
+                ui.run(() -> onResult(target, attempt,
+                        EditorResults.failed(Code.INVALID_ARGUMENT, "不支持的保存类型"), false));
+                return;
+            }
+        } catch (RuntimeException failure) {
+            // The command may have been dispatched: keep the original key and verify via receipt().
+            ui.run(() -> onResult(target, attempt, writeUnknown(), false));
             return;
         }
-        CompletionStage<Result<Receipt>> stage = commands.save(attempt.write(), edit);
-        EditorResults.guard(stage).whenComplete((result, error) ->
+        EditorResults.guardWrite(stage).whenComplete((result, error) ->
                 ui.run(() -> onResult(target, attempt, result, false)));
+    }
+
+    private static Result<Receipt> writeUnknown() {
+        return new Result<>(Status.UNKNOWN, null,
+                EditorResults.problem(Code.PENDING, "写入结果待核对", null));
     }
 
     private boolean owns(SaveAttempt attempt) {
@@ -276,6 +345,7 @@ public final class SaveCoordinator implements AutoCloseable {
         if (!owns(attempt) && !fromLookup) return;
         switch (result.status()) {
             case OK -> {
+                if (!attempt.beginApply()) return;
                 attempt.phase(SavePhase.OK);
                 attempt.receipt(result.value());
                 CompletionStage<Void> applied;
@@ -284,11 +354,23 @@ public final class SaveCoordinator implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     applied = CompletableFuture.failedFuture(failure);
                 }
-                (applied == null ? CompletableFuture.<Void>completedFuture(null) : applied)
-                        .handle((ignored, error) -> ignored)
-                        .whenComplete((ignored, error) -> ui.run(() -> finishOk(attempt, result, fromLookup)));
+                if (applied == null) applied = CompletableFuture.completedFuture(null);
+                applied.whenComplete((ignored, error) -> ui.run(() -> {
+                    if (!live()) return;
+                    if (error != null) {
+                        Problem problem = error instanceof EditorApplyException apply
+                                ? apply.problem()
+                                : EditorResults.problem(Code.PENDING,
+                                "保存结果应用待核对，请重试核对原操作", null);
+                        finishApplyFailed(target, attempt, problem);
+                    } else {
+                        finishOk(attempt, result, fromLookup);
+                    }
+                }));
             }
             case CHECK -> {
+                if (pendingCheck != null && pendingCheck.attempt() == attempt) return;
+                if (!attempt.beginApply()) return;
                 attempt.phase(SavePhase.CHECK);
                 attempt.problem(result.problem());
                 target.onCheck(result.problem(), attempt);
@@ -299,6 +381,7 @@ public final class SaveCoordinator implements AutoCloseable {
                 attempt.completer().complete(result);
             }
             case FAILED -> {
+                if (!attempt.beginApply()) return;
                 attempt.phase(SavePhase.FAILED);
                 attempt.problem(result.problem());
                 target.onFailed(result.problem(), attempt);
@@ -308,6 +391,7 @@ public final class SaveCoordinator implements AutoCloseable {
                 attempt.completer().complete(result);
             }
             case UNKNOWN -> {
+                if (pendingUnknown.get(attempt.submitted().draft()) == attempt) return;
                 attempt.phase(SavePhase.UNKNOWN);
                 attempt.problem(result.problem());
                 pendingUnknown.put(attempt.submitted().draft(), attempt);
@@ -324,45 +408,183 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private void finishOk(SaveAttempt attempt, Result<Receipt> result, boolean fromLookup) {
         if (!live() || attempt.terminalApplied()) return;
+        attempt.endApply();
         pendingUnknown.remove(attempt.submitted().draft(), attempt);
         attempt.markTerminal();
         if (inFlight == attempt) inFlight = null;
         lastProblem = null;
         drafts.onSaveTerminal(attempt, result);
-        status = drafts.dirty() ? SaveStatus.DIRTY : SaveStatus.SAVED;
+        if (drafts.conflict()) {
+            status = SaveStatus.DIRTY;
+            if (drafts.lastProblem() != null) lastProblem = drafts.lastProblem();
+        } else {
+            status = drafts.dirty() ? SaveStatus.DIRTY : SaveStatus.SAVED;
+        }
         acknowledge(attempt, Status.OK, fromLookup);
+        rememberCompleted(attempt.key());
         changed();
         attempt.completer().complete(result);
     }
 
+    /**
+     * The formal write committed but applying the receipt failed critically (binding/detail/rebind).
+     * Keep the original key, frozen input and pending protection; only receipt lookup/application
+     * may be retried. No acknowledgement is sent and no new formal save is allowed.
+     */
+    private void finishApplyFailed(Target target, SaveAttempt attempt, Problem problem) {
+        attempt.endApply();
+        attempt.phase(SavePhase.UNKNOWN);
+        attempt.problem(problem);
+        if (inFlight == attempt) inFlight = null;
+        pendingUnknown.putIfAbsent(attempt.submitted().draft(), attempt);
+        status = SaveStatus.AWAITING_VERIFY;
+        lastProblem = problem;
+        target.onUnknown(attempt);
+        changed();
+        Problem pending = EditorResults.problem(Code.PENDING,
+                "保存已提交，本地结果应用待核对，请重试核对原操作", null);
+        attempt.completer().complete(new Result<>(Status.UNKNOWN, null, pending));
+    }
+
     private void finishTerminal(SaveAttempt attempt, Result<Receipt> result, boolean fromLookup) {
+        attempt.endApply();
         attempt.markTerminal();
         if (inFlight == attempt) inFlight = null;
         pendingUnknown.remove(attempt.submitted().draft(), attempt);
         drafts.onSaveTerminal(attempt, result);
         acknowledge(attempt, result.status(), fromLookup);
+        rememberCompleted(attempt.key());
         changed();
     }
 
     private void acknowledge(SaveAttempt attempt, Status seen, boolean fromLookup) {
+        OpKey key = attempt.key();
+        if (seen == Status.FAILED && !fromLookup) {
+            if (commands == null) {
+                ackFailed(key, seen, attempt.problem());
+                return;
+            }
+            CompletionStage<Boolean> confirm;
+            try {
+                confirm = ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session), key,
+                        new Result<>(Status.FAILED, null, attempt.problem()));
+            } catch (RuntimeException failure) {
+                confirm = CompletableFuture.completedFuture(false);
+            }
+            confirm.whenComplete((ok, error) -> ui.run(() -> {
+                if (error != null || !Boolean.TRUE.equals(ok)) ackFailed(key, seen, attempt.problem());
+                else ackSucceeded(key);
+            }));
+            return;
+        }
+        sendAck(key, seen, attempt.problem());
+    }
+
+    private void sendAck(OpKey key, Status seen, Problem problem) {
         CompletionStage<Boolean> stage;
         try {
-            if (seen == Status.FAILED && !fromLookup) {
+            stage = projects.acknowledge(Optional.of(session), key, seen)
+                    .thenApply(ack -> ack != null && ack.status() == Status.OK);
+        } catch (RuntimeException failure) {
+            stage = CompletableFuture.completedFuture(false);
+        }
+        stage.whenComplete((ok, error) -> ui.run(() -> {
+            if (error != null || !Boolean.TRUE.equals(ok)) ackFailed(key, seen, problem);
+            else ackSucceeded(key);
+        }));
+    }
+
+    private void ackFailed(OpKey key, Status seen, Problem problem) {
+        if (closed) return;
+        Result<Receipt> displayed = seen == Status.FAILED && problem != null
+                ? new Result<>(Status.FAILED, null, problem) : null;
+        pendingAcks.put(key, new PendingAck(key, seen, displayed));
+        ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
+        changed();
+    }
+
+    private void ackSucceeded(OpKey key) {
+        if (closed) return;
+        if (pendingAcks.remove(key) != null && pendingAcks.isEmpty()) ackProblem = null;
+        changed();
+    }
+
+    /**
+     * Retries only the acknowledgement of already-applied terminal results; never re-applies
+     * bindings or submits a new formal write.
+     */
+    public CompletionStage<Result<Unit>> retryAcknowledge() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        return ui.deliver(() -> {
+            if (pendingAcks.isEmpty()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+            var entries = new ArrayList<>(pendingAcks.values());
+            CompletionStage<Result<Unit>> chain = EditorResults.completed(EditorResults.ok(Unit.DONE));
+            for (PendingAck entry : entries) {
+                final PendingAck ack = entry;
+                chain = chain.thenCompose(ignored -> retryOne(ack));
+            }
+            return chain;
+        });
+    }
+
+    private CompletionStage<Result<Unit>> retryOne(PendingAck ack) {
+        CompletionStage<Boolean> stage;
+        try {
+            if (ack.status() == Status.FAILED) {
+                if (commands == null) {
+                    return EditorResults.completed(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
+                }
                 stage = ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session),
-                        attempt.key(), new Result<>(Status.FAILED, null, attempt.problem()));
+                        ack.key(), ack.displayed());
             } else {
-                stage = projects.acknowledge(Optional.of(session), attempt.key(), seen)
-                        .thenApply(ack -> ack.status() == Status.OK);
+                stage = projects.acknowledge(Optional.of(session), ack.key(), ack.status())
+                        .thenApply(reply -> reply != null && reply.status() == Status.OK);
             }
         } catch (RuntimeException failure) {
             stage = CompletableFuture.completedFuture(false);
         }
-        stage.whenComplete((ok, error) -> {
-            if (error != null || !Boolean.TRUE.equals(ok)) {
-                ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请稍后重试核对", null);
+        final CompletionStage<Boolean> finalStage = stage;
+        return ui.deliver(() -> finalStage).thenCompose(ok -> ui.deliver(() -> {
+            if (Boolean.TRUE.equals(ok)) {
+                pendingAcks.remove(ack.key());
+                if (pendingAcks.isEmpty()) ackProblem = null;
                 changed();
+                return EditorResults.completed(EditorResults.ok(Unit.DONE));
             }
-        });
+            return EditorResults.completed(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
+        }));
+    }
+
+    private CompletionStage<Result<Lookup>> lookupAndApply(Target target, SaveAttempt attempt) {
+        CompletionStage<Result<Lookup>> existing = verifications.get(attempt.key());
+        if (existing != null) return existing;
+        CompletionStage<Result<Lookup>> raw;
+        try {
+            raw = commands == null ? EditorResults.completedFailure(Code.STATE_CONFLICT)
+                    : EditorResults.guard(commands.receipt(new Query(session, UUID.randomUUID()), attempt.key()));
+        } catch (RuntimeException failure) {
+            raw = EditorResults.completedFailure(Code.PERSISTENCE_ERROR);
+        }
+        var future = new CompletableFuture<Result<Lookup>>();
+        verifications.put(attempt.key(), future);
+        raw.whenComplete((lookup, error) -> ui.run(() -> {
+            verifications.remove(attempt.key(), future);
+            if (!live()) {
+                future.complete(EditorResults.failed(Code.SESSION_INVALID));
+                return;
+            }
+            if (lookup == null) {
+                future.complete(EditorResults.failed(Code.PERSISTENCE_ERROR));
+                return;
+            }
+            if (lookup.status() == Status.OK) {
+                attempt.lastLookup(lookup);
+                Result<Receipt> inner = lookup.value().outcome();
+                if (inner.status() != Status.UNKNOWN) onResult(target, attempt, inner, true);
+            }
+            future.complete(lookup);
+        }));
+        return future;
     }
 
     /** Only verifies the original key of a pending UNKNOWN save; never submits again. */
@@ -372,15 +594,12 @@ public final class SaveCoordinator implements AutoCloseable {
         }
         SaveAttempt attempt = pendingUnknown.get(target.draftId());
         if (attempt == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待核对的保存"));
-        CompletionStage<Result<Lookup>> stage =
-                commands.receipt(new Query(session, UUID.randomUUID()), attempt.key());
-        return EditorResults.guard(stage).whenComplete((lookup, error) -> ui.run(() -> {
-            if (!live()) return;
-            if (lookup.status() != Status.OK) return;
-            Result<Receipt> inner = lookup.value().outcome();
-            if (inner.status() == Status.UNKNOWN) return;
-            onResult(target, attempt, inner, true);
-        }));
+        if (attempt.applying()) {
+            Result<Lookup> last = attempt.lastLookup();
+            return EditorResults.completed(last != null ? last
+                    : EditorResults.failed(Code.STATE_CONFLICT, "正在应用核对结果"));
+        }
+        return lookupAndApply(target, attempt);
     }
 
     /**
@@ -397,24 +616,32 @@ public final class SaveCoordinator implements AutoCloseable {
                 || !session.project().equals(operation.key().project())) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "未决操作与当前编辑不匹配"));
         }
+        if (completed.contains(operation.key())) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "原操作已核对完成"));
+        }
+        DraftId draft = operation.submitted().draft();
+        SaveAttempt existing = pendingUnknown.get(draft);
+        if (existing != null) {
+            if (!existing.key().equals(operation.key())) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "该草稿已有另一未决操作"));
+            }
+            if (existing.applying()) {
+                Result<Lookup> last = existing.lastLookup();
+                return EditorResults.completed(last != null ? last
+                        : EditorResults.failed(Code.STATE_CONFLICT, "正在应用核对结果"));
+            }
+            return lookupAndApply(target, existing);
+        }
         DraftMark mark = operation.submitted();
         var write = new Write(session, operation.key().id(), null, mark, null);
         var attempt = new SaveAttempt(operation.key().id(), operation.key().action(), mark, write,
                 null, mark.sequence(), null);
         attempt.problem(operation.status() == Status.UNKNOWN
                 ? EditorResults.problem(Code.PENDING, "保存结果待核对", null) : null);
-        pendingUnknown.put(target.draftId(), attempt);
+        pendingUnknown.put(draft, attempt);
         status = SaveStatus.AWAITING_VERIFY;
         changed();
-        CompletionStage<Result<Lookup>> stage =
-                commands.receipt(new Query(session, UUID.randomUUID()), attempt.key());
-        return EditorResults.guard(stage).whenComplete((lookup, error) -> ui.run(() -> {
-            if (!live()) return;
-            if (lookup.status() != Status.OK) return;
-            Result<Receipt> inner = lookup.value().outcome();
-            if (inner.status() == Status.UNKNOWN) return;
-            onResult(target, attempt, inner, true);
-        }));
+        return lookupAndApply(target, attempt);
     }
 
     @Override

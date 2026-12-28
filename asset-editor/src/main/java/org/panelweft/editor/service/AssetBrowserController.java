@@ -1,6 +1,9 @@
 package org.panelweft.editor.service;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
@@ -8,6 +11,7 @@ import java.util.function.BooleanSupplier;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Batch;
+import org.panelweft.api.Code;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Filter;
 import org.panelweft.api.Kind;
@@ -28,7 +32,8 @@ import org.panelweft.editor.runtime.UiScheduler;
 
 /**
  * Asset library controller: paged search plus exact-version detail and version history.
- * Detail reads are guarded by a generation token; a late response never overwrites a newer selection.
+ * Detail reads and version-history reads have independent request tokens, so loading one
+ * never cancels the other; a late response for an old selection/asset is dropped.
  */
 public final class AssetBrowserController implements AutoCloseable {
     private final Session session;
@@ -38,12 +43,14 @@ public final class AssetBrowserController implements AutoCloseable {
     private final Runnable listener;
     private final AssetSearchModel search;
     private final RequestToken detailToken = new RequestToken();
+    private final RequestToken versionsToken = new RequestToken();
     private final int pageLimit;
 
     private AssetDetailState detail = new AssetDetailState(null, null, null, List.of(), LoadPhase.IDLE, null);
     private Problem versionsProblem;
     private AssetId versionsAsset;
     private Purpose versionsPurpose;
+    private Query versionsQuery;
     private Integer versionsNextOffset;
     private long versionsRevision;
     private boolean closed;
@@ -77,6 +84,7 @@ public final class AssetBrowserController implements AutoCloseable {
     public Problem versionsProblem() { return versionsProblem; }
     public AssetId versionsAsset() { return versionsAsset; }
     public Purpose versionsPurpose() { return versionsPurpose; }
+    public Query versionsQuery() { return versionsQuery; }
     public Integer versionsNextOffset() { return versionsNextOffset; }
     public long versionsRevision() { return versionsRevision; }
     public boolean closed() { return closed; }
@@ -88,6 +96,10 @@ public final class AssetBrowserController implements AutoCloseable {
 
     private boolean live(long token) {
         return !closed && alive.getAsBoolean() && detailToken.accepts(token);
+    }
+
+    private boolean liveVersions(long token) {
+        return !closed && alive.getAsBoolean() && versionsToken.accepts(token);
     }
 
     public void reload(Filter filter) {
@@ -103,14 +115,22 @@ public final class AssetBrowserController implements AutoCloseable {
         if (!closed) search.clear();
     }
 
+    private void resetVersions() {
+        versionsToken.invalidate();
+        versionsProblem = null;
+        versionsAsset = null;
+        versionsPurpose = null;
+        versionsQuery = null;
+        versionsNextOffset = null;
+        versionsRevision = 0;
+    }
+
     /** Selects an asset by identity and reads its current summary then exact detail. */
     public void select(AssetId assetId) {
         if (closed || assetId == null) return;
         long token = detailToken.next();
+        resetVersions();
         detail = new AssetDetailState(assetId, null, null, List.of(), LoadPhase.LOADING, null);
-        versionsProblem = null;
-        versionsAsset = null;
-        versionsNextOffset = null;
         changed();
         CompletionStage<Result<Summary>> stage = queries.summary(new Query(session, UUID.randomUUID()), assetId);
         EditorResults.guard(stage).whenComplete((summary, error) -> ui.run(() -> {
@@ -121,18 +141,20 @@ public final class AssetBrowserController implements AutoCloseable {
                 return;
             }
             Ref current = summary.value().current();
-            readDetail(token, assetId, current, summary.value());
+            readDetail(token, assetId, current);
         }));
     }
 
-    private void readDetail(long token, AssetId assetId, Ref shownRef, Summary summary) {
+    private void readDetail(long token, AssetId assetId, Ref shownRef) {
         CompletionStage<Result<Detail>> stage = queries.detail(new Query(session, UUID.randomUUID()), shownRef);
         EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> {
             if (!live(token)) return;
             if (result.status() == Status.OK) {
-                detail = new AssetDetailState(assetId, shownRef, result.value(), List.of(), LoadPhase.LOADED, null);
+                detail = new AssetDetailState(assetId, shownRef, result.value(), versionsFor(assetId),
+                        LoadPhase.LOADED, null);
             } else {
-                detail = new AssetDetailState(assetId, shownRef, null, List.of(), LoadPhase.FAILED, result.problem());
+                detail = new AssetDetailState(assetId, shownRef, null, versionsFor(assetId),
+                        LoadPhase.FAILED, result.problem());
             }
             changed();
         }));
@@ -142,18 +164,30 @@ public final class AssetBrowserController implements AutoCloseable {
     public void pin(Ref exact) {
         if (closed || exact == null) return;
         long token = detailToken.next();
+        resetVersions();
         detail = new AssetDetailState(exact.asset(), exact, null, List.of(), LoadPhase.LOADING, null);
         changed();
         CompletionStage<Result<Detail>> stage = queries.detail(new Query(session, UUID.randomUUID()), exact);
         EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> {
             if (!live(token)) return;
             if (result.status() == Status.OK) {
-                detail = new AssetDetailState(exact.asset(), exact, result.value(), List.of(), LoadPhase.LOADED, null);
+                detail = new AssetDetailState(exact.asset(), exact, result.value(), versionsFor(exact.asset()),
+                        LoadPhase.LOADED, null);
             } else {
-                detail = new AssetDetailState(exact.asset(), exact, null, List.of(), LoadPhase.FAILED, result.problem());
+                detail = new AssetDetailState(exact.asset(), exact, null, versionsFor(exact.asset()),
+                        LoadPhase.FAILED, result.problem());
             }
             changed();
         }));
+    }
+
+    /** Keeps already-loaded version history for the same asset when a detail read completes. */
+    private List<VersionInfo> versionsFor(AssetId asset) {
+        if (asset != null && asset.equals(versionsAsset) && detail.asset() != null
+                && detail.asset().equals(asset)) {
+            return detail.versions();
+        }
+        return List.of();
     }
 
     public void refreshDetail() {
@@ -166,25 +200,32 @@ public final class AssetBrowserController implements AutoCloseable {
         }
     }
 
-    /** Loads the first page of the version history for the selected asset. */
+    /** Loads the first page of the version history for the selected asset (independent of detail loading). */
     public void loadVersions(AssetId asset, Purpose purpose) {
         if (closed || asset == null || purpose == null) return;
-        long token = detailToken.next();
+        long token = versionsToken.next();
         versionsAsset = asset;
         versionsPurpose = purpose;
         versionsProblem = null;
         versionsNextOffset = null;
+        versionsQuery = null;
+        if (detail.asset() != null && detail.asset().equals(asset)) {
+            detail = new AssetDetailState(detail.asset(), detail.shownRef(), detail.detail(),
+                    List.of(), detail.phase(), detail.problem());
+        }
         changed();
+        Query query = new Query(session, UUID.randomUUID());
         CompletionStage<Result<Batch<VersionInfo>>> stage = queries.versions(
-                new Window(new Query(session, UUID.randomUUID()), 0, pageLimit, null), asset, purpose);
+                new Window(query, 0, pageLimit, null), asset, purpose);
         EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> {
-            if (!live(token)) return;
+            if (!liveVersions(token) || !asset.equals(versionsAsset) || purpose != versionsPurpose) return;
             if (result.status() == Status.OK) {
                 Batch<VersionInfo> batch = result.value();
+                if (!query.equals(batch.query())) return;
+                versionsQuery = query;
                 versionsRevision = batch.revision();
                 versionsNextOffset = batch.nextOffset();
-                detail = new AssetDetailState(detail.asset(), detail.shownRef(), detail.detail(),
-                        batch.items(), detail.phase(), detail.problem());
+                detail = withVersions(asset, batch.items());
                 versionsProblem = null;
             } else {
                 versionsProblem = result.problem();
@@ -193,30 +234,49 @@ public final class AssetBrowserController implements AutoCloseable {
         }));
     }
 
+    private AssetDetailState withVersions(AssetId asset, List<VersionInfo> items) {
+        if (detail.asset() == null || !detail.asset().equals(asset)) {
+            return new AssetDetailState(asset, detail.shownRef(), detail.detail(), items,
+                    detail.phase(), detail.problem());
+        }
+        return new AssetDetailState(detail.asset(), detail.shownRef(), detail.detail(),
+                items, detail.phase(), detail.problem());
+    }
+
+    /** Loads the next page of the same version-history query, keeping its request id and revision. */
     public void loadMoreVersions() {
-        if (closed || versionsAsset == null || versionsNextOffset == null || versionsPurpose == null) return;
-        long token = detailToken.next();
+        if (closed || versionsAsset == null || versionsNextOffset == null || versionsPurpose == null
+                || versionsQuery == null) return;
+        long token = versionsToken.next();
         AssetId asset = versionsAsset;
         Purpose purpose = versionsPurpose;
+        Query query = versionsQuery;
         int offset = versionsNextOffset;
         long expectedRevision = versionsRevision;
         CompletionStage<Result<Batch<VersionInfo>>> stage = queries.versions(
-                new Window(new Query(session, UUID.randomUUID()), offset, pageLimit, expectedRevision),
-                asset, purpose);
+                new Window(query, offset, pageLimit, expectedRevision), asset, purpose);
         EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> {
-            if (!live(token)) return;
+            if (!liveVersions(token) || !asset.equals(versionsAsset)) return;
             if (result.status() == Status.OK) {
                 Batch<VersionInfo> batch = result.value();
+                if (!query.equals(batch.query())) {
+                    changed();
+                    return;
+                }
                 if (batch.revision() != expectedRevision) {
                     loadVersions(asset, purpose);
                     return;
                 }
-                var merged = new java.util.ArrayList<VersionInfo>(detail.versions());
-                merged.addAll(batch.items());
+                Map<Ref, VersionInfo> unique = new LinkedHashMap<>();
+                for (VersionInfo item : detail.versions()) unique.put(item.ref(), item);
+                for (VersionInfo item : batch.items()) unique.putIfAbsent(item.ref(), item);
                 versionsNextOffset = batch.nextOffset();
-                detail = new AssetDetailState(detail.asset(), detail.shownRef(), detail.detail(),
-                        merged, detail.phase(), detail.problem());
+                versionsRevision = batch.revision();
+                detail = withVersions(asset, new ArrayList<>(unique.values()));
                 versionsProblem = null;
+            } else if (result.status() == Status.FAILED && result.problem().code() == Code.STALE_QUERY) {
+                loadVersions(asset, purpose);
+                return;
             } else {
                 versionsProblem = result.problem();
             }
@@ -229,6 +289,7 @@ public final class AssetBrowserController implements AutoCloseable {
         if (closed) return;
         closed = true;
         detailToken.invalidate();
+        versionsToken.invalidate();
         search.close();
     }
 }

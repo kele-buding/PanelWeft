@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetEdit;
@@ -24,6 +25,7 @@ import org.panelweft.api.DraftService;
 import org.panelweft.api.Edit;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Link;
+import org.panelweft.api.Lookup;
 import org.panelweft.api.PendingOperation;
 import org.panelweft.api.Problem;
 import org.panelweft.api.ProjectService;
@@ -51,8 +53,14 @@ import org.panelweft.editor.runtime.UiScheduler;
  * Settings editor for CHARACTER / SCENE / PROP. One form switches fields by kind; existing
  * assets load their exact detail, drafts restore the latest staged snapshot, and every
  * formal save goes through the shared SaveCoordinator (CHECK / UNKNOWN / rebase / recovery).
+ * All state mutations and listener notifications run on the UI thread through UiScheduler.
  */
 public final class SettingsEditorController implements SaveCoordinator.Target, AutoCloseable {
+    /** A confirmed comparison of the current official version before a rebase is submitted. */
+    public record RebasePreview(PendingCheck check, long sequence, Ref current, long linkRevision, Detail detail) { }
+
+    private record DetailSummary(Result<Detail> detail, Result<Summary> summary) { }
+
     private final Session session;
     private final AssetQueryService queries;
     private final AssetCommandService commands;
@@ -68,6 +76,13 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     private final CompletableFuture<Void> loadDone = new CompletableFuture<>();
     private boolean closed;
     private Problem loadProblem;
+    /** True when this controller was created for a receipt-only recovery without local form input. */
+    private boolean recoveryDisplay;
+    /** True while the editor is addressed by its draft id (new/restored draft, before first save). */
+    private boolean draftIdentity;
+    /** True for a new-draft placeholder staged at sequence 0 until the first edit or save. */
+    private boolean placeholderDraft;
+    private RebasePreview rebasePreview;
 
     private SettingsEditorController(Session session, DraftId draftId, AssetQueryService queries,
                                      DraftService draftsService, AssetCommandService commands,
@@ -97,6 +112,8 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
                 projects, ui, alive, listener);
         controller.state.kind(kind);
         controller.state.saveStatus(SaveStatus.CLEAN);
+        controller.draftIdentity = true;
+        controller.placeholderDraft = true;
         controller.loadDone.complete(null);
         return controller;
     }
@@ -121,6 +138,7 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         Objects.requireNonNull(draftId, "draftId");
         var controller = new SettingsEditorController(session, draftId, queries, drafts, commands,
                 projects, ui, alive, listener);
+        controller.draftIdentity = true;
         controller.loadDraft();
         return controller;
     }
@@ -134,12 +152,16 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         var controller = new SettingsEditorController(session, draftId, queries, drafts, commands,
                 projects, ui, alive, listener);
         controller.state.saveStatus(SaveStatus.AWAITING_VERIFY);
+        controller.recoveryDisplay = true;
+        controller.draftIdentity = true;
         controller.loadDone.complete(null);
         return controller;
     }
 
     public SettingsEditState state() { return state; }
     public Session session() { return session; }
+    public AssetQueryService queries() { return queries; }
+    public UiScheduler scheduler() { return ui; }
     public DraftCoordinator drafts() { return drafts; }
     public SaveCoordinator saves() { return saves; }
     public DraftId draftId() { return drafts.draftId(); }
@@ -155,15 +177,25 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     public SaveAttempt inFlight() { return saves.inFlight(); }
     public boolean readOnly() { return state.readOnly(); }
     public boolean draftConflict() { return drafts.conflict(); }
+    public Problem draftProblem() { return drafts.lastProblem(); }
+    public boolean hasPendingAck() { return saves.hasPendingAck(); }
     public CompletionStage<Void> loading() { return loadDone; }
     public Problem loadProblem() { return loadProblem; }
     public boolean saving() { return saves.status() == SaveStatus.SAVING; }
+    /** True while this editor should be addressed by its draft id (new/restored draft before first save). */
+    public boolean draftIdentity() { return draftIdentity; }
+    public RebasePreview rebasePreview() { return rebasePreview; }
 
-    /** True when the toolbar Save action may run. UNKNOWN/CHECK/read-only block a new submission. */
+    /** True when the toolbar Save action may run. UNKNOWN/CHECK/read-only/draft-conflict block a new submission. */
     public boolean canSave() {
         return !closed && dirty() && !state.readOnly() && !hasPendingUnknown()
                 && pendingCheck() == null && !saving() && state.kind() != null
-                && NewDraftIntentCache.isSettings(state.kind());
+                && NewDraftIntentCache.isSettings(state.kind()) && !drafts.conflict();
+    }
+
+    /** Editable-form permission: read-only history and closed state block input; saving/UNKNOWN do not. */
+    public boolean fieldsEditable() {
+        return !closed && !state.readOnly() && state.kind() != null;
     }
 
     private void changed() {
@@ -183,6 +215,14 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     private boolean live() {
         return !closed && alive.getAsBoolean();
+    }
+
+    private void invalidateRebase() {
+        rebasePreview = null;
+    }
+
+    private <T> CompletionStage<T> onUi(Supplier<CompletionStage<T>> work) {
+        return ui.deliver(work);
     }
 
     // ---------------------------------------------------------------- loading
@@ -234,6 +274,8 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         state.kind(detail.kind());
         state.name(detail.name());
         state.description(detail.content() instanceof TextContent text ? text.text() : "");
+        state.sourceNote(detail.info().sourceNote() == null ? "" : detail.info().sourceNote());
+        state.changeNote("");
         state.base(detail.info().ref());
         state.baseLinkRevision(detail.linkRevision());
         state.assetId(detail.info().ref().asset());
@@ -247,11 +289,13 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         state.preservedLinks().clear();
         for (Link link : detail.effective()) {
             if (link.use() == Use.REFERENCE_IMAGE) {
-                state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0));
+                // Keep the complete original Link (position, note, source fields) for unchanged slots.
+                state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0, link));
             } else {
                 state.preservedLinks().add(link);
             }
         }
+        invalidateRebase();
     }
 
     private void loadDraft() {
@@ -307,11 +351,12 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         state.preservedLinks().clear();
         for (Link link : edit.inputs()) {
             if (link.use() == Use.REFERENCE_IMAGE) {
-                state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0));
+                state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0, link));
             } else {
                 state.preservedLinks().add(link);
             }
         }
+        invalidateRebase();
     }
 
     private void checkBaseChanged() {
@@ -365,6 +410,8 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     }
 
     private void edited() {
+        placeholderDraft = false;
+        invalidateRebase();
         AssetEdit snapshot = encodeRaw();
         DraftMark mark = drafts.markNewEdit(snapshot);
         state.sequence(mark.sequence());
@@ -374,14 +421,44 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         changed();
     }
 
+    // ---------------------------------------------------------------- reference links
+
+    /** Adds an exact reference-image Ref verified by ReferencePickerController. */
+    public boolean addReference(Ref ref) {
+        return addReference(ref, "", 0);
+    }
+
+    public boolean addReference(Ref ref, String displayName, long versionNumber) {
+        if (!live() || state.readOnly() || ref == null) return false;
+        boolean duplicate = state.references().stream()
+                .anyMatch(slot -> !slot.removalPending() && slot.ref().equals(ref));
+        if (duplicate) return false;
+        int number = state.references().size() + 1;
+        String position = "ref-" + number;
+        while (referencePositionTaken(position)) position = "ref-" + (++number);
+        state.references().add(new ReferenceSlot(position, ref, displayName, versionNumber));
+        edited();
+        return true;
+    }
+
+    private boolean referencePositionTaken(String position) {
+        return state.references().stream().anyMatch(slot -> slot.position().equals(position));
+    }
+
+    /** Marks/unmarks one reference for removal; the link stays until the formal save succeeds. */
+    public void toggleReferenceRemoval(ReferenceSlot slot) {
+        if (!live() || state.readOnly() || slot == null) return;
+        if (!state.references().contains(slot)) return;
+        slot.toggleRemoval();
+        edited();
+    }
+
     /** Builds the raw snapshot used for drafts; formal validation happens in encode(). */
     private AssetEdit encodeRaw() {
         String name = state.name() == null ? "" : state.name().strip();
         List<Link> links = new ArrayList<>(state.preservedLinks());
         for (ReferenceSlot slot : state.references()) {
-            if (!slot.removalPending()) {
-                links.add(new Link(slot.ref(), Use.REFERENCE_IMAGE, slot.position(), null, null, null));
-            }
+            if (!slot.removalPending()) links.add(slot.toLink());
         }
         TextContent content = new TextContent(state.description() == null ? "" : state.description(), "", "");
         return new AssetEdit(state.kind(), state.base(), state.baseLinkRevision(), name, content,
@@ -398,11 +475,26 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     @Override public Action action() { return Action.SAVE_ASSET; }
 
+    /**
+     * A persisted SAVE_ASSET belongs to this editor only when its submitted DraftMark names this
+     * editor's DraftId, the session/project/action match, the sequence is covered by this editor
+     * and the target asset agrees. Another draft of the same asset must never receive its receipt.
+     */
     @Override
     public boolean ownsPending(PendingOperation operation) {
-        if (operation == null) return false;
-        if (operation.submitted() != null && operation.submitted().draft().equals(drafts.draftId())) return true;
-        return state.assetId() != null && state.assetId().equals(operation.asset());
+        if (operation == null || operation.submitted() == null) return false;
+        if (operation.key().action() != Action.SAVE_ASSET) return false;
+        if (!session.project().equals(operation.key().project())) return false;
+        DraftMark mark = operation.submitted();
+        if (!mark.draft().equals(drafts.draftId())) return false;
+        // With no restored local draft (sequence 0) a pending op for this exact DraftId is the
+        // only evidence for recovery; with local draft content the pending sequence must be covered.
+        if (!recoveryDisplay && drafts.sequence() > 0 && mark.sequence() > drafts.sequence()) return false;
+        AssetId target = state.assetId() != null ? state.assetId()
+                : state.base() != null ? state.base().asset() : null;
+        if (operation.asset() != null && target != null && !operation.asset().equals(target)) return false;
+        if (operation.asset() != null && target == null && drafts.sequence() > 0) return false;
+        return true;
     }
 
     @Override
@@ -420,53 +512,97 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     @Override
     public CompletionStage<Void> onSaveOk(Receipt receipt, SaveAttempt attempt) {
+        if (!live()) return failedApply(Code.SESSION_INVALID, "会话已失效");
         Binding binding = receipt.versions().stream()
                 .filter(item -> drafts.draftId().equals(item.local()))
-                .findFirst()
-                .orElse(receipt.versions().isEmpty() ? null : receipt.versions().getFirst());
-        if (binding == null) {
-            state.saveStatus(SaveStatus.SAVED);
-            changed();
-            return CompletableFuture.completedFuture(null);
+                .findFirst().orElse(null);
+        if (binding == null || binding.saved() == null) {
+            return failedApply(Code.PENDING, "保存回执缺少本稿绑定，请重试核对原操作");
         }
         Ref saved = binding.saved();
+        CompletionStage<Result<Detail>> detailStage =
+                EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), saved));
+        CompletionStage<Result<Summary>> summaryStage =
+                EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), saved.asset()));
+        return detailStage.thenCombine(summaryStage, DetailSummary::new)
+                .thenCompose(pair -> onUi(() -> applySaveOk(binding, saved, pair, attempt)));
+    }
+
+    private CompletionStage<Void> applySaveOk(Binding binding, Ref saved, DetailSummary pair, SaveAttempt attempt) {
+        if (!live()) return failedApply(Code.SESSION_INVALID, "会话已失效");
+        Result<Detail> detail = pair.detail();
+        Result<Summary> summary = pair.summary();
+        if (detail == null || detail.status() != Status.OK || detail.value() == null) {
+            Problem source = detail == null ? null : detail.problem();
+            return failedApply(Code.PENDING, "保存已提交，读取保存版本失败，请重试核对原操作", source);
+        }
+        Detail value = detail.value();
+        if (!value.info().ref().equals(saved) || value.info().versionNumber() != binding.versionNumber()) {
+            return failedApply(Code.PENDING, "保存版本与回执不一致，请重试核对原操作");
+        }
+        boolean noNewerInput = drafts.sequence() <= attempt.snapshotSeq();
+        if (noNewerInput) {
+            // No newer local input exists: the display equals the submitted snapshot, so filling
+            // from the official saved version is safe (also covers receipt-only recovery).
+            state.kind(value.kind());
+            state.name(value.name());
+            state.description(value.content() instanceof TextContent text ? text.text() : "");
+            state.sourceNote(value.info().sourceNote() == null ? "" : value.info().sourceNote());
+            state.changeNote("");
+        }
+        // With newer local input (sequence > submitted) all local fields are preserved, including
+        // a temporarily empty name; only the formal identity/base/linkRevision below are updated.
+        // Critical fields (base + linkRevision + identity) are only applied together.
         state.base(saved);
         state.assetId(saved.asset());
+        state.baseLinkRevision(value.linkRevision());
         state.versionNumber(binding.versionNumber());
-        CompletionStage<Result<Detail>> detailStage =
-                queries.detail(new Query(session, UUID.randomUUID()), saved);
-        CompletionStage<Result<Summary>> summaryStage =
-                queries.summary(new Query(session, UUID.randomUUID()), saved.asset());
-        return detailStage.thenCombine(summaryStage, (detail, summary) -> {
-            if (detail.status() == Status.OK) {
-                Detail value = detail.value();
-                state.baseLinkRevision(value.linkRevision());
-                state.kind(value.kind());
-                if (state.name() == null || state.name().isEmpty()) {
-                    // Recovered save: populate the display from the official saved version.
-                    state.name(value.name());
-                    if (value.content() instanceof TextContent text) state.description(text.text());
+        state.currentVersionNumber(value.info().currentVersionNumber());
+        state.baseChanged(false);
+        state.readOnly(false);
+        state.pendingProblem(null);
+        if (summary != null && summary.status() == Status.OK) {
+            state.versionCount(summary.value().versionCount());
+            state.currentVersionNumber(summary.value().currentVersionNumber());
+        }
+        // Summary failure only degrades the displayed count; it never blocks the binding.
+        draftIdentity = false;
+        placeholderDraft = false;
+        recoveryDisplay = false;
+        invalidateRebase();
+        state.saveStatus(SaveStatus.SAVED);
+        if (!noNewerInput) {
+            // Rebind newer local input (e.g. sequence 9) and safely re-stage it before acknowledging.
+            Edit rebound = encodeRaw();
+            return drafts.rebindAfterSave(attempt.submitted(), rebound).thenCompose(outcome -> {
+                if (outcome == org.panelweft.editor.model.DraftRebase.READ_FAILED) {
+                    return failedApply(Code.PENDING, "草稿状态待核对，请重试核对原操作");
                 }
-                state.versionNumber(value.info().versionNumber());
-                state.currentVersionNumber(value.info().currentVersionNumber());
-                state.baseChanged(false);
-            }
-            if (summary.status() == Status.OK) {
-                state.versionCount(summary.value().versionCount());
-                state.currentVersionNumber(summary.value().currentVersionNumber());
-            }
-            if (drafts.sequence() > attempt.snapshotSeq()) {
-                // Newer input (e.g. sequence 9) is rebound to the new base before it is autosaved.
-                drafts.replaceSnapshot(encodeRaw());
-            }
-            state.saveStatus(SaveStatus.SAVED);
-            changed();
-            return null;
-        });
+                if (outcome == org.panelweft.editor.model.DraftRebase.CONFLICT) {
+                    state.pendingProblem(EditorResults.problem(Code.STATE_CONFLICT,
+                            "草稿次序冲突，已保留本地输入，请核对后再保存", null));
+                }
+                changed();
+                return CompletableFuture.completedFuture(null);
+            });
+        }
+        changed();
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private static <T> CompletionStage<T> failedApply(Code code, String message) {
+        return failedApply(code, message, null);
+    }
+
+    private static <T> CompletionStage<T> failedApply(Code code, String message, Problem source) {
+        var problem = EditorResults.problem(code == Code.SESSION_INVALID ? Code.SESSION_INVALID : Code.PENDING,
+                message, source == null ? null : source.location());
+        return CompletableFuture.failedFuture(new EditorApplyException(problem));
     }
 
     @Override
     public void onCheck(Problem problem, SaveAttempt attempt) {
+        invalidateRebase();
         state.saveStatus(SaveStatus.CHECK);
         state.pendingProblem(problem);
         changed();
@@ -474,6 +610,7 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     @Override
     public void onFailed(Problem problem, SaveAttempt attempt) {
+        invalidateRebase();
         state.saveStatus(SaveStatus.FAILED);
         state.pendingProblem(problem);
         changed();
@@ -481,6 +618,7 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     @Override
     public void onUnknown(SaveAttempt attempt) {
+        invalidateRebase();
         state.saveStatus(SaveStatus.AWAITING_VERIFY);
         state.pendingProblem(attempt.problem());
         changed();
@@ -493,9 +631,11 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     @Override
     public void installRebase(Ref current, long linkRevision) {
+        invalidateRebase();
         state.base(current);
         state.assetId(current.asset());
         state.baseLinkRevision(linkRevision);
+        state.baseChanged(false);
         state.pendingProblem(null);
         changed();
     }
@@ -520,54 +660,133 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     public void cancelCheck() {
         if (!live()) return;
+        invalidateRebase();
         saves.cancelCheck();
         state.pendingProblem(null);
         state.saveStatus(saves.status());
         changed();
     }
 
-    /** Fetches the current version of a VERSION_CONFLICT and resubmits with a new base and operation id. */
+    private static Ref conflictCurrent(PendingCheck check) {
+        if (check == null || check.problem().differences().isEmpty()) return null;
+        Change change = check.problem().differences().getFirst();
+        return change.current();
+    }
+
+    /** Loads the current official version so the user can compare it before confirming a rebase. */
+    public CompletionStage<Result<Detail>> loadRebasePreview() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        PendingCheck check = saves.pendingCheck();
+        if (check == null || !canRebase(check.problem().code())) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待重定的冲突"));
+        }
+        Ref current = conflictCurrent(check);
+        if (current == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少当前版本"));
+        long sequence = drafts.sequence();
+        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current))
+                .thenCompose(detail -> onUi(() -> {
+                    if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+                    if (detail.status() != Status.OK) return EditorResults.completed(detail);
+                    if (saves.pendingCheck() != check || drafts.sequence() != sequence) {
+                        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "冲突或稿件已变化，请重新保存"));
+                    }
+                    rebasePreview = new RebasePreview(check, sequence, current, detail.value().linkRevision(), detail.value());
+                    state.pendingProblem(check.problem());
+                    changed();
+                    return EditorResults.completed(detail);
+                }));
+    }
+
+    /** True when the current official version was loaded and shown for the current conflict and snapshot. */
+    public boolean rebaseReady() {
+        PendingCheck check = saves.pendingCheck();
+        RebasePreview preview = rebasePreview;
+        if (check == null || preview == null) return false;
+        Ref current = conflictCurrent(check);
+        return preview.check() == check && preview.sequence() == drafts.sequence()
+                && current != null && current.equals(preview.current());
+    }
+
+    /** Text comparing the current official version with the local input for the rebase decision. */
+    public String rebaseComparisonText() {
+        RebasePreview preview = rebasePreview;
+        if (preview == null || preview.detail() == null) return "";
+        Detail current = preview.detail();
+        String currentDesc = current.content() instanceof TextContent text ? text.text() : "";
+        String currentSource = current.info().sourceNote() == null ? "" : current.info().sourceNote();
+        return "当前正式稿：" + current.name() + "｜" + currentDesc
+                + (currentSource.isBlank() ? "" : "｜来源：" + currentSource)
+                + "｜引用 " + current.effective().size() + " 项｜引用修订 " + current.linkRevision()
+                + "\n本地稿：" + state.name() + "｜" + state.description()
+                + (state.sourceNote().isBlank() ? "" : "｜来源：" + state.sourceNote());
+    }
+
+    /**
+     * Submits a rebase only after the current official version was loaded and shown, and only
+     * while the conflict, snapshot and current ref still match that preview.
+     */
     public CompletionStage<Result<Receipt>> rebaseAndSave() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         PendingCheck check = saves.pendingCheck();
         if (check == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待重定的冲突"));
-        Change change = check.problem().differences().isEmpty() ? null : check.problem().differences().getFirst();
-        Ref current = change == null ? null : change.current();
-        if (current == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少当前版本"));
-        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current))
-                .thenCompose(detail -> {
-                    if (detail.status() != Status.OK) {
-                        return EditorResults.completed(new Result<Receipt>(detail.status(), null, detail.problem()));
-                    }
-                    return saves.saveRebased(check, this, current, detail.value().linkRevision());
-                });
+        if (!rebaseReady()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "请先查看当前正式稿并确认重定基准"));
+        }
+        RebasePreview preview = rebasePreview;
+        invalidateRebase();
+        return saves.saveRebased(check, this, preview.current(), preview.linkRevision());
     }
 
-    /** Reloads the official version after the user confirmed discarding local input. */
+    /**
+     * Reloads the official version after the user confirmed discarding local input. Session,
+     * conflict basis and DraftMark are frozen at confirmation; any newer input, failed read,
+     * failed/unknown discard or stale request stops the reload without touching the form.
+     */
     public CompletionStage<Result<Detail>> reloadFrom(Ref current) {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         if (current == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少当前版本"));
-        long token = loadToken.next();
-        DraftMark through = new DraftMark(drafts.draftId(), drafts.sequence());
+        final PendingCheck frozenCheck = saves.pendingCheck();
+        final long frozenSeq = drafts.sequence();
+        final DraftId frozenDraft = drafts.draftId();
+        final long token = loadToken.next();
+        if (frozenCheck != null) {
+            Ref expected = conflictCurrent(frozenCheck);
+            if (expected != null && !expected.equals(current)) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "冲突依据已变化，请重新核对"));
+            }
+        }
         return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current))
-                .thenCompose(detail -> {
+                .thenCompose(detail -> onUi(() -> {
+                    if (!live() || !loadToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
                     if (detail.status() != Status.OK) return EditorResults.completed(detail);
-                    return drafts.discard(through).thenApply(ignored -> {
-                        if (live() && loadToken.accepts(token)) {
-                            applyDetail(detail.value(), false);
-                            saves.cancelCheck();
-                            state.saveStatus(SaveStatus.CLEAN);
-                            state.pendingProblem(null);
-                            changed();
+                    if (drafts.sequence() != frozenSeq || !drafts.draftId().equals(frozenDraft)
+                            || saves.pendingCheck() != frozenCheck) {
+                        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "编辑已变化，重载已取消"));
+                    }
+                    DraftMark through = new DraftMark(frozenDraft, frozenSeq);
+                    return drafts.discard(through).thenCompose(discarded -> onUi(() -> {
+                        if (!live() || !loadToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+                        if (discarded.status() != Status.OK) {
+                            return EditorResults.completed(new Result<Detail>(discarded.status(), null, discarded.problem()));
                         }
-                        return detail;
-                    });
-                });
+                        if (drafts.sequence() != frozenSeq || !drafts.draftId().equals(frozenDraft)
+                                || saves.pendingCheck() != frozenCheck) {
+                            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "放弃期间出现新输入，重载已取消"));
+                        }
+                        applyDetail(detail.value(), false);
+                        saves.cancelCheck();
+                        invalidateRebase();
+                        state.saveStatus(SaveStatus.CLEAN);
+                        state.pendingProblem(null);
+                        changed();
+                        return EditorResults.completed(detail);
+                    }));
+                }));
     }
 
     /** Re-reads the official current version only when there is no local dirty input. */
     public CompletionStage<Result<Detail>> refreshFromCurrent() {
-        if (!live() || dirty() || state.assetId() == null) {
+        if (!live() || state.readOnly() || dirty() || state.assetId() == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前有未保存输入"));
         }
         long token = loadToken.next();
@@ -577,8 +796,30 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
                         ? queries.detail(new Query(session, UUID.randomUUID()), summary.value().current())
                         : CompletableFuture.completedFuture(new Result<Detail>(summary.status(), null, summary.problem())))
                 .whenComplete((detail, error) -> ui.run(() -> {
-                    if (!live() || !loadToken.accepts(token) || dirty() || detail == null || detail.status() != Status.OK) return;
+                    if (!live() || !loadToken.accepts(token) || dirty() || state.readOnly()
+                            || detail == null || detail.status() != Status.OK) return;
                     applyDetail(detail.value(), false);
+                    loadSummaryCount(assetId);
+                    changed();
+                }));
+    }
+
+    /**
+     * Re-reads the pinned exact version of a historical (read-only) editor and updates the
+     * current-version counters. Content, readOnly state and the pinned location are preserved.
+     */
+    public CompletionStage<Result<Detail>> refreshPinned() {
+        if (!live() || !state.readOnly() || state.base() == null) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "不是固定的历史版本"));
+        }
+        Ref pinned = state.base();
+        AssetId assetId = state.assetId();
+        long token = loadToken.next();
+        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), pinned))
+                .whenComplete((detail, error) -> ui.run(() -> {
+                    if (!live() || !loadToken.accepts(token) || detail == null || detail.status() != Status.OK
+                            || !state.readOnly() || !pinned.equals(state.base())) return;
+                    applyDetail(detail.value(), true);
                     loadSummaryCount(assetId);
                     changed();
                 }));
@@ -590,24 +831,41 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
         }
         DraftMark mark = new DraftMark(drafts.draftId(), drafts.sequence());
-        return drafts.discard(mark).thenApply(result -> {
+        return drafts.discard(mark).thenCompose(result -> onUi(() -> {
+            if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (result.status() == Status.OK) {
+                invalidateRebase();
                 state.saveStatus(SaveStatus.CLEAN);
                 state.pendingProblem(null);
                 saves.cancelCheck();
                 changed();
             }
-            return result;
-        });
+            return EditorResults.completed(result);
+        }));
+    }
+
+    /** Retries the latest failed/stuck draft autosave; never submits a formal save. */
+    public void retryDraft() {
+        if (!live()) return;
+        drafts.retryAutosave();
+        changed();
+    }
+
+    /** Retries only the acknowledgement of an already-applied terminal save. */
+    public CompletionStage<Result<Unit>> retryAcknowledge() {
+        return saves.retryAcknowledge().thenCompose(result -> onUi(() -> {
+            changed();
+            return EditorResults.completed(result);
+        }));
     }
 
     /** Only checks the original operation key of an UNKNOWN save; never resubmits. */
-    public CompletionStage<Result<org.panelweft.api.Lookup>> verifyUnknown() {
+    public CompletionStage<Result<Lookup>> verifyUnknown() {
         return saves.verifyUnknown(this);
     }
 
     /** Rebuilds a pending save after reopen and reads its original receipt. */
-    public CompletionStage<Result<org.panelweft.api.Lookup>> recover(PendingOperation operation) {
+    public CompletionStage<Result<Lookup>> recover(PendingOperation operation) {
         return saves.recover(operation, this);
     }
 
@@ -615,9 +873,29 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         return Optional.ofNullable(saves.pendingCheck());
     }
 
+    /** True for an untouched sequence-0 new-draft placeholder that can be cleaned when the tab closes. */
+    public boolean isUntouchedPlaceholder() {
+        return placeholderDraft && !closed && drafts.sequence() == 0 && !drafts.dirty()
+                && !hasPendingUnknown() && state.versionNumber() == 0;
+    }
+
+    /** Removes the untouched placeholder draft; only valid before the first edit or save. */
+    public CompletionStage<Result<Unit>> cleanupPlaceholder() {
+        if (!isUntouchedPlaceholder()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有未编辑的占位稿"));
+        }
+        return drafts.discardPlaceholder();
+    }
+
     @Override
     public void close() {
         if (closed) return;
+        boolean placeholder = isUntouchedPlaceholder();
+        if (placeholder) {
+            // Safely clean the untouched sequence-0 placeholder staged by NewDraftOpener; edits or
+            // pending operations are never deleted here.
+            drafts.discardPlaceholder();
+        }
         closed = true;
         loadToken.invalidate();
         saves.close();
