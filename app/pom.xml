@@ -75,6 +75,7 @@
                     <archive>
                         <manifest>
                             <mainClass>org.panelweft.app.Main</mainClass>
+                            <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                             <addClasspath>true</addClasspath>
                             <classpathPrefix>lib/</classpathPrefix>
                             <useUniqueVersions>false</useUniqueVersions>
