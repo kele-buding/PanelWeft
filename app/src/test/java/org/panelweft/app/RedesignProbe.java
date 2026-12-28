@@ -86,7 +86,7 @@ public final class RedesignProbe {
                 false, false, false, false, true, new PickResult(divider, x, y)));
     }
 
-    private void drag(SplitPane split, boolean vertical) throws Exception {
+    static void drag(SplitPane split, boolean vertical) throws Exception {
         change(() -> {
             var divider = split.lookupAll(".split-pane-divider").stream().filter(d -> d.getParent() == split)
                     .max(Comparator.comparingDouble(Node::getLayoutX)).orElseThrow();
@@ -147,8 +147,14 @@ public final class RedesignProbe {
             text.clear();
         });
         graph(story.frame(), null);
+        change(() -> {
+            panes.right(true);
+            panes.strip(false);
+            panes.tools.lookupAll(".button").stream().filter(Button.class::isInstance)
+                    .map(Button.class::cast).filter(b -> "定位当前资产".equals(b.getAccessibleText()))
+                    .findFirst().orElseThrow().fire();
+        });
         loaded(panes.properties, 1);
-        change(() -> panes.strip(false));
         pair("workspace");
         change(() -> {
             var tree = (TreeView<?>) panes.tools.lookup(".tree-view");
@@ -222,7 +228,7 @@ public final class RedesignProbe {
         var longName = text(window.runtime, session, Kind.CHARACTER, null, title, "检查长名称的省略和提示");
         var single = graph(longName, null);
         change(() -> {
-            check(single.strip() == null && !panes.stripShown(), "Empty picture strip");
+            check(single.strip() == null && panes.preview.lookup(".filmstrip") == null, "Empty picture strip");
             var tab = window.tabs().getSelectionModel().getSelectedItem();
             check(tab.getTooltip().getText().contains(title), "Lost full title");
         });

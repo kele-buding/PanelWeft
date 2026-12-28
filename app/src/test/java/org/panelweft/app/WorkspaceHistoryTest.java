@@ -101,4 +101,45 @@ class WorkspaceHistoryTest {
         assertEquals(1280, safe.width());
         assertTrue(screen.contains(safe.x(), safe.y()));
     }
+
+    @Test void blankWorkspaceAndHiddenPanelSurviveButMalformedAndForeignRecentRefsDoNot() {
+        var data = new UiPreferences(Theme.LIGHT, 290, 260, 163, false, true, true, true).properties();
+        WorkspaceHistory.encode(data, id, List.of(), -1);
+        WorkspaceHistory.encodePanels(data, "graph", List.of(first, second, first));
+        data.setProperty("blank", "true");
+        data.setProperty("recent.3.asset", "damaged");
+        var restored = WorkspaceHistory.decode(data, next);
+        assertTrue(restored.blank());
+        assertFalse(restored.panes().explorer());
+        assertEquals(290, restored.panes().left());
+        assertEquals("graph", restored.panel());
+        assertEquals(List.of(first, second), restored.recent());
+        var other = WorkspaceHistory.decode(data, new Session(new ProjectId(randomUUID()), next.id()));
+        assertFalse(other.blank());
+        assertTrue(other.recent().isEmpty());
+        assertFalse(WorkspaceHistory.decode(new Properties(), next).blank());
+        data.setProperty("count", "1");
+        assertFalse(WorkspaceHistory.decode(data, next).blank());
+    }
+
+    @Test void recentCentersAreBoundedOrderedByVisitAndSessionLocal() {
+        var recent = new RecentGraphs();
+        recent.visit(first);
+        recent.visit(second);
+        recent.visit(first);
+        assertEquals(List.of(first, second), recent.snapshot());
+        assertEquals(List.of(), new RecentGraphs().snapshot());
+        for (int i = 0; i < 20; i++) recent.visit(new Ref(first.asset(), new VersionId(randomUUID())));
+        assertEquals(RecentGraphs.LIMIT, recent.snapshot().size());
+        assertFalse(recent.snapshot().contains(first));
+        recent.restore(List.of(second, first));
+        assertEquals(List.of(second, first), recent.snapshot());
+    }
+
+    @Test void exactLibraryDestinationRetainsVersionInNewSession() {
+        var data = new Properties();
+        WorkspaceHistory.encode(data, id, List.of(entry(EvidenceViews.at(View.LIBRARY, old, first))), 0);
+        assertEquals(EvidenceViews.at(View.LIBRARY, next, first),
+                WorkspaceHistory.decode(data, next).tabs().getFirst().location());
+    }
 }

@@ -31,17 +31,20 @@ public final class LifecycleProbe {
     private Desktop.ProjectWindow sample;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
-    private LifecycleProbe(Path out) throws Exception {
+    LifecycleProbe(Path out) throws Exception {
         this.out = Files.createDirectories(out);
         root = Files.createTempDirectory("创作空间-").toRealPath();
         home = root.resolve("local");
     }
 
-    private static void check(boolean ok, String message) {
+    Desktop desktop() { return desktop; }
+    Path root() { return root; }
+
+    static void check(boolean ok, String message) {
         if (!ok) throw new AssertionError(message);
     }
 
-    private void start() throws Exception {
+    void start() throws Exception {
         catalog = new ProjectRuntime(home, List.of());
         var settings = LocalState.read(home.resolve("desktop.properties"));
         change(() -> {
@@ -56,13 +59,15 @@ public final class LifecycleProbe {
         });
     }
 
-    private void stop() throws Exception {
+    void stop() throws Exception {
         change(desktop::close);
         desktop.awaitDisposal();
+        // Drain callbacks enqueued by the last preferences write before shutting down Glass.
+        change(() -> check(javafx.stage.Window.getWindows().isEmpty(), "A probe window is still showing"));
         if (failure.get() != null) throw new AssertionError("Uncaught FX error", failure.get());
     }
 
-    private static Node node(Stage stage, String selector) {
+    static Node node(Stage stage, String selector) {
         return Objects.requireNonNull(stage.getScene().lookup(selector), selector);
     }
 
@@ -72,7 +77,8 @@ public final class LifecycleProbe {
                 .map(Stage.class::cast).findFirst().orElse(null);
     }
 
-    private static void click(Stage stage, String selector) throws Exception {
+    static void click(Stage stage, String selector) throws Exception {
+        until(() -> stage.getScene().lookup(selector) != null);
         change(() -> {
             var button = (ButtonBase) node(stage, selector);
             check(!button.isDisabled() && button.isVisible(), "Unavailable " + selector);
@@ -80,11 +86,11 @@ public final class LifecycleProbe {
         });
     }
 
-    private static void input(Stage stage, String id, String value) throws Exception {
+    static void input(Stage stage, String id, String value) throws Exception {
         change(() -> ((TextInputControl) node(stage, "#" + id)).setText(value));
     }
 
-    private static void key(Node node, KeyCode code) {
+    static void key(Node node, KeyCode code) {
         node.fireEvent(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", code, false, false, false, false));
     }
 
@@ -107,7 +113,7 @@ public final class LifecycleProbe {
         System.out.println(name + " " + image.getWidth() + "x" + image.getHeight());
     }
 
-    private void pair(Stage stage, String name) throws Exception {
+    void pair(Stage stage, String name) throws Exception {
         for (var theme : Theme.values()) {
             change(() -> desktop.themeProperty().set(theme));
             shot(stage, theme.name().toLowerCase(Locale.ROOT) + "-" + name);
@@ -115,7 +121,7 @@ public final class LifecycleProbe {
         change(() -> desktop.themeProperty().set(Theme.LIGHT));
     }
 
-    private static void size(Stage stage, int width, int height) throws Exception {
+    static void size(Stage stage, int width, int height) throws Exception {
         if (fx(stage::isMaximized)) {
             change(() -> stage.setMaximized(false));
             until(() -> !stage.isMaximized());
@@ -136,16 +142,16 @@ public final class LifecycleProbe {
         });
     }
 
-    private static WorkspaceTab active(Desktop.ProjectWindow window) {
+    static WorkspaceTab active(Desktop.ProjectWindow window) {
         var tab = window.host().tabs().getSelectionModel().getSelectedItem();
         return tab == null ? null : (WorkspaceTab) tab.getUserData();
     }
 
-    private static boolean selected(Stage stage, String id) {
+    static boolean selected(Stage stage, String id) {
         return node(stage, "#nav-" + id).getStyleClass().contains("selected");
     }
 
-    private static void pictures(Stage stage) throws Exception {
+    static void pictures(Stage stage) throws Exception {
         until(() -> stage.getScene().getRoot().lookupAll(".overview-picture .image-view").stream()
                 .filter(n -> n instanceof ImageView image && image.getImage() != null).count() >= 3);
     }
@@ -178,6 +184,16 @@ public final class LifecycleProbe {
         until(() -> ((Label) node(form, "#create-status")).getText().contains("非空"));
         check(Files.readString(keep).equals("original") && ok(catalog.recentEntries()).isEmpty(), "overwritten");
         pair(form, "validation");
+        for (var theme : Theme.values()) {
+            change(() -> {
+                desktop.themeProperty().set(theme);
+                form.getScene().getRoot().applyCss();
+                var message = (Label) node(form, "#create-status");
+                check(theme.danger.equals(message.getTextFill()) && message.getGraphic() != null,
+                        "Missing validation style " + theme);
+            });
+        }
+        change(() -> desktop.themeProperty().set(Theme.LIGHT));
         input(form, "project-directory", root.resolve("创作/雾岛来信").toString());
         click(form, "#create-submit");
         until(() -> !form.isShowing() && !launcher.isShowing() && desktop.windows().size() == 1);
@@ -188,13 +204,14 @@ public final class LifecycleProbe {
         until(() -> empty.stage().getScene().lookup("#overview-sample") != null);
         size(empty.stage(), 1022, 664);
         pair(empty.stage(), "blank");
-        check(fx(() -> active(empty) instanceof OverviewTab && selected(empty.stage(), "overview")
+        check(fx(() -> active(empty) instanceof OverviewTab && selected(empty.stage(), "library")
+                && empty.stage().getScene().lookup("#nav-overview") == null
                 && empty.host().tabs().getTabs().size() == 1 && empty.stage().getScene().lookup(".recent-projects") == null),
                 "Empty startup");
         return empty;
     }
 
-    private static Query query(Desktop.ProjectWindow window) {
+    static Query query(Desktop.ProjectWindow window) {
         return new Query(window.context().session(), randomUUID());
     }
 
@@ -202,7 +219,7 @@ public final class LifecycleProbe {
         return stage.toCompletableFuture().get(30, TimeUnit.SECONDS);
     }
 
-    private static boolean close(Desktop desktop, Desktop.ProjectWindow window) throws Exception {
+    static boolean close(Desktop desktop, Desktop.ProjectWindow window) throws Exception {
         return waitFor(fx(() -> desktop.requestClose(window)));
     }
 
@@ -283,6 +300,13 @@ public final class LifecycleProbe {
         return false;
     }
 
+    static void openMenu(TreeCell<?> cell, String label) {
+        var action = cell.getContextMenu().getItems().stream().filter(item -> label.equals(item.getText()))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing asset menu command " + label));
+        check(!action.isDisable(), "Unavailable asset command " + label);
+        action.fire();
+    }
+
     private void navigation() throws Exception {
         var stage = sample.stage();
         var host = sample.host();
@@ -297,22 +321,22 @@ public final class LifecycleProbe {
         click(stage, "#gallery-frames");
         pictures(stage);
         click(stage, "#nav-graph");
-        until(() -> stage.getScene().lookup(".explorer .text-field") instanceof TextField search
-                && search.getPromptText().contains("选择资产"));
-        check(fx(() -> active(sample) instanceof OverviewTab && host.panes().leftShown()), "graph guessed a selection");
-        change(() -> ((TextField) node(stage, ".explorer .text-field")).setText("岸与桥"));
-        until(() -> ((TreeView<?>) node(stage, ".tree-view")).getExpandedItemCount() == 3);
-        change(() -> key(node(stage, ".explorer .text-field"), KeyCode.DOWN));
-        until(() -> ((TreeView<?>) node(stage, ".tree-view")).getSelectionModel().getSelectedIndex() == 2);
-        pair(stage, "picker");
-        change(() -> key(node(stage, ".tree-view"), KeyCode.ENTER));
+        until(() -> stage.getScene().lookup("#dependency-search") instanceof TextField);
+        check(fx(() -> active(sample) instanceof OverviewTab && host.panes().leftShown()
+                && selected(stage, "graph")), "Dependency panel stole editor focus");
+        input(stage, "dependency-search", "岸与桥");
+        until(() -> ((TreeView<?>) node(stage, "#dependency-tree")).getExpandedItemCount() == 1);
+        change(() -> key(node(stage, "#dependency-search"), KeyCode.DOWN));
+        until(() -> ((TreeView<?>) node(stage, "#dependency-tree")).getSelectionModel().getSelectedIndex() == 0);
+        pair(stage, "dependency-search");
+        change(() -> key(node(stage, "#dependency-tree"), KeyCode.ENTER));
         until(() -> active(sample) instanceof GraphTab graph && graph.ready() && graph.canvas.previewsReady());
-        check(fx(() -> selected(stage, "graph") && node(stage, "#nav-library").getStyleClass().contains("expanded")),
-                "graph and explorer states");
-        change(() -> ((TextField) node(stage, ".explorer .text-field")).clear());
-        until(() -> ((TreeView<?>) node(stage, ".tree-view")).getExpandedItemCount() > 8);
+        check(fx(() -> selected(stage, "graph") && !selected(stage, "library")), "two activities selected");
+        input(stage, "dependency-search", "");
+        until(() -> ((TreeView<?>) node(stage, "#dependency-tree")).getExpandedItemCount() > 8);
         pair(stage, "graph");
-        click(stage, "#nav-overview");
+        click(stage, "#project-home");
+        check(fx(() -> selected(stage, "graph")), "Home changed the active panel");
         click(stage, "#overview-frame");
         until(() -> ((TreeView<?>) node(stage, ".tree-view")).getExpandedItemCount() == 5);
         pair(stage, "resources");
@@ -320,21 +344,25 @@ public final class LifecycleProbe {
             var cell = host.panes().tools.lookupAll(".tree-cell").stream()
                     .filter(n -> n instanceof TreeCell<?> c && c.getContextMenu() != null && !c.isEmpty())
                     .map(TreeCell.class::cast).findFirst().orElseThrow();
-            cell.getContextMenu().getItems().getFirst().fire();
+            openMenu(cell, "查看依赖图");
         });
-        until(() -> active(sample) instanceof GraphTab g && g.ready() && selected(stage, "graph"));
+        until(() -> active(sample) instanceof GraphTab g && g.ready() && selected(stage, "library"));
         click(stage, "#nav-impact");
+        check(fx(() -> active(sample) instanceof GraphTab && selected(stage, "impact")), "Impact stole graph");
+        click(stage, "#changes-all");
         until(() -> active(sample) instanceof ImpactTab && selected(stage, "impact"));
         click(stage, "#nav-plan");
+        check(fx(() -> active(sample) instanceof ImpactTab && selected(stage, "plan")), "Plan stole impact");
+        click(stage, "#plans-all");
         until(() -> active(sample) instanceof PlanTab && selected(stage, "plan"));
-        click(stage, "#nav-overview");
+        click(stage, "#project-home");
         change(() -> {
             var tab = host.tabs().getSelectionModel().getSelectedItem();
             tab.getOnCloseRequest().handle(new javafx.event.Event(tab, tab, Tab.TAB_CLOSE_REQUEST_EVENT));
         });
         until(() -> host.tabs().getTabs().stream().noneMatch(t -> t.getUserData() instanceof OverviewTab));
-        click(stage, "#nav-overview");
-        click(stage, "#nav-overview");
+        click(stage, "#project-home");
+        click(stage, "#project-home");
         pictures(stage);
         check(fx(() -> host.tabs().getTabs().stream().filter(t -> t.getUserData() instanceof OverviewTab).count() == 1),
                 "overview duplicated");
@@ -382,15 +410,17 @@ public final class LifecycleProbe {
         ok(fx(() -> host.open(EvidenceViews.at(View.HISTORY, previous, old))));
         until(() -> stage.getScene().lookup("#history-versions") instanceof TableView<?> table
                 && table.getSelectionModel().getSelectedItem() instanceof VersionInfo v && old.equals(v.ref()));
-        check(fx(() -> selected(stage, "library")), "history module");
+        check(fx(() -> selected(stage, "plan")), "history changed the side panel");
         click(stage, "#nav-graph");
+        until(() -> stage.getScene().lookup("#dependency-current") != null && node(stage, "#dependency-current").isVisible());
+        click(stage, "#dependency-graph");
         until(() -> active(sample) instanceof GraphTab graph && graph.ready() && graph.exact.equals(old)
                 && selected(stage, "graph"));
         ok(fx(() -> host.open(EvidenceViews.at(View.TRACE, previous, old))));
         var compare = new Location(View.COMPARE, previous, old.asset(), old, current, null, null, null,
                 null, null, null, null);
         ok(fx(() -> host.open(compare)));
-        until(() -> active(sample) instanceof CompareTab && selected(stage, "library"));
+        until(() -> active(sample) instanceof CompareTab && selected(stage, "graph"));
         pair(stage, "tabs");
         ok(fx(() -> host.openGraph(EvidenceViews.at(View.TRACE, previous, page))));
         until(() -> active(sample) instanceof GraphTab graph && graph.ready() && graph.canvas.previewsReady());
@@ -406,6 +436,7 @@ public final class LifecycleProbe {
         click(stage, "#nav-settings");
         until(() -> active(sample).location().view() == View.SETTINGS);
         click(stage, "#compact");
+        if (fx(() -> desktop.restoreProperty().get())) click(stage, "#restore");
         click(stage, "#restore");
         check(fx(() -> desktop.restoreProperty().get() && desktop.compactProperty().get()), "settings binding");
         shot(stage, "settings");
@@ -484,6 +515,7 @@ public final class LifecycleProbe {
     private void leave() throws Exception {
         var stage = sample.stage();
         click(stage, "#nav-impact");
+        click(stage, "#changes-all");
         until(() -> active(sample) instanceof ImpactTab tab && !((TableView<?>) tab.root.lookup(".table-view")).getItems().isEmpty());
         var impact = fx(() -> (ImpactTab) active(sample));
         var field = fx(() -> {
@@ -521,8 +553,8 @@ public final class LifecycleProbe {
         until(() -> desktop.windows().size() == 1);
         check(fx(() -> desktop.windows().getFirst().id().equals(sample.id()) && !launcher.isShowing()), "startup reopen");
         sample = fx(() -> desktop.windows().getFirst());
-        click(sample.stage(), "#nav-overview");
-        click(sample.stage(), "#nav-library");
+        click(sample.stage(), "#project-home");
+        if (!fx(() -> selected(sample.stage(), "library"))) click(sample.stage(), "#nav-library");
         until(() -> active(sample) instanceof OverviewTab && sample.host().panes().leftShown());
         check(close(desktop, sample), "close last");
         until(launcher::isShowing);
@@ -646,21 +678,25 @@ public final class LifecycleProbe {
             Thread.sleep(1200);
             click(stage, "#overview-frame");
             Thread.sleep(850);
-            change(() -> sample.host().panes().tools.lookupAll(".tree-cell").stream()
+            change(() -> openMenu(sample.host().panes().tools.lookupAll(".tree-cell").stream()
                     .filter(n -> n instanceof TreeCell<?> cell && cell.getContextMenu() != null
                             && cell.lookup(".tree-asset") instanceof Label title && title.getText().contains("远眺"))
-                    .map(TreeCell.class::cast).findFirst().orElseThrow().getContextMenu().getItems().getFirst().fire());
+                    .map(TreeCell.class::cast).findFirst().orElseThrow(), "查看依赖图"));
             until(() -> active(sample) instanceof GraphTab graph && graph.ready());
             Thread.sleep(1350);
             click(stage, "#nav-library");
             Thread.sleep(850);
-            click(stage, "#nav-theme");
+            change(() -> ((MenuBar) node(stage, ".menu-bar")).getMenus().stream()
+                    .filter(m -> "视图".equals(m.getText())).flatMap(m -> m.getItems().stream())
+                    .filter(m -> m.getText() != null && m.getText().contains("主题")).findFirst().orElseThrow().fire());
             Thread.sleep(1000);
             click(stage, "#nav-impact");
+            click(stage, "#changes-all");
             Thread.sleep(1100);
             click(stage, "#nav-plan");
+            click(stage, "#plans-all");
             Thread.sleep(1000);
-            click(stage, "#nav-overview");
+            click(stage, "#project-home");
             Thread.sleep(1400);
             check(close(desktop, sample), "record close");
             Thread.sleep(900);
