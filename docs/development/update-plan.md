@@ -12,6 +12,18 @@
 
 计划详情读取正式 Step 状态、任务与尝试、前置关系、阻塞说明和正式结果。可从步骤打开具体资产版本，进入依赖图或历史对照。从步骤进入图谱时，属性区按当前所选精确版查询计划状态并可返回原步骤。图谱保持只读，计划页可独立操作。编辑、生成和候选工作区由 A、B 注册。缺少参与端时不发任务、不填成功结果。
 
+### 逐因定位与返回
+
+步骤按成稿的精确版本合并。每条原因左侧的图谱图标携带该 Issue 的成稿、问题号和修订，图谱按数据修订核对路径。首次定位会展开所需的中间节点，仍受节点上限约束。复用同一图谱时重新选择成稿并更新高亮。返回预案后，更新范围、处理方式、前置、输入版本和所选行保留。清单数据修订仍与预览一致才重新开放确认。已变化或无法核实时需重新预览，创建时 Core 仍会校验。
+
+### 步骤交接
+
+[RouteChecks](../../app/src/main/java/org/panelweft/app/RouteChecks.java) 在工作台激活标签前请求 [PlanOperations.handoff](../../core/src/main/java/org/panelweft/core/PlanOperations.java) 复核当前会话、计划、步骤、工作类型和可执行状态。从计划页跳转还须匹配所见计划修订及当前焦点。路由只读，不发送任务或提交成果。
+
+- GENERATE 仅接受未绑定任务、输入有效的 READY 画格步骤。按冻结的引用修订和位置找到唯一 SOURCE 分镜，以选定的完整 Ref 比较。交接与正式写入共用 `Snapshot.resolve`，前置必须有同一计划内 DONE 的正式成果。不会代换为当前版，也不会退回原图使用的旧分镜。独立生成仍可定位无计划的确切分镜版。
+- 计划详情可查看等待、受阻和已完成步骤。已有任务从 TASK 查看，先校验归属，再核对 B 只读状态中的任务号、尝试和分镜。异步返回时再检查计划修订。查看原任务不能启动新生成或再次采纳。
+- EDIT 和 PAGE 分别核对手改与换图、目标基准、已有草稿的确切版和可继续状态。等待前置、依据失效和已完成的步骤不能重新执行。错误目标保留原工作区，刷新计划并核对输入后再操作。
+
 ## 预案和等待图
 
 [PlanBuilder](../../core/src/main/java/org/panelweft/core/PlanBuilder.java) 使用步骤 UUID 索引和稳定 Kahn 排序。边由前置指向等待者。每步按不同前置累计入度，位置输入仍逐项保留。所有零入度步骤按原选择序号入最小堆，新就绪步骤也参与同一排序。例如依次选择乙、丙、甲且乙等甲，顺序为丙、甲、乙。
@@ -62,13 +74,15 @@ Core 第 9 号迁移追加以下表和索引。第 8 号迁移记录候选操作
 在仓库根目录使用 JDK 21。第一条执行计划专项，第二条构建完整应用，第三条在有桌面的环境运行实际 JavaFX 工作台探针。请为截图指定独立目录。Windows 改用 mvnw.cmd 及分号类路径。
 
 ```sh
-./mvnw -B -ntp -pl app -am -Dtest=PlanBuilderTest,PlanOperationsTest,PlanAdoptionTest -Dsurefire.failIfNoSpecifiedTests=false test
+./mvnw -B -ntp -pl app -am -Dtest=PlanBuilderTest,PlanOperationsTest,PlanAdoptionTest,PlanRouteTest,ExportPreflightTest -Dsurefire.failIfNoSpecifiedTests=false test
 ./mvnw -B -ntp clean verify
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j \
   -cp 'app/target/test-classes:app/target/classes:app/target/lib/*' org.panelweft.app.PlanProbe /tmp/panelweft-d6
 ```
 
-2026-12-28，macOS 27.2.1 arm64、Microsoft OpenJDK 21.0.12.1，代码提交 96417e9。22 项专项测试通过。以下为单次测量，包含本机调度与 JVM 状态影响，不作性能门禁。
+本轮增加 PlanRouteTest 与 ExportPreflightTest 各 10 项。实窗专项在 PlanProbe 的输出目录后追加 `--review`，见[本轮结果和双主题截图](d5-d6-core.md#pr-17-合并前复验)。
+
+首次交付于 2026-12-28，macOS 27.2.1 arm64、Microsoft OpenJDK 21.0.12.1，代码提交 96417e9。22 项专项测试通过。以下为单次测量，包含本机调度与 JVM 状态影响，不作性能门禁。
 
 | 可复现入口 | 规模与观察 |
 | --- | --- |

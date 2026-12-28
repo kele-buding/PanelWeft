@@ -68,6 +68,8 @@ cp docs/development/combination/BCompatibilityTest.java app/src/test/java/org/pa
 
 代码提交 96417e9 再以相同步骤建立独立副本，最后一条改为完整的 `./mvnw -B -ntp clean verify`。281 项全部通过，含 B 的 27 项及 app 的 117 项，耗时 22.427 秒。正式分支基线 256 项中 generation 已有 3 项，故新增的组合覆盖为 24 项 B 测试和 1 项 app 探针。
 
+#17 合并前以 `aff113c` 和同一 B 提交 `5abedf7` 重建独立副本。JDK 21、`./mvnw -o -B -ntp clean verify` 用时 27.563 秒，301 项通过，失败、错误、跳过均为 0。含独立构建 276 项、额外 24 项 B 测试及 1 项组合探针，不重复累计。
+
 B 的 MockImageProvider 收到一次调用，双击确认复用同任务。探针把该次真实返回的 PNG 和任务、尝试、候选、输入转给测试交接端，再完成正式 Core 登记、采纳、原键重放及重开。B 自有候选仍为 EXPECTED，任务 available 仍为 0，未向 B 写假成功。该额外探针不计入常规 Maven 总数，未合并 B 分支。
 
 ## 百炼接入准备与阻塞

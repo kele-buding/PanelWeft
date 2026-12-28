@@ -4,11 +4,11 @@
 
 ## 基线和实际范围
 
-远端 main 为 `d527ce7`。#12 的树与 `f479f70` 相同，含持久化和操作回执修复。#13、#14、#15 实际分别合到 CORE-S1、CORE-S2、C15，与 main 共同祖先均为 `f479f70`。合并点 `05990d6`、`2ad779e`、`fca0f96` 的树分别与 `3c62227`、`dc1c511`、`451d3ef` 相同。
+集成前的远端 main 为 `d527ce7`。#12 的树与 `f479f70` 相同，含持久化和操作回执修复。#13、#14、#15 实际分别合到 CORE-S1、CORE-S2、C15，与 main 共同祖先均为 `f479f70`。合并点 `05990d6`、`2ad779e`、`fca0f96` 的树分别与 `3c62227`、`dc1c511`、`451d3ef` 相同。
 
-[集成 PR #16](https://github.com/kele-buding/PanelWeft/pull/16) 的 `97ed16e` 从远端 main 合入完整 C15 分支，保留两个父提交。对完整候选无文件差异，对 main 为 145 文件，增加 16,021 行、删除 464 行。核对了持久化、操作回执、资源、结构与草稿、依赖与影响、页版冻结与输出、图谱、双主题、字体及许可、组件、文档和测试。未携入第三阶段开发或组员待审代码。基线验证 193 项全过，[Ubuntu 与 Windows CI](https://github.com/kele-buding/PanelWeft/actions/runs/52216989433) 通过。
+[集成 PR #16](https://github.com/kele-buding/PanelWeft/pull/16) 的 `97ed16e` 从远端 main 合入完整 C15 分支，保留两个父提交。对完整候选无文件差异，对当时的 main 为 145 文件，增加 16,021 行、删除 464 行。核对了持久化、操作回执、资源、结构与草稿、依赖与影响、页版冻结与输出、图谱、双主题、字体及许可、组件、文档和测试。未携入第三阶段开发或组员待审代码。基线验证 193 项全过，[Ubuntu 与 Windows CI](https://github.com/kele-buding/PanelWeft/actions/runs/52216989433) 通过。
 
-以下增量以 `97ed16e` 为比较点。正常保留合并提交后，两项评审均以 main 为目标。合入前须再取远端引用，确认 main 包含集成提交，查看剩余差异并复跑。若合并时压缩过历史，先将新 main 正常合入开发分支，按树比对后复核，禁止只看 PR 处于已合并状态。
+#16 已保留历史合入 main 的 `25a8e7d`。与 [#17](https://github.com/kele-buding/PanelWeft/pull/17) 的共同祖先是 `97ed16e`，两者的文件树同为 `7fd763c`。修订前 `e29b972` 对 main 的两点和三点差异均为 109 个文件，增加 7,624 行、删除 161 行，无需补合并。下表记录首次交付，最新结果见[合并前复验](#pr-17-合并前复验)。
 
 | 提交和任务 | 独立结果 | 仍需验证 |
 | --- | --- | --- |
@@ -16,6 +16,31 @@
 | 0a154d2 · INT-S3-02、CORE-S3-03 | 项目重开扫描，候选协调、V8/V9、计划及写入钩子，迁移和负例 | B 的实际事务参与、任务状态和未决恢复 |
 | ec29fd0 · CORE-S4-06、UI-03 | 历史及比较组件、虚拟化长文、受控图片和缓存 | A/B 详情入口及 INT-S3-05 |
 | 96417e9 · CORE-S3-03、INT-S3-04、UI-01～04 | 五个核心视图、逐因预案、计划与图谱往返、换图、路由和探针 | 三方工作台、实机及跨进程复验 |
+
+## PR #17 合并前复验
+
+2026-12-28，代码 `aff113c`，macOS 27.2.1 arm64，Microsoft OpenJDK 21.0.12.1，Maven Wrapper 3.9.11。15 个相关测试类共 124 项通过。完整 `./mvnw -B -ntp clean verify` 用时 24.239 秒，原 256 项和新增 20 项全部通过，失败、错误、跳过均为 0。app 为 136 项，其他七个模块的测试数未变。专项包含在全量内。
+
+| 修订 | 证据 |
+| --- | --- |
+| P2-01 计划交接 | [PlanRouteTest](../../app/src/test/java/org/panelweft/app/PlanRouteTest.java) 10 项。真实 SQLite 复核非首位 SOURCE、明确选择旧版或新版、同资产错版、另一分镜、错属与过期步骤、前置未完成和正式完成重开、草稿基准、任务尝试及独立入口。任务查询由测试替身回答。实窗探针额外验证错误分镜到达生成提供方前即被拦截，原标签仍可操作。 |
+| P2-02 导出预检 | [ExportPreflightTest](../../app/src/test/java/org/panelweft/app/ExportPreflightTest.java) 10 项。受控异步队列覆盖迟到、切换、释放重试和二次读取失败。临时库实测改页、换格、页序、依赖更正、复核、缺图和资源占用。页序反转后能定位第 2 页上格，核实后 EXPORT 占用为 0。 |
+| P3-01 逐因路径 | [PlanProbe](../../app/src/test/java/org/panelweft/app/PlanProbe.java) 的 `--review` 模式在临时项目中建立一条单因步骤和一条三因步骤。对四个入口分别核对目标、Issue 身份与修订对应的完整边集、实际可见边和预案返回状态。图谱期间重新启用场景会使原预览失效，仍保留输入，不创建计划。 |
+
+预检提示只对应本会话的一次全页冻结。核实前后比较数据修订和页序修订，同一修订的清单刷新保留提示。版本、当前指针、启停、引用、影响及顺序变更会使结果失效，切出标签也清空。外部文件变化以 Core 核实事件为准。旧请求即使迟到也交还租约，关闭或切换时等待回收。临时写入异常按原租约重试一次，仍失败则不给成功提示。正式导出须重新冻结和核实，不能沿用预检结果。
+
+本机实窗缩放 2.0。以下 12 张为此次修订新证据。请求 1440×900 时，专项初测与完整复跑的 JavaFX 场景分别为 1440×819 和 1440×821。请求 1920×1080 时分别为 1470×819 和 1470×821。两档均未按目标尺寸验收，仍需大屏和 Windows 真实 DPI 复测。
+
+| 场景 | 浅色 | 深色 |
+| --- | --- | --- |
+| 三因合一步，1280×800 | [浅色](d5-d6/review/light-issues.png) | [深色](d5-d6/review/dark-issues.png) |
+| 长名换行与逐因图标，880×640 | [浅色](d5-d6/review/light-compact.png) | [深色](d5-d6/review/dark-compact.png) |
+| 停用场景经分镜到画格，1280×800 | [浅色](d5-d6/review/light-path.png) | [深色](d5-d6/review/dark-path.png) |
+| 两页预检后内部刷新，1280×800 | [浅色](d5-d6/review/light-verified.png) | [深色](d5-d6/review/dark-verified.png) |
+| 格位对调后失效，1280×800 | [浅色](d5-d6/review/light-expired.png) | [深色](d5-d6/review/dark-expired.png) |
+| 预检失效，880×640 | [浅色](d5-d6/review/light-expired-compact.png) | [深色](d5-d6/review/dark-expired-compact.png) |
+
+复验使用真实工作台、项目库及原件。任务服务、候选交接和错误路由的提供方是测试夹具。[B 分支隔离组合](candidate-integration.md#b-分支单独复验)另有 301 项通过，含上述测试。没有真实模型调用。A 编辑器、B 生成、事务参与端、排版及最终发布仍按[三方接入条件](module-integration-status.md)联测。
 
 ## 核实和发布保护
 
@@ -38,7 +63,7 @@
 | UI-03 | GraphTab 激活不清空共享缩略图。精确版、会话、变更通知、显式刷新、容量和 15 秒时限共同控制缓存。外部换图在下一次超时请求时重读，静置不轮询。预览不可作为发布证据。 |
 | UI-04 | 方向键、单击、Enter、双击、图谱和程序定位共享选中身份，内部同步不反向导航。探针验证过滤后的同一棵树、同一精确版、复用标签及计划步骤往返。 |
 
-## 用例证据
+## 首次交付用例证据
 
 JDK 21.0.12.1，macOS 27.2.1 arm64，临时 SQLite 与 PNG。代码树 `96417e9ee754b4fd22860fe0da5efe27c5a090b8` 执行 `./mvnw -B -ntp clean verify` 用时 22.396 秒。共 256 项，较集成基线增加 63 项，失败、错误、跳过均为 0。core-api、persistence、test-support、core、ui-common、asset-editor、generation、app 分别为 12、12、25、76、11、1、3、116 项。jdeps 仅报告 java.base，运行库含思源黑体 CN 两种字重和 LICENSE，不含测试依赖。未改历史迁移和冻结接口。
 
@@ -66,6 +91,8 @@ for probe in EvidenceProbe InteractionProbe GraphProbe RedesignProbe PlanProbe V
 do
   probe_panelweft "$probe" || break
 done
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j \
+  -cp 'app/target/test-classes:app/target/classes:app/target/lib/*' org.panelweft.app.PlanProbe "$out/review" --review
 java --module-path app/target/lib --add-modules javafx.controls,org.slf4j \
   -cp 'app/target/test-classes:app/target/classes:app/target/lib/*' org.panelweft.app.DemoProject "$out/sample" --update
 ```

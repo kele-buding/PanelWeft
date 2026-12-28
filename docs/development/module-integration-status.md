@@ -4,15 +4,16 @@
 
 ## 同步顺序
 
-1. 先将[集成 PR #16](https://github.com/kele-buding/PanelWeft/pull/16)以保留历史的方式合入 main，再核对 `git merge-base --is-ancestor 97ed16e origin/main`。开发 PR 的目标也为 main。前置合入后，复核 `git diff --stat origin/main...origin/codex/core-s3-update-history` 只剩本轮增量，检查 CI 后再合。普通合并无需改目标。若前置被压缩或主线更新，先在开发分支整合新 main，核对差异并重新验证。
-2. 两个模块都需要 PR #16 的工作台、ui-common、资源、版本、依赖、草稿、结构与回执实现，再接第三阶段代码 `96417e9` 的 V8/V9、计划和候选装配。合入前可基于同一提交在隔离副本联测，正式协作以审过的 main 为准。保留每位成员原提交。升级用关闭后的测试副本，禁止低版本程序回写。
+1. [集成 PR #16](https://github.com/kele-buding/PanelWeft/pull/16) 已保留历史合入 main 的 `25a8e7d`，与 `97ed16e` 文件树一致。[开发 PR #17](https://github.com/kele-buding/PanelWeft/pull/17) 仍以 main 为目标。合入前复核 `git diff --stat origin/main...origin/codex/core-s3-update-history` 和最新 CI，保留人工审核。
+2. 两个模块都需要 PR #16 的工作台、ui-common、资源、版本、依赖、草稿、结构与回执实现，再接第三阶段的 V8/V9、计划和候选装配以及 `aff113c` 的交接修订。合入前可基于同一提交在隔离副本联测，正式协作以审过的 main 为准。保留每位成员原提交。升级用关闭后的测试副本，禁止低版本程序回写。
 3. 每人交可检出的确切提交、模块测试、入口构造方式、已知失败和复现步骤。联合记录列出三方 SHA、组装 SHA、操作号、任务与尝试、候选、步骤、版本和页格前后值。样本、日志及截图不得出现凭据或签名地址。
 
 ## 工作台
 
 [EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 的完整装配重载汇集项目、资产库、影响复核、更新计划、AI 生成、漫画排版六个入口，以及设置、工具和标签贡献。完整接入要求 15 个 View 齐备，标识和视图归属唯一，调用 Workbench.register 一次。当前本地启动沿用项目和工作台设置，资产库入口可打开公共资源树，未装的创作和生成界面给出提示。C15 是 TRACE 的只读展示。核心独立路由为 IMPACT、PLAN、HISTORY、COMPARE、TRACE。
 
-- [Location 校验](../../app/src/main/java/org/panelweft/app/RouteChecks.java)按会话、版本、位置、草稿、计划与步骤定位。后发请求优先，失效目标不抢焦点。进入 TASK 时调用 GenerationPort.status，候选归属及可用状态仍由 B 校验。按步骤打开生成时使用计划选定的正式分镜。进入编辑器仍需 A 核对脏稿与编辑基准。
+- [Location 校验](../../app/src/main/java/org/panelweft/app/RouteChecks.java)按会话、版本、位置、草稿、计划与步骤定位。后发请求优先，失效目标不抢焦点。进入 TASK 时调用 GenerationPort.status，候选归属及可用状态仍由 B 校验。带计划的生成入口仅允许未绑定任务、输入有效的 READY 步骤，分镜必须与 SOURCE 实际版本相同。检查已绑定任务会核对尝试、分镜及返回时的计划修订。进入编辑器仍需 A 核对脏稿与编辑基准。
+- [本轮复验](d5-d6-core.md#pr-17-合并前复验)覆盖错误路由保留焦点、逐因图谱返回和预检晚到。影响清单只显示当前会话的数据及页序修订所对应的检查结果。B 必须在正式输出时重新冻结、核验并释放，不能消费界面成功提示或复用旧租约。
 - 专属面板只在相应标签激活期间存活。后台工作走 TaskManager，通知走项目 EventBus。标签页负责 requestLeave、保存和 discardConfirmed，保留较新输入。工作台核对未交付的 UNKNOWN 并停稳作业。切换前请求 GenerationPort.quiesce，若 B 报状态冲突，用户同意保留未决后才可再次请求停稳，实际停稳仍由 B 判断。未通过则保留原项目。resume 失败不开放生成操作，离线服务可用。
 - 正式接入前需实测编辑中前往生成、原编辑未保存、放弃确认被取消、目标打开失败、候选已就绪未采纳、旧回调晚到、ACK 失败重试、原任务核对。控制器测试和缺模块提示都不能替代这一项。
 
