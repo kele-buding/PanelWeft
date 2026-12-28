@@ -7,14 +7,16 @@ import java.util.Map;
 import java.util.Set;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.NavigationContribution;
+import org.panelweft.ui.SidePanelProvider;
 import org.panelweft.ui.TabProvider;
 import org.panelweft.ui.ToolPaneProvider;
 import org.panelweft.ui.View;
 
 /** Validates the complete contribution set before installing any of its routes. */
 final class ViewRegistry {
-    private List<NavigationContribution> entries;
-    private List<ToolPaneProvider> panes;
+    private List<NavigationContribution> entries = List.of();
+    private List<ToolPaneProvider> panes = List.of();
+    private Map<View, SidePanelProvider> activities = Map.of();
     private Map<View, TabProvider> routes;
 
     void register(List<NavigationContribution> navigation, List<ToolPaneProvider> tools,
@@ -27,7 +29,13 @@ final class ViewRegistry {
         var newEntries = List.copyOf(navigation);
         var newPanes = List.copyOf(tools);
         newEntries.forEach(e -> checkKey(keys, e.key()));
-        newPanes.forEach(p -> checkKey(keys, p.key()));
+        var panels = new EnumMap<View, SidePanelProvider>(View.class);
+        for (var pane : newPanes) {
+            checkKey(keys, pane.key());
+            if (pane instanceof SidePanelProvider panel && panels.putIfAbsent(panel.activity(), panel) != null) {
+                throw new IllegalArgumentException("重复的工具面板 " + panel.activity());
+            }
+        }
         for (var provider : tabs) {
             for (var view : provider.views()) {
                 if (providers.putIfAbsent(view, provider) != null) {
@@ -37,6 +45,7 @@ final class ViewRegistry {
         }
         entries = newEntries;
         panes = newPanes;
+        activities = Map.copyOf(panels);
         routes = Map.copyOf(providers);
     }
 
@@ -53,6 +62,8 @@ final class ViewRegistry {
     List<ToolPaneProvider> panes() {
         return panes;
     }
+
+    SidePanelProvider panel(View activity) { return activities.get(activity); }
 
     TabProvider provider(View view) {
         return routes.get(view);

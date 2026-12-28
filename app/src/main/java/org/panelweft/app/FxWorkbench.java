@@ -403,7 +403,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         buildNavigation();
     }
 
-    private static Icon icon(View view) {
+    static Icon icon(View view) {
         return switch (view) {
             case PROJECTS -> Icon.HOME;
             case LIBRARY -> Icon.FOLDER;
