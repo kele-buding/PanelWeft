@@ -6,7 +6,6 @@ import javafx.application.Platform;
 import javafx.geometry.Orientation;
 import javafx.scene.Node;
 import javafx.scene.control.SplitPane;
-import javafx.scene.control.TabPane;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.*;
 import org.panelweft.ui.Motion;
@@ -26,19 +25,23 @@ final class WorkspacePanes extends BorderPane {
     private boolean explorer, inspector, strip, dots;
     private boolean allowLeft, allowRight, allowStrip;
     private boolean positioned;
-    private boolean forceLeft, forceRight, forceStrip;
     private Node dragging;
 
-    WorkspacePanes(TabPane tabs, UiPreferences initial, Runnable changed) {
+    WorkspacePanes(Region editor, UiPreferences initial, Runnable changed) {
         this.changed = changed;
         tools.getStyleClass().add("tools");
-        tools.setMinWidth(170);
-        properties.setMinWidth(215);
-        preview.setMinHeight(106);
-        tabs.setMinSize(300, 225);
-        vertical.setMinSize(300, 225);
+        tools.setMinSize(180, 0);
+        tools.setMaxWidth(440);
+        horizontal.getStyleClass().add("workspace-split");
+        vertical.getStyleClass().add("workspace-split");
+        properties.setMinWidth(230);
+        properties.setMaxWidth(480);
+        preview.setMinHeight(116);
+        preview.setMaxHeight(340);
+        editor.setMinSize(340, 225);
+        vertical.setMinSize(340, 225);
         vertical.setOrientation(Orientation.VERTICAL);
-        vertical.getItems().add(tabs);
+        vertical.getItems().add(editor);
         horizontal.getItems().add(vertical);
         SplitPane.setResizableWithParent(tools, false);
         SplitPane.setResizableWithParent(properties, false);
@@ -75,7 +78,6 @@ final class WorkspacePanes extends BorderPane {
     void restore(UiPreferences prefs) {
         left = prefs.left(); right = prefs.right(); bottom = prefs.bottom();
         explorer = prefs.explorer(); inspector = prefs.inspector(); strip = prefs.strip(); dots = prefs.dots();
-        forceLeft = forceRight = forceStrip = false;
         adapt();
     }
 
@@ -100,19 +102,19 @@ final class WorkspacePanes extends BorderPane {
     }
 
     void left(boolean show) {
-        forceLeft = explorer = show;
-        if (show) forceRight = false;
+        explorer = show;
+        if (show && narrow()) inspector = false;
         adapt(true);
         changed.run();
     }
     void right(boolean show) {
-        forceRight = inspector = show;
-        if (show) forceLeft = false;
+        inspector = show;
+        if (show && narrow()) explorer = false;
         adapt(true);
         changed.run();
     }
     void strip(boolean show) {
-        forceStrip = strip = show;
+        strip = show;
         adapt(true);
         changed.run();
     }
@@ -130,14 +132,15 @@ final class WorkspacePanes extends BorderPane {
 
     private void adapt() { adapt(false); }
 
+    private boolean narrow() { return getWidth() > 0 && getWidth() < 950; }
+
     private void adapt(boolean animate) {
-        double w = getWidth() > 0 ? getWidth() : 1300;
-        boolean showRight = allowRight && inspector && (w >= 780 || forceRight) && !(w < 950 && forceLeft);
-        boolean showLeft = allowLeft && explorer && (forceLeft || w >= (showRight ? 950 : 735));
-        boolean showBottom = allowStrip && strip && (forceStrip || getHeight() >= 570);
-        // A narrow workspace may have room for just one side. Swap it in the same pulse.
-        dock(horizontal, tools, showLeft, animate && (showLeft || !showRight || w >= 950));
-        dock(horizontal, properties, showRight, animate && (showRight || !showLeft || w >= 950));
+        // On resize prefer the left panel. An explicit choice in a narrow window survives tab changes.
+        boolean showLeft = allowLeft && explorer;
+        boolean showRight = allowRight && inspector && (!narrow() || !showLeft);
+        boolean showBottom = allowStrip && strip && (getHeight() <= 0 || getHeight() >= 350);
+        dock(horizontal, tools, showLeft, animate && (showLeft || !showRight || !narrow()));
+        dock(horizontal, properties, showRight, animate && (showRight || !showLeft || !narrow()));
         dock(vertical, preview, showBottom, animate);
         visibilityChanged.run();
         position();
@@ -177,11 +180,11 @@ final class WorkspacePanes extends BorderPane {
             double width = getWidth(), height = getHeight();
             if (width <= 0 || height <= 0 || dragging != null || !collapsing.isEmpty()) return;
             double sides = (leftShown() ? left : 0) + (rightShown() ? right : 0);
-            double factor = Math.min(1, Math.max(360, width - 535) / Math.max(1, sides));
+            double factor = Math.min(1, Math.max(1, width - 390) / Math.max(1, sides));
             int i = 0;
-            if (leftShown()) horizontal.setDividerPosition(i++, Math.max(174, left * factor) / width);
-            if (rightShown()) horizontal.setDividerPosition(i, 1 - Math.max(218, right * factor) / width);
-            if (stripShown()) vertical.setDividerPosition(0, 1 - Math.min(bottom, height * .35) / height);
+            if (leftShown()) horizontal.setDividerPosition(i++, (Math.max(180, left * factor) + 4) / width);
+            if (rightShown()) horizontal.setDividerPosition(i, 1 - (Math.max(230, right * factor) + 4) / width);
+            if (stripShown()) vertical.setDividerPosition(0, 1 - (Math.min(bottom, height * .40) + 4) / height);
         });
     }
 }

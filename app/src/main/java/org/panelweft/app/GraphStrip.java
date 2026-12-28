@@ -12,13 +12,9 @@ import org.panelweft.ui.*;
 final class GraphStrip extends VBox {
     private final GraphTab owner;
     private final ListView<Ref> list = new ListView<>();
-    private final Label count = Ui.label("", "muted");
 
     GraphStrip(GraphTab owner) {
         this.owner = owner;
-        var title = Ui.row(12, Ui.label("图片预览", "section"), count, Ui.spacer(),
-                Ui.icon(Icon.DOWN, "收起图片预览", () -> owner.host.panes().strip(false)));
-        title.getStyleClass().add("strip-title");
         list.setAccessibleText("图片版本，按回车定位");
         list.setOrientation(Orientation.HORIZONTAL);
         list.setFixedCellSize(142);
@@ -28,7 +24,8 @@ final class GraphStrip extends VBox {
             if (e.getCode() == KeyCode.ENTER) locate(list.getSelectionModel().getSelectedItem());
         });
         VBox.setVgrow(list, Priority.ALWAYS);
-        getChildren().setAll(title, list);
+        getChildren().setAll(list);
+        list.setAccessibleHelp("图片预览");
         getStyleClass().add("filmstrip");
     }
 
@@ -49,7 +46,7 @@ final class GraphStrip extends VBox {
                 .filter(r -> hasImage(owner.labels.get(r).kind()))
                 .sorted(Comparator.comparingDouble((Ref r) -> owner.geometry.positions().get(r).x())
                         .thenComparingDouble(r -> owner.geometry.positions().get(r).y())).toList());
-        count.setText(list.getItems().size() + " 个版本");
+        list.setAccessibleHelp(list.getItems().size() + " 个图片版本");
         list.refresh();
     }
 

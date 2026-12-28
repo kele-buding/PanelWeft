@@ -88,10 +88,24 @@ final class GraphTab extends EvidenceTab {
         var path = Ui.icon(Icon.GRAPH, "在影响清单中选择路径高亮", () -> open(View.IMPACT, selected));
         path.visibleProperty().bind(clear.visibleProperty().not());
         path.managedProperty().bind(path.visibleProperty());
-        var toolbar = new ToolBar(direction, new Label("深度"), depth, count, Ui.spacer(), clear, path,
-                Ui.icon(Icon.LAYOUT, "自动布局", this::restart),
+        var commands = List.of(path, clear, Ui.icon(Icon.LAYOUT, "自动布局", this::restart),
                 Ui.icon(Icon.LOCATE, "定位所选", () -> canvas.center(selected)),
-                Ui.icon(Icon.REFRESH, "刷新", this::reload), menu);
+                Ui.icon(Icon.REFRESH, "刷新", this::reload));
+        var inline = Ui.row(5, commands.toArray(Node[]::new));
+        // The native overflow popup does not label icon-only buttons. Keep a named command for each.
+        var compact = root.widthProperty().lessThan(600);
+        inline.visibleProperty().bind(compact.not());
+        inline.managedProperty().bind(inline.visibleProperty());
+        count.visibleProperty().bind(root.widthProperty().greaterThan(440));
+        count.managedProperty().bind(count.visibleProperty());
+        for (var command : commands) {
+            var item = new MenuItem(command == clear ? "清除高亮" : command.getAccessibleText());
+            item.setOnAction(e -> command.fire());
+            item.visibleProperty().bind(compact.and(command.visibleProperty()));
+            menu.getItems().add(item);
+        }
+        menu.setId("graph-more");
+        var toolbar = new ToolBar(direction, new Label("深度"), depth, count, Ui.spacer(), inline, menu);
         toolbar.getStyleClass().add("toolbar");
         root.setTop(toolbar);
         scale.setMinWidth(40);
@@ -132,8 +146,8 @@ final class GraphTab extends EvidenceTab {
     void focus(Issue issue) {
         this.issue = issue;
         revealPath = issue != null;
-        selected = exact;
         if (issue != null) {
+            selected = exact;
             expanded.clear();
             collapsed.clear();
             direction.getSelectionModel().selectFirst();
@@ -303,7 +317,6 @@ final class GraphTab extends EvidenceTab {
         var data = node.caption();
         inspector.select(ref, node);
         pictures.select(ref);
-        host.highlight(ref);
         canvas.selected(ref);
         status.setText(scene.truncated() ? "已达 " + limit + " 节点，请缩小深度或切换中心"
                 : scene.edges().isEmpty() ? "当前范围没有可见引用" : "");

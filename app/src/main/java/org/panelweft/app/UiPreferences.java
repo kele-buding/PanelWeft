@@ -5,10 +5,10 @@ import java.nio.file.*;
 import java.util.Properties;
 import org.panelweft.ui.Theme;
 
-/** Per-installation view state, stored outside every project and never included in migrations. */
+/** Global appearance and per-project dock geometry, stored outside every project and never included in migrations. */
 record UiPreferences(Theme theme, double left, double right, double bottom,
                      boolean explorer, boolean inspector, boolean strip, boolean dots) {
-    static final UiPreferences DEFAULT = new UiPreferences(Theme.LIGHT, 220, 268, 144, true, true, true, true);
+    static final UiPreferences DEFAULT = new UiPreferences(Theme.LIGHT, 264, 268, 164, true, false, false, true);
 
     static UiPreferences read(Path home) {
         return from(LocalState.read(home.resolve("workspace.properties")));
@@ -17,9 +17,10 @@ record UiPreferences(Theme theme, double left, double right, double bottom,
     static UiPreferences from(Properties props) {
         try {
             return new UiPreferences(Theme.valueOf(props.getProperty("theme", "LIGHT")),
-                    size(props, "left", 220, 180, 440), size(props, "right", 268, 230, 480),
-                    size(props, "bottom", 144, 116, 340), flag(props, "explorer"),
-                    flag(props, "inspector"), flag(props, "strip"), flag(props, "dots"));
+                    size(props, "left", 264, 180, 440), size(props, "right", 268, 230, 480),
+                    size(props, "bottom", 164, 116, 340), flag(props, "explorer"),
+                    Boolean.parseBoolean(props.getProperty("inspector")),
+                    Boolean.parseBoolean(props.getProperty("strip")), flag(props, "dots"));
         } catch (IllegalArgumentException unreadable) {
             return DEFAULT;
         }

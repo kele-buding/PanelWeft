@@ -48,6 +48,6 @@ final class UiPreferencesTest {
     @Test void outOfBoundsAndNonFiniteDimensionsCannotHideTheWorkspace() throws Exception {
         Files.writeString(home.resolve("workspace.properties"),
                 "theme=DARK\nleft=-100\nright=8000\nbottom=NaN\ninspector=false\n");
-        assertEquals(new UiPreferences(Theme.DARK, 180, 480, 144, true, false, true, true), UiPreferences.read(home));
+        assertEquals(new UiPreferences(Theme.DARK, 180, 480, 164, true, false, false, true), UiPreferences.read(home));
     }
 }
