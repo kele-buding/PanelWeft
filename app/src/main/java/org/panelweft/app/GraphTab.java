@@ -35,6 +35,21 @@ final class GraphTab extends EvidenceTab {
     Set<Edge> marked = Set.of();
     long queryNanos, layoutNanos;
     private Issue issue;
+    UUID planId;
+    private Subscription stepEvents;
+
+    void plan(UUID id) {
+        if (stepEvents != null) stepEvents.close();
+        stepEvents = null;
+        planId = id;
+        if (id != null) stepEvents = runtime.events().subscribe(Optional.of(session),
+                Set.of(Topic.STEP_CHANGED, Topic.ISSUES_CHANGED, Topic.CURRENT_CHANGED),
+                event -> Platform.runLater(() -> {
+                    if (alive() && ready() && id.equals(planId)) inspector.plan(selected);
+                }));
+        if (ready()) inspector.plan(selected);
+    }
+
     private int generation;
     private int limit = 100;
     private boolean reset = true;
@@ -103,7 +118,6 @@ final class GraphTab extends EvidenceTab {
     boolean expandable(GraphQuery.Node node) { return node.hasMore() || collapsed.contains(selected); }
 
     @Override public void activate(Location target) {
-        host.thumbnails().invalidateCache();
         canvas.dots(host.panes().dots());
         super.activate(target);
     }
@@ -294,6 +308,7 @@ final class GraphTab extends EvidenceTab {
     @Override public void close() {
         super.close();
         cancel();
+        if (stepEvents != null) stepEvents.close();
         layoutWorker.shutdownNow();
         canvas.dispose();
         inspector.clear();

@@ -12,7 +12,8 @@ import org.panelweft.ui.*;
 /** Presentation only. The exact reference and the current version always occupy separate fields. */
 final class GraphDetails extends ScrollPane {
     private final GraphTab owner;
-    private final EvidenceRead current, detail;
+    private final EvidenceRead current, detail, stepRead;
+    private final Button stepLink = new Button();
     private final Label information = Ui.label("", "asset-summary");
     private final EvidencePages<VersionInfo> versions;
     private final Label kind = Ui.label("", "muted"), title = Ui.label("", "headline");
@@ -27,6 +28,12 @@ final class GraphDetails extends ScrollPane {
 
     GraphDetails(GraphTab owner) {
         this.owner = owner;
+        stepRead = new EvidenceRead(owner.session, owner.runtime::session, Platform::runLater);
+        stepLink.setId("graph-step");
+        stepLink.setGraphic(Icon.LAYOUT.node());
+        stepLink.setVisible(false);
+        stepLink.managedProperty().bind(stepLink.visibleProperty());
+        stepLink.setMaxWidth(Double.MAX_VALUE);
         detail = new EvidenceRead(owner.session, owner.runtime::session, Platform::runLater);
         current = new EvidenceRead(owner.session, owner.runtime::session, Platform::runLater);
         versions = new EvidencePages<>(owner, more::setDisable);
@@ -78,7 +85,7 @@ final class GraphDetails extends ScrollPane {
             }
         });
         var body = new VBox(12, heading, preview, title, new Separator(),
-                field("引用版本", actual), field("当前版本", latest), field("状态", state),
+                field("引用版本", actual), field("当前版本", latest), field("状态", state), stepLink,
                 new Separator(), links, neighbors, focus, actions, information, past);
         body.getStyleClass().add("inspector");
         body.setFillWidth(true);
@@ -144,8 +151,25 @@ final class GraphDetails extends ScrollPane {
                 }, error -> owner.status.setText(Feedback.describe(error)));
     }
 
+    void plan(Ref ref) {
+        stepRead.invalidate();
+        stepLink.setVisible(false);
+        var id = owner.planId;
+        if (id == null) return;
+        stepRead.start(q -> owner.runtime.plans().get(q, id), value -> {
+            if (!ref.equals(owner.selected) || !id.equals(owner.planId)) return;
+            value.ordered().stream().filter(s -> ref.equals(s.spec().base()) || ref.equals(s.result()))
+                    .findFirst().ifPresent(step -> {
+                        stepLink.setText(PlanTab.work(step.spec().work()) + " · " + PlanTab.state(step.state()));
+                        stepLink.setOnAction(e -> owner.host.open(EvidenceViews.plan(owner.session, id, step.spec().id())));
+                        stepLink.setVisible(true);
+                    });
+        }, code -> owner.status.setText("计划状态读取失败。" + Feedback.describe(code)));
+    }
+
     void select(Ref ref, GraphQuery.Node node) {
         clear();
+        plan(ref);
         var data = node.caption();
         kind.setText(EvidenceViews.kind(data.kind()));
         title.setText(data.name());
@@ -211,6 +235,8 @@ final class GraphDetails extends ScrollPane {
     }
 
     void clear() {
+        stepRead.invalidate();
+        stepLink.setVisible(false);
         current.invalidate();
         detail.invalidate();
         information.setText("");

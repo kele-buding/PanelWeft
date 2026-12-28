@@ -31,6 +31,7 @@ final class ResourcesTree implements PaneHandle {
     private Ref focus;
     private Window cursor;
     private boolean closed;
+    private boolean syncing;
     private String term = "";
 
     private record Row(String title, Icon icon, Summary asset) {}
@@ -73,6 +74,12 @@ final class ResourcesTree implements PaneHandle {
         tree.setMinSize(0, 60);
         tree.setPrefWidth(180);
         tree.setCellFactory(v -> new ResourceCell());
+        tree.getSelectionModel().selectedItemProperty().addListener((p, before, selected) -> {
+            if (closed || syncing || selected == null) return;
+            var asset = selected.getValue().asset();
+            this.focus = asset == null ? null : asset.current();
+            host.pick(this.focus);
+        });
         tree.setOnKeyPressed(e -> {
             if (e.getCode() == KeyCode.ENTER) {
                 var selected = tree.getSelectionModel().getSelectedItem();
@@ -95,7 +102,17 @@ final class ResourcesTree implements PaneHandle {
     void search() { filter.requestFocus(); filter.selectAll(); }
 
     void select(Ref ref) {
+        if (Objects.equals(focus, ref) && tree.getSelectionModel().getSelectedItem() != null) return;
         focus = ref;
+        syncing = true;
+        try {
+            selectAsset(ref);
+        } finally {
+            syncing = false;
+        }
+    }
+
+    private void selectAsset(Ref ref) {
         if (ref == null) return;
         var match = entries.get(ref.asset());
         if (match == null) { tree.getSelectionModel().clearSelection(); return; }
@@ -134,7 +151,13 @@ final class ResourcesTree implements PaneHandle {
             cursor = null;
             entries.clear();
             groups.clear();
-            project.getChildren().clear();
+            syncing = true;
+            try {
+                tree.getSelectionModel().clearSelection();
+                project.getChildren().clear();
+            } finally {
+                syncing = false;
+            }
         }
         status.setText("正在查询…");
         next.setVisible(false);
@@ -176,9 +199,11 @@ final class ResourcesTree implements PaneHandle {
     private void open(Summary item) {
         var view = item.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
         host.open(EvidenceViews.at(view, session, item.current())).thenAccept(answer -> {
-            if (answer.status() != Status.OK) {
+            if (answer.status() != Status.OK && !closed && !host.registered(view)) {
                 host.open(EvidenceViews.at(View.TRACE, session, item.current()));
                 host.notifyUser("编辑器尚未接入，已打开对应版本的依赖追溯", Optional.empty());
+            } else if (answer.status() != Status.OK && !closed && answer.problem().code() != Code.STALE_QUERY) {
+                host.notifyUser("打开失败，请核对原有选择", Optional.of(answer.problem()));
             }
         });
     }
@@ -189,7 +214,10 @@ final class ResourcesTree implements PaneHandle {
                 if (isEmpty() || getItem().asset() == null || e.getButton() != javafx.scene.input.MouseButton.PRIMARY) return;
                 var data = getItem().asset();
                 if (e.getClickCount() == 2) open(data);
-                else host.pick(data.current());
+                else if (!data.current().equals(focus)) {
+                    focus = data.current();
+                    host.pick(focus);
+                }
             });
         }
 
@@ -232,12 +260,15 @@ final class ResourcesTree implements PaneHandle {
             graph.setOnAction(e -> host.graph(exact, null));
             var issues = new MenuItem("查看影响", Icon.WARNING.node());
             issues.setOnAction(e -> host.open(EvidenceViews.at(View.IMPACT, session, exact)));
-            setContextMenu(new ContextMenu(graph, trace, issues));
+            var history = new MenuItem("版本历史与对照", Icon.HISTORY.node());
+            history.setOnAction(e -> host.open(EvidenceViews.at(View.HISTORY, session, exact)));
+            setContextMenu(new ContextMenu(graph, trace, issues, history));
         }
     }
 
     @Override public Node node() { return root; }
     @Override public void close() {
+        if (closed) return;
         closed = true;
         events.close();
         query.invalidate();

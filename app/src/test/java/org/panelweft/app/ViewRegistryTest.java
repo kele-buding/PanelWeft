@@ -29,6 +29,23 @@ class ViewRegistryTest {
     private final StartViews pages = new StartViews(null, null);
     private final StartViews.Tools tools = new StartViews.Tools();
 
+    @Test void jointRegistrationRequiresAllModuleRoutesInAdditionToFiveCoreViews() {
+        var evidence = new EvidenceViews(null, null);
+        assertEquals(java.util.Set.of(View.TRACE, View.IMPACT, View.PLAN, View.COMPARE, View.HISTORY), evidence.views());
+        var error = assertThrows(IllegalArgumentException.class, () -> EvidenceViews.requireAllViews(List.of(evidence, pages)));
+        assertTrue(error.getMessage().contains("LIBRARY"));
+        assertTrue(error.getMessage().contains("CANDIDATE"));
+    }
+
+    @Test void planReusesOneTabAcrossStepFocusButNeverAcrossPlans() {
+        var scope = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var id = UUID.randomUUID();
+        var a = EvidenceViews.plan(scope, id, UUID.randomUUID());
+        var b = EvidenceViews.plan(scope, id, UUID.randomUUID());
+        assertTrue(ViewRegistry.sameTab(a, b));
+        assertNotEquals(ViewRegistry.identity(a), ViewRegistry.identity(EvidenceViews.plan(scope, UUID.randomUUID(), null)));
+    }
+
     @Test void installsNavigationAndProvidersInOrderExactlyOnce() {
         var entries = new ArrayList<>(StartViews.navigation());
         registry.register(entries, List.of(tools), List.of(pages));
