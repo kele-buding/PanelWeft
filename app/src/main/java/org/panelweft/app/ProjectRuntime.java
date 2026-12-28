@@ -116,7 +116,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }, worker);
     }
 
-    private static Path userDirectory() {
+    static Path userDirectory() {
         String os = System.getProperty("os.name");
         String user = System.getProperty("user.home");
         if (os.startsWith("Mac")) return Path.of(user, "Library", "Application Support", "PanelWeft");
@@ -135,6 +135,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
     org.panelweft.core.GraphQuery graph() { return new org.panelweft.core.GraphQuery(writes); }
+    org.panelweft.core.OverviewQuery overview() { return new org.panelweft.core.OverviewQuery(writes); }
     AssetOperations display() { return assets; }
     AssetQueryService queries() { return assets; }
     ResourceService resources() { return resources; }
@@ -189,9 +190,34 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }
     }
 
-    private static ProjectInfo inspect(Path directory) {
+    static ProjectInfo inspect(Path directory) {
         return SqliteProjectStorage.inspect(directory, () -> CoreSchema.info(directory,
                 Files.isWritable(directory) && Files.isWritable(directory.resolve("panelweft.sqlite"))));
+    }
+
+    record Recent(ProjectId id, Path directory, String name, java.time.Instant opened, String problem) {}
+
+    CompletionStage<Result<List<Recent>>> recentEntries() {
+        return background(() -> ok(catalog.recent().stream().map(item -> {
+            Path directory = item.directory();
+            String name = Objects.requireNonNullElse(item.name(), String.valueOf(directory.getFileName()));
+            String problem = null;
+            try {
+                var info = inspect(directory);
+                if (!info.id().equals(item.id())) problem = "目录已指向其他项目";
+                else {
+                    name = info.name();
+                    if (!info.writable()) problem = "项目只读，请检查目录权限";
+                }
+            } catch (RuntimeException unavailable) {
+                problem = Files.notExists(directory) ? "目录不存在" : "项目不可读，请检查目录或权限";
+            }
+            return new Recent(item.id(), directory, name, item.opened(), problem);
+        }).toList()));
+    }
+
+    CompletionStage<Result<Unit>> forget(ProjectId id, Path directory) {
+        return background(() -> catalog.forget(id, directory) ? ok(Unit.DONE) : fail(Code.STALE_QUERY));
     }
 
     @Override public CompletionStage<Result<List<ProjectInfo>>> recent() {
@@ -306,7 +332,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 storage.bind(id, next.id().value());
                 var suspects = new ArrayList<Ref>();
                 ProjectInfo verified = verifyAndRecover(next, path, suspects);
-                catalog.remember(verified.id(), path);
+                catalog.opened(verified);
                 if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);
