@@ -355,6 +355,26 @@ public final class GenerationRepository {
                 session.project().value().toString(), expected.name()) == 1;
     }
 
+    /** Move a task to SUCCEEDED only after its retained candidate is actually available. */
+    public boolean markTaskSucceeded(Session session, TaskId taskId, TaskState expected,
+                                     Instant updatedAt, int availableCount, Integer percent,
+                                     String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        if (availableCount < 0 || percent != null && (percent < 0 || percent > 100)) {
+            throw new IllegalArgumentException("invalid task success counters");
+        }
+        return sql().update("""
+                UPDATE gen_task SET state='SUCCEEDED',available_count=?,percent=?,updated_at=?,
+                       message=?
+                 WHERE task_id=? AND project_id=? AND state=?
+                """, availableCount, percent, instant(updatedAt), message,
+                taskId.value().toString(), session.project().value().toString(),
+                expected.name()) == 1;
+    }
+
     /** Update local delivery state without rewriting the remote-outcome/call evidence. */
     public boolean updateDelivery(Session session, TaskId taskId, int attemptNo,
                                   AttemptRecord.Phase expectedPhase, AttemptRecord.Phase phase,
@@ -568,6 +588,70 @@ public final class GenerationRepository {
                 """, GenerationRepository::readCandidate, session.project().value().toString(),
                 taskId.value().toString(), attemptNo, ordinal);
         return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public boolean preparationUsedByOtherCandidate(Session session, CandidateId candidateId,
+                                                   PreparationId preparationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(preparationId, "preparationId");
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.preparation_id=? AND c.candidate_id<>?
+                 LIMIT 1
+                """, row -> 1, session.project().value().toString(),
+                preparationId.value().toString(), candidateId.value().toString()).isEmpty();
+    }
+
+    /** Persist the retain operation before calling CandidateService; it is the replay key. */
+    public boolean setRetainOperation(Session session, CandidateId candidateId,
+                                      OperationId operationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        return sql().update("""
+                UPDATE gen_candidate SET retain_operation_id=?,revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id IS NULL
+                   AND resource_id IS NOT NULL AND preparation_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, operationId.value().toString(), candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateAvailable(Session session, CandidateId candidateId,
+                                          OperationId retainOperationId, Instant retainedAt,
+                                          String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(retainOperationId, "retainOperationId");
+        Objects.requireNonNull(retainedAt, "retainedAt");
+        return sql().update("""
+                UPDATE gen_candidate SET state='AVAILABLE',retained_at=?,message=?,
+                       revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id=? AND resource_id IS NOT NULL
+                   AND preparation_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, retainedAt.toString(), message, candidateId.value().toString(),
+                retainOperationId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    /** User chose not to use a candidate; this only marks review, never deletes history. */
+    public boolean markCandidateRejected(Session session, CandidateId candidateId,
+                                         long expectedRevision, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='REJECTED',message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='AVAILABLE' AND revision=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, message, candidateId.value().toString(), expectedRevision,
+                session.project().value().toString()) == 1;
     }
 
     private TaskRecord requireTask(Session session, TaskId taskId) {
