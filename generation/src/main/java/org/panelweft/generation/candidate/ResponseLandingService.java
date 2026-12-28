@@ -1,0 +1,537 @@
+package org.panelweft.generation.candidate;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+
+import org.panelweft.api.Access;
+import org.panelweft.api.CandidateId;
+import org.panelweft.api.Code;
+import org.panelweft.api.ImageInfo;
+import org.panelweft.api.PreparedImage;
+import org.panelweft.api.Result;
+import org.panelweft.api.ResourceService;
+import org.panelweft.api.Session;
+import org.panelweft.api.Status;
+import org.panelweft.api.TaskId;
+import org.panelweft.api.Unit;
+import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.provider.RawImage;
+import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CandidateRecord;
+import org.panelweft.generation.store.GenerationRepository;
+import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.TaskRecord;
+
+/**
+ * Lands one direct response into B's private response store and lets Core prepare it. B never
+ * decodes the image, never writes a formal asset or page, and never creates a new inference for
+ * a local delivery failure. A successful prepare stops at RETAIN_PENDING for the later joint
+ * candidate-registration task.
+ */
+public final class ResponseLandingService {
+    private final GenerationRepository repository;
+    private final ProjectTxSupport transactions;
+    private final ResourceService resources;
+    private final ResponseStore store;
+    private final Clock clock;
+
+    public ResponseLandingService(GenerationRepository repository, ProjectTxSupport transactions,
+                                  ResourceService resources, ResponseStore store, Clock clock) {
+        this.repository = Objects.requireNonNull(repository, "repository");
+        this.transactions = Objects.requireNonNull(transactions, "transactions");
+        this.resources = Objects.requireNonNull(resources, "resources");
+        this.store = Objects.requireNonNull(store, "store");
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
+                                                         int attemptNo, List<RawImage> images) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(images, "images");
+        return transactions.read(session, () -> load(session, taskId, attemptNo))
+                .thenCompose(loaded -> {
+                    if (loaded.status() != Status.OK) {
+                        return completed(CandidateResults.copyFailure(loaded));
+                    }
+                    LandingContext context = loaded.value();
+                    if (context.candidate().state() == CandidateRecord.State.EXPECTED) {
+                        if (images.size() != 1) {
+                            return failUnrecoverable(session, context.candidate(),
+                                    Code.INVALID_ARGUMENT,
+                                    "响应图片数量异常（" + images.size() + "），不挑选替代");
+                        }
+                        return beginStore(session, context, images.getFirst());
+                    }
+                    if (context.candidate().state() == CandidateRecord.State.DOWNLOADING
+                            || context.candidate().state() == CandidateRecord.State.TEMP_READY) {
+                        return recover(session, taskId, attemptNo);
+                    }
+                    if (context.candidate().state() == CandidateRecord.State.RETAIN_PENDING) {
+                        return completed(CandidateResults.ok(context.candidate()));
+                    }
+                    return completed(CandidateResults.failed(Code.STATE_CONFLICT,
+                            "候选当前状态不接受新响应"));
+                })
+                .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                        "响应落地失败"));
+    }
+
+    /**
+     * Re-enter from disk without any response bytes or provider call. It is safe to call after
+     * restart and after a budget/prepare failure.
+     */
+    public CompletionStage<Result<CandidateRecord>> recover(Session session, TaskId taskId,
+                                                            int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        return transactions.read(session, () -> load(session, taskId, attemptNo))
+                .thenCompose(loaded -> {
+                    if (loaded.status() != Status.OK) {
+                        return completed(CandidateResults.copyFailure(loaded));
+                    }
+                    LandingContext context = loaded.value();
+                    return switch (context.candidate().state()) {
+                        case DOWNLOADING -> recoverDownloading(session, context);
+                        case TEMP_READY -> prepareStored(session, context.candidate());
+                        case PREPARING -> completed(CandidateResults.unknown(
+                                "候选准备结果待核对，保留原暂存文件，不重复准备"));
+                        case RETAIN_PENDING -> completed(CandidateResults.ok(context.candidate()));
+                        default -> completed(CandidateResults.failed(Code.STATE_CONFLICT,
+                                "候选当前状态无法恢复"));
+                    };
+                })
+                .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                        "响应恢复失败"));
+    }
+
+    private Result<LandingContext> load(Session session, TaskId taskId, int attemptNo) {
+        TaskRecord task = repository.findTask(session, taskId);
+        if (task == null) {
+            return CandidateResults.failed(Code.INVALID_ARGUMENT, "任务不存在");
+        }
+        AttemptRecord attempt = repository.findAttempt(session, taskId, attemptNo);
+        if (attempt == null) {
+            return CandidateResults.failed(Code.PERSISTENCE_ERROR, "任务尝试记录缺失");
+        }
+        CandidateRecord candidate = repository.findCandidate(session, taskId, attemptNo, 1);
+        if (candidate == null) {
+            return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选预登记缺失");
+        }
+        return CandidateResults.ok(new LandingContext(task, attempt, candidate));
+    }
+
+    private CompletionStage<Result<CandidateRecord>> beginStore(
+            Session session, LandingContext context, RawImage image) {
+        Instant now = clock.instant();
+        String tempRef = context.candidate().tempRef();
+        if (tempRef == null || !tempRef.endsWith(".part")) {
+            return completed(CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                    "候选缺少受限暂存位置"));
+        }
+        return transactions.write(session, () -> {
+                    if (!repository.beginCandidateDownload(session,
+                            context.candidate().candidateId())) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "候选不再等待响应或状态已变化");
+                    }
+                    AttemptRecord attempt = repository.findAttempt(session,
+                            context.task().taskId(), context.attempt().attemptNo());
+                    if (attempt == null || attempt.phase() == AttemptRecord.Phase.CLOSED) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "任务尝试已结束，不能接收响应");
+                    }
+                    if (!repository.updateDelivery(session, context.task().taskId(),
+                            context.attempt().attemptNo(), attempt.phase(),
+                            AttemptRecord.Phase.DELIVERING,
+                            AttemptRecord.DeliveryState.RETRIEVING, null, null,
+                            "正在保存生成响应")) {
+                        throw new IllegalStateException("response attempt not started");
+                    }
+                    TaskRecord task = repository.findTask(session, context.task().taskId());
+                    if (task == null || !repository.updateTaskStatus(session,
+                            context.task().taskId(), task.state(), TaskState.RUNNING, now,
+                            "正在保存生成响应")) {
+                        throw new IllegalStateException("response task not started");
+                    }
+                    return CandidateResults.ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenCompose(started -> {
+                    if (started.status() != Status.OK) {
+                        return completed(CandidateResults.copyFailure(started));
+                    }
+                    return stageAndStore(session, context.candidate(), image);
+                });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> stageAndStore(
+            Session session, CandidateRecord candidate, RawImage image) {
+        return CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return CandidateResults.<StagedResponse>ok(
+                                store.stage(image, candidate.tempRef()));
+                    } catch (ResponseTooLargeException tooLarge) {
+                        return CandidateResults.<StagedResponse>failed(Code.INVALID_ARGUMENT,
+                                "生成响应超过保存上限（" + tooLarge.actual() + " > "
+                                        + tooLarge.limit() + " 字节）");
+                    } catch (IOException failure) {
+                        return CandidateResults.<StagedResponse>failed(Code.PERSISTENCE_ERROR,
+                                "生成响应暂存写入失败");
+                    }
+                })
+                .thenCompose(staged -> {
+                    if (staged.status() != Status.OK) {
+                        return failUnrecoverable(session, candidate,
+                                staged.problem().code(), staged.problem().message());
+                    }
+                    StagedResponse file = staged.value();
+                    return transactions.write(session, () -> {
+                                if (!repository.recordCandidateBytes(session,
+                                        candidate.candidateId(), file.tempRef(), file.sha256(),
+                                        file.byteSize())) {
+                                    return CandidateResults.failed(Code.STATE_CONFLICT,
+                                            "候选字节登记状态已变化");
+                                }
+                                return CandidateResults.ok(Unit.DONE);
+                            }, result -> result.status() == Status.OK)
+                            .thenCompose(recorded -> {
+                                if (recorded.status() != Status.OK) {
+                                    return completed(CandidateResults.copyFailure(recorded));
+                                }
+                                return publishFile(file).thenCompose(published -> {
+                                    if (published.status() != Status.OK) {
+                                        return failUnrecoverable(session, candidate,
+                                                Code.PERSISTENCE_ERROR,
+                                                "生成响应暂存文件落盘失败");
+                                    }
+                                    return markTempReady(session, candidate, file)
+                                            .thenCompose(marked -> {
+                                                if (marked.status() != Status.OK) {
+                                                    return completed(CandidateResults
+                                                            .copyFailure(marked));
+                                                }
+                                                return reloadCandidate(session,
+                                                        candidate.candidateId())
+                                                        .thenCompose(reloaded -> {
+                                                            if (reloaded.status() != Status.OK) {
+                                                                return completed(CandidateResults
+                                                                        .copyFailure(reloaded));
+                                                            }
+                                                            return prepareStored(session,
+                                                                    reloaded.value());
+                                                        });
+                                            });
+                                });
+                            });
+                });
+    }
+
+    private CompletionStage<Result<Unit>> publishFile(StagedResponse staged) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                store.publish(staged);
+                return CandidateResults.ok(Unit.DONE);
+            } catch (IOException failure) {
+                return CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                        "生成响应暂存文件落盘失败");
+            }
+        });
+    }
+
+    private CompletionStage<Result<Unit>> markTempReady(Session session, CandidateRecord candidate,
+                                                         StagedResponse staged) {
+        return transactions.write(session, () -> {
+                    if (!repository.markCandidateTempReady(session, candidate.candidateId(),
+                            staged.tempRef(), staged.sha256(), staged.byteSize(),
+                            "生成响应已完整保存")) {
+                        return CandidateResults.<Unit>failed(Code.STATE_CONFLICT,
+                                "候选暂存状态已变化");
+                    }
+                    return CandidateResults.<Unit>ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenCompose(result -> {
+                    if (result.status() == Status.OK) {
+                        return completed(CandidateResults.<Unit>ok(Unit.DONE));
+                    }
+                    return completed(CandidateResults.<Unit>copyFailure(result));
+                });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> prepareStored(Session session,
+                                                                   CandidateRecord candidate) {
+        return verifyStored(candidate).thenCompose(verified -> {
+            if (verified.status() != Status.OK) {
+                return failUnrecoverable(session, candidate, verified.problem().code(),
+                        verified.problem().message());
+            }
+            return transactions.write(session, () -> {
+                        if (!repository.markCandidatePreparing(session,
+                                candidate.candidateId())) {
+                            return CandidateResults.failed(Code.STATE_CONFLICT,
+                                    "候选准备状态已变化");
+                        }
+                        return CandidateResults.ok(Unit.DONE);
+                    }, result -> result.status() == Status.OK)
+                    .thenCompose(preparing -> {
+                        if (preparing.status() != Status.OK) {
+                            return completed(CandidateResults.copyFailure(preparing));
+                        }
+                        return invokePrepare(session, candidate);
+                    });
+        });
+    }
+
+    private CompletionStage<Result<Unit>> verifyStored(CandidateRecord candidate) {
+        if (candidate.tempRef() == null || candidate.downloadedSha256() == null
+                || candidate.byteSize() == null) {
+            return completed(CandidateResults.failed(Code.RESOURCE_UNREADABLE,
+                    "响应原件索引不完整"));
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                Path file = store.path(candidate.tempRef());
+                if (store.matches(file, candidate.downloadedSha256(), candidate.byteSize())) {
+                    return CandidateResults.ok(Unit.DONE);
+                }
+                return CandidateResults.failed(Code.RESOURCE_UNREADABLE,
+                        "响应原件完整性校验失败");
+            } catch (IOException failure) {
+                return CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                        "响应原件读取失败");
+            }
+        });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> invokePrepare(Session session,
+                                                                   CandidateRecord candidate) {
+        CompletionStage<Result<PreparedImage>> call;
+        try {
+            call = resources.prepare(session, store.path(candidate.tempRef()));
+        } catch (RuntimeException failure) {
+            call = CompletableFuture.failedFuture(failure);
+        }
+        return call.handle((result, failure) -> new PrepareCall(result, failure))
+                .thenCompose(prepared -> {
+                    if (prepared.failure() != null) {
+                        return completed(CandidateResults.unknown(
+                                "准备结果不明，保留原暂存文件，不重复准备"));
+                    }
+                    if (prepared.result().status() == Status.OK) {
+                        return applyPrepared(session, candidate, prepared.result().value());
+                    }
+                    return prepareFailed(session, candidate, prepared.result());
+                });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> applyPrepared(
+            Session session, CandidateRecord candidate, PreparedImage prepared) {
+        ImageInfo image = prepared.image();
+        String message = prepared.extensionMismatch()
+                ? "预检格式与暂存扩展名不一致，等待确认后登记"
+                : "候选已准备，待登记";
+        return transactions.write(session, () -> {
+                    if (!repository.markCandidatePrepared(session, candidate.candidateId(),
+                            prepared.preparation(), image.id(), image.format(), image.width(),
+                            image.height(), image.access(), message)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "候选准备登记状态已变化");
+                    }
+                    AttemptRecord attempt = repository.findAttempt(session,
+                            candidate.taskId(), candidate.attemptNo());
+                    TaskRecord task = repository.findTask(session, candidate.taskId());
+                    if (attempt == null || task == null || task.state() != TaskState.RUNNING) {
+                        throw new IllegalStateException("prepared candidate has no running task");
+                    }
+                    if (!repository.updateDelivery(session, candidate.taskId(),
+                            candidate.attemptNo(), attempt.phase(),
+                            AttemptRecord.Phase.DELIVERING,
+                            AttemptRecord.DeliveryState.READY, null, null, message)) {
+                        throw new IllegalStateException("prepared delivery not updated");
+                    }
+                    if (!repository.updateTaskStatus(session, candidate.taskId(),
+                            TaskState.RUNNING, TaskState.RUNNING, clock.instant(), message)) {
+                        throw new IllegalStateException("prepared task not updated");
+                    }
+                    return CandidateResults.ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenCompose(saved -> {
+                    if (saved.status() != Status.OK) {
+                        return completed(CandidateResults.copyFailure(saved));
+                    }
+                    return reloadCandidate(session, candidate.candidateId());
+                });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> prepareFailed(
+            Session session, CandidateRecord candidate, Result<?> failure) {
+        Code code = failure.problem().code();
+        boolean unreadable = code == Code.INVALID_ARGUMENT || code == Code.RESOURCE_UNREADABLE;
+        String message = (unreadable ? "图片无法核实：" : "本地准备暂不可用：")
+                + failure.problem().message();
+        Instant now = clock.instant();
+        return transactions.write(session, () -> {
+                    if (!repository.markCandidatePrepareFailed(session, candidate.candidateId(),
+                            unreadable, code.name(), message)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "候选准备失败状态已变化");
+                    }
+                    AttemptRecord attempt = repository.findAttempt(session,
+                            candidate.taskId(), candidate.attemptNo());
+                    TaskRecord task = repository.findTask(session, candidate.taskId());
+                    if (attempt == null || task == null) {
+                        throw new IllegalStateException("prepare failure has no evidence");
+                    }
+                    if (!repository.updateDelivery(session, candidate.taskId(),
+                            candidate.attemptNo(), attempt.phase(),
+                            unreadable ? AttemptRecord.Phase.CLOSED
+                                    : AttemptRecord.Phase.DELIVERING,
+                            unreadable ? AttemptRecord.DeliveryState.UNRECOVERABLE
+                                    : AttemptRecord.DeliveryState.FAILED_RETRYABLE,
+                            unreadable ? now : null, code.name(), message)) {
+                        throw new IllegalStateException("prepare failure delivery not updated");
+                    }
+                    if (!repository.updateTaskStatus(session, candidate.taskId(),
+                            task.state(), unreadable ? TaskState.FAILED : TaskState.RUNNING,
+                            now, message)) {
+                        throw new IllegalStateException("prepare failure task not updated");
+                    }
+                    return CandidateResults.ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenApply(saved -> CandidateResults.copyFailure(failure));
+    }
+
+    private CompletionStage<Result<CandidateRecord>> failUnrecoverable(
+            Session session, CandidateRecord candidate, Code code, String reason) {
+        Instant now = clock.instant();
+        return transactions.write(session, () -> {
+                    if (!repository.markCandidateUnreadable(session, candidate.candidateId(),
+                            code.name(), reason)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "候选不可恢复状态已变化");
+                    }
+                    AttemptRecord attempt = repository.findAttempt(session,
+                            candidate.taskId(), candidate.attemptNo());
+                    TaskRecord task = repository.findTask(session, candidate.taskId());
+                    if (attempt == null || task == null) {
+                        throw new IllegalStateException("unusable response has no task");
+                    }
+                    if (attempt.phase() != AttemptRecord.Phase.CLOSED
+                            && !repository.updateDelivery(session, candidate.taskId(),
+                            candidate.attemptNo(), attempt.phase(),
+                            AttemptRecord.Phase.CLOSED,
+                            AttemptRecord.DeliveryState.UNRECOVERABLE, now,
+                            code.name(), reason)) {
+                        throw new IllegalStateException("unusable attempt not closed");
+                    }
+                    if (task.state() != TaskState.FAILED
+                            && !repository.updateTaskStatus(session, candidate.taskId(),
+                            task.state(), TaskState.FAILED, now, reason)) {
+                        throw new IllegalStateException("unusable task not failed");
+                    }
+                    return CandidateResults.ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenApply(saved -> CandidateResults.failed(code, reason));
+    }
+
+    private CompletionStage<Result<CandidateRecord>> recoverDownloading(
+            Session session, LandingContext context) {
+        CandidateRecord candidate = context.candidate();
+        if (candidate.tempRef() == null || candidate.downloadedSha256() == null
+                || candidate.byteSize() == null
+                || !(candidate.tempRef().endsWith(".png")
+                || candidate.tempRef().endsWith(".jpg"))) {
+            return failUnrecoverable(session, candidate, Code.RESOURCE_UNREADABLE,
+                    "暂存不完整或缺少可信目标，保留现场，不作为候选");
+        }
+        return CompletableFuture.supplyAsync(() -> {
+                    try {
+                        Path target = store.path(candidate.tempRef());
+                        if (store.matches(target, candidate.downloadedSha256(),
+                                candidate.byteSize())) {
+                            return CandidateResults.<RecoveredFile>ok(
+                                    new RecoveredFile(RecoveryKind.FINAL, null, null));
+                        }
+                        String partRef = store.partRefForFinal(candidate.tempRef());
+                        Path part = store.path(partRef);
+                        if (store.matches(part, candidate.downloadedSha256(),
+                                candidate.byteSize())) {
+                            return CandidateResults.<RecoveredFile>ok(
+                                    new RecoveredFile(RecoveryKind.PART, partRef,
+                                            candidate.tempRef()));
+                        }
+                        return CandidateResults.<RecoveredFile>failed(Code.RESOURCE_UNREADABLE,
+                                "暂存原件缺失或校验失败");
+                    } catch (IOException failure) {
+                        return CandidateResults.<RecoveredFile>failed(Code.PERSISTENCE_ERROR,
+                                "暂存原件读取失败");
+                    }
+                })
+                .thenCompose(found -> {
+                    if (found.status() != Status.OK) {
+                        return failUnrecoverable(session, candidate,
+                                found.problem().code(), found.problem().message());
+                    }
+                    RecoveredFile file = found.value();
+                    if (file.kind() == RecoveryKind.PART) {
+                        try {
+                            store.publish(new StagedResponse(store.path(file.partRef()),
+                                    store.path(file.finalRef()), file.finalRef(),
+                                    candidate.downloadedSha256(), candidate.byteSize()));
+                        } catch (IOException failure) {
+                            return failUnrecoverable(session, candidate,
+                                    Code.PERSISTENCE_ERROR, "暂存原件恢复改名失败");
+                        }
+                    }
+                    return transactions.write(session, () -> {
+                                if (!repository.markCandidateTempReady(session,
+                                        candidate.candidateId(), candidate.tempRef(),
+                                        candidate.downloadedSha256(), candidate.byteSize(),
+                                        "已核实原图并从暂存恢复")) {
+                                    return CandidateResults.failed(Code.STATE_CONFLICT,
+                                            "候选恢复状态已变化");
+                                }
+                                return CandidateResults.ok(Unit.DONE);
+                            }, result -> result.status() == Status.OK)
+                            .thenCompose(marked -> {
+                                if (marked.status() != Status.OK) {
+                                    return completed(CandidateResults.copyFailure(marked));
+                                }
+                                return prepareStored(session, candidate);
+                            });
+                });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> reloadCandidate(Session session,
+                                                                     CandidateId candidateId) {
+        return transactions.read(session, () -> {
+            CandidateRecord candidate = repository.findCandidate(session, candidateId);
+            return candidate == null
+                    ? CandidateResults.<CandidateRecord>failed(Code.PERSISTENCE_ERROR,
+                    "候选记录缺失")
+                    : CandidateResults.ok(candidate);
+        }).exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
+                "候选读取失败"));
+    }
+
+    private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
+        return CompletableFuture.completedFuture(result);
+    }
+
+    private record LandingContext(TaskRecord task, AttemptRecord attempt,
+                                  CandidateRecord candidate) {}
+
+    private record PrepareCall(Result<PreparedImage> result, Throwable failure) {}
+
+    private record RecoveredFile(RecoveryKind kind, String partRef, String finalRef) {}
+
+    private enum RecoveryKind { FINAL, PART }
+}
