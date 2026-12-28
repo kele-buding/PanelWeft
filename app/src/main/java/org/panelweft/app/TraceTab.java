@@ -35,9 +35,10 @@ final class TraceTab extends EvidenceTab {
         var impact = flat("影响记录", Icon.HISTORY, () -> open(View.IMPACT, exact));
         var edit = flat("打开资产", Icon.FILE, () ->
                 open(detail != null && detail.kind() == Kind.PAGE ? View.PAGE : View.EDIT, exact));
-        var identity = line(heading, version, facts, Ui.spacer(), edit, impact, graph);
+        var history = flat("版本历史", Icon.HISTORY, () -> open(View.HISTORY, exact));
+        var identity = line(heading, version, facts, Ui.spacer(), edit, history, impact, graph);
         identity.getStyleClass().add("evidence-identity");
-        compact(780, edit, impact, graph);
+        compact(890, edit, history, impact, graph);
         compact(640, correct, more);
 
         var upstream = Ui.describe(new ToggleButton("上游来源", Icon.UP.node()), "上游来源");
