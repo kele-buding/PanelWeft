@@ -11,14 +11,16 @@ record UiPreferences(Theme theme, double left, double right, double bottom,
     static final UiPreferences DEFAULT = new UiPreferences(Theme.LIGHT, 220, 268, 144, true, true, true, true);
 
     static UiPreferences read(Path home) {
-        var props = new Properties();
-        try (var in = Files.newInputStream(home.resolve("workspace.properties"), LinkOption.NOFOLLOW_LINKS)) {
-            props.load(in);
+        return from(LocalState.read(home.resolve("workspace.properties")));
+    }
+
+    static UiPreferences from(Properties props) {
+        try {
             return new UiPreferences(Theme.valueOf(props.getProperty("theme", "LIGHT")),
                     size(props, "left", 220, 180, 440), size(props, "right", 268, 230, 480),
                     size(props, "bottom", 144, 116, 340), flag(props, "explorer"),
                     flag(props, "inspector"), flag(props, "strip"), flag(props, "dots"));
-        } catch (IOException | IllegalArgumentException | SecurityException unreadable) {
+        } catch (IllegalArgumentException unreadable) {
             return DEFAULT;
         }
     }
@@ -33,7 +35,10 @@ record UiPreferences(Theme theme, double left, double right, double bottom,
     }
 
     void save(Path home) throws IOException {
-        Files.createDirectories(home);
+        LocalState.write(home.resolve("workspace.properties"), properties());
+    }
+
+    Properties properties() {
         var data = new Properties();
         data.setProperty("theme", theme.name());
         data.setProperty("left", Double.toString(left));
@@ -43,17 +48,6 @@ record UiPreferences(Theme theme, double left, double right, double bottom,
         data.setProperty("inspector", Boolean.toString(inspector));
         data.setProperty("strip", Boolean.toString(strip));
         data.setProperty("dots", Boolean.toString(dots));
-        var temp = Files.createTempFile(home, ".layout-", ".tmp");
-        try {
-            try (var stream = Files.newOutputStream(temp)) { data.store(stream, "PanelWeft"); }
-            var target = home.resolve("workspace.properties");
-            try {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException unavailable) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } finally {
-            Files.deleteIfExists(temp);
-        }
+        return data;
     }
 }

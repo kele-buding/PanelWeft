@@ -28,6 +28,23 @@ final class UiPreferencesTest {
         try (var files = Files.list(home)) { assertEquals(1, files.count()); }
     }
 
+    @Test void geometryAndIndependentSettingsDoNotReplaceEachOther() throws Exception {
+        var file = home.resolve("desktop.properties");
+        var settings = new java.util.Properties();
+        settings.setProperty("compact", "true");
+        LocalState.update(file, settings);
+        var geometry = new java.util.Properties();
+        new WindowPlacement(30, 24, 980, 766, true).put(geometry);
+        LocalState.update(file, geometry);
+        settings.clear();
+        settings.setProperty("reopen", "true");
+        LocalState.update(file, settings);
+        var saved = LocalState.read(file);
+        assertEquals("true", saved.getProperty("compact"));
+        assertEquals("true", saved.getProperty("reopen"));
+        assertEquals(new WindowPlacement(30, 24, 980, 766, true), WindowPlacement.read(saved));
+    }
+
     @Test void outOfBoundsAndNonFiniteDimensionsCannotHideTheWorkspace() throws Exception {
         Files.writeString(home.resolve("workspace.properties"),
                 "theme=DARK\nleft=-100\nright=8000\nbottom=NaN\ninspector=false\n");
