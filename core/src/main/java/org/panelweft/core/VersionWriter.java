@@ -4,7 +4,6 @@ import org.panelweft.api.*;
 import org.panelweft.core.WriteCoordinator.Operation;
 
 import java.time.Instant;
-import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 
@@ -18,15 +17,29 @@ final class VersionWriter {
     private VersionWriter() {}
 
     static Result<Receipt> save(Operation op, Write write, AssetEdit edit) {
+        boolean valid = switch (edit.kind()) {
+            case CHARACTER, SCENE, PROP, SCRIPT, SHOT -> edit.content() instanceof TextContent text
+                    && TextSnapshot.accepts(edit.kind(), text) && (edit.kind() != Kind.SHOT
+                    || edit.base() != null && StructureOperations.containsShot(edit.base().asset()));
+            case FRAME -> edit.base() != null && edit.content() instanceof ImageContent;
+            default -> false;
+        };
+        if (!valid || write.submitted() == null) return fail(Code.INVALID_ARGUMENT);
+        return store(op, write, edit, edit.kind() == Kind.FRAME ? Origin.IMPORTED : Origin.MANUAL);
+    }
+
+    static Result<Receipt> importImage(Operation op, Write write, ImportImage image) {
+        if (write.submitted() != null) return fail(Code.INVALID_ARGUMENT);
+        var edit = new AssetEdit(image.kind(), null, null, image.name(), new ImageContent(image.ready()),
+                List.of(), null, image.sourceNote(), image.changeNote());
+        return store(op, write, edit, Origin.IMPORTED);
+    }
+
+    static Result<Receipt> store(Operation op, Write write, AssetEdit edit, Origin origin) {
+        if (write.step() != null || edit.name().isBlank()) return fail(Code.INVALID_ARGUMENT);
         DraftMark mark = write.submitted();
-        if (mark == null || write.step() != null || edit.name().isBlank()
-                || !(edit.content() instanceof TextContent text) || !TextSnapshot.accepts(edit.kind(), text)) {
-            return fail(Code.INVALID_ARGUMENT);
-        }
         Ref base = edit.base();
         AssetId asset = base == null ? null : base.asset();
-        if (retiredOrReassigned(mark, asset)) return fail(Code.STATE_CONFLICT);
-
         Detail prior = null;
         if (base != null) {
             var read = detail(base);
@@ -37,7 +50,8 @@ final class VersionWriter {
                 return conflict(base, prior.info().current());
             }
         }
-        if (!validInputs(edit, prior)) return fail(Code.ILLEGAL_REFERENCE);
+        var validation = LinkRepository.validate(edit, prior);
+        if (validation.status() != Status.OK) return fail(validation.problem().code());
         var matches = matches(edit.kind(), edit.name(), asset);
         if (write.confirmed() == null ? !matches.isEmpty() : !op.confirms(matches)) {
             return new Result<>(Status.CHECK, null, new Problem(Code.DUPLICATE_NAME,
@@ -47,48 +61,15 @@ final class VersionWriter {
 
         // Changing only optional notes or the iteration order of the same positions is not a new version.
         boolean unchanged = prior != null && prior.name().equals(edit.name().strip())
-                && prior.content().equals(text) && prior.effective().size() == edit.inputs().size()
+                && prior.content().equals(edit.content()) && prior.effective().size() == edit.inputs().size()
                 && subtract(prior.effective(), edit.inputs()).isEmpty();
         Receipt saved = unchanged ? receipt(op, mark, base, prior.info().versionNumber(), false)
-                : append(op, mark, edit, null);
-        requireOne(sql().update("""
-                INSERT INTO draft_floor(id,through_seq,bound_id,last_op) VALUES(?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET through_seq=excluded.through_seq,
-                    bound_id=excluded.bound_id,last_op=excluded.last_op
-                WHERE through_seq IS NULL OR through_seq<excluded.through_seq
-                """, mark.draft().value().toString(), mark.sequence(),
-                saved.versions().getFirst().saved().version().value().toString(), op.seq()));
-        return ok(saved);
+                : append(op, mark, edit, origin, null);
+        return ok(maybeAdvanceShots(edit.kind(), saved));
     }
 
-    private static boolean retiredOrReassigned(DraftMark mark, AssetId asset) {
-        return !sql().query("""
-                SELECT 1 FROM draft_floor d LEFT JOIN asset_version v ON d.bound_id=v.id
-                 WHERE d.id=? AND (d.through_seq>=? OR (d.bound_id IS NOT NULL AND v.asset_id IS NOT ?))
-                """, row -> true, mark.draft().value().toString(), mark.sequence(),
-                asset == null ? null : asset.value().toString()).isEmpty();
-    }
-
-    private static boolean validInputs(AssetEdit edit, Detail prior) {
-        if (edit.inputs().isEmpty()) return true;
-        if (edit.kind() != Kind.SCRIPT) return false;
-        record Position(Use use, String slot) {}
-        var positions = new HashSet<Position>();
-        var existing = new HashSet<Link>();
-        if (prior != null) existing.addAll(prior.effective());
-        for (var link : edit.inputs()) {
-            if (link.sourceNovel() != null || link.position().isBlank()
-                    || !positions.add(new Position(link.use(), link.position()))) return false;
-            Kind target = switch (link.use()) {
-                case CHARACTER -> Kind.CHARACTER;
-                case SCENE -> Kind.SCENE;
-                case PROP -> Kind.PROP;
-                default -> null;
-            };
-            // An unchanged, disabled input can still be inspected or removed, but cannot be newly selected.
-            if (target == null || !validInput(link.input(), target, existing.contains(link))) return false;
-        }
-        return true;
+    static boolean validInputs(AssetEdit edit, Detail prior) {
+        return LinkRepository.valid(edit, prior);
     }
 
     static Result<Receipt> changeVersion(Operation op, Write write, Ref current, Ref target, Long linkRevision) {
@@ -108,14 +89,25 @@ final class VersionWriter {
             // Restore always appends and preserves the source note, even if the text happens to match.
             var copy = new AssetEdit(source.kind(), current, origin.value().linkRevision(), source.name(),
                     source.content(), source.effective(), null, source.info().sourceNote(), null);
-            return ok(append(op, null, copy, target));
+            return ok(maybeAdvanceShots(source.kind(), append(op, null, copy, source.info().origin(), target)));
         }
         if (changed) {
             long revision = advance();
             move(current, target, revision);
             history(op, current, target, revision);
         }
-        return ok(receipt(op, null, target, source.info().versionNumber(), changed));
+        return ok(maybeAdvanceShots(source.kind(), receipt(op, null, target, source.info().versionNumber(), changed)));
+    }
+
+    private static Receipt maybeAdvanceShots(Kind kind, Receipt saved) {
+        if (kind != Kind.SHOT || !saved.changed()
+                || !StructureOperations.containsShot(saved.versions().getFirst().saved().asset())) return saved;
+        return withOrder(saved, StructureOperations.advanceOrder(OrderKind.SHOTS));
+    }
+
+    static Receipt withOrder(Receipt saved, long revision) {
+        return new Receipt(saved.key(), saved.recorded(), saved.versions(), revision, saved.objects(),
+                saved.affected(), saved.changed(), saved.diagnostic());
     }
 
     static Result<Receipt> setActive(Operation op, Write write, Ref current, boolean expected,
@@ -143,19 +135,27 @@ final class VersionWriter {
         return write.submitted() == null && write.step() == null && write.confirmed() == null;
     }
 
-    private static Result<Receipt> conflict(Ref seen, Ref current) {
+    static Result<Receipt> conflict(Ref seen, Ref current) {
         return new Result<>(Status.CHECK, null, new Problem(Code.VERSION_CONFLICT,
                 "请核对当前版本及引用修订", "base", UUID.randomUUID(), List.of(),
                 List.of(new Change(seen, current)), List.of(), List.of(), null));
     }
 
-    private static Receipt append(Operation op, DraftMark mark, AssetEdit edit, Ref restored) {
+    private static Receipt append(Operation op, DraftMark mark, AssetEdit edit, Origin origin, Ref restored) {
+        var binding = appendMember(op, mark == null ? null : mark.draft(), edit, origin, advance(), restored);
+        return new Receipt(op.key(), Instant.now(), List.of(binding), null, List.of(), 0, true, UUID.randomUUID());
+    }
+
+    static Binding appendMember(Operation op, DraftId local, AssetEdit edit, Origin origin, long revision) {
+        return appendMember(op, local, edit, origin, revision, null);
+    }
+
+    private static Binding appendMember(Operation op, DraftId local, AssetEdit edit, Origin origin,
+                                        long revision, Ref restored) {
         Ref base = edit.base();
-        var asset = base == null ? new AssetId(UUID.randomUUID()) : base.asset();
-        var saved = new Ref(asset, new VersionId(UUID.randomUUID()));
-        String id = asset.value().toString();
+        Ref saved = op.allocate(local, base);
+        String id = saved.asset().value().toString();
         String version = saved.version().value().toString();
-        long revision = advance();
         if (base == null) {
             sql().update("INSERT INTO asset(id,kind,current_id,current_epoch,active_epoch) VALUES(?,?,?,?,?)",
                     id, edit.kind().name(), version, revision, revision);
@@ -165,26 +165,25 @@ final class VersionWriter {
         long number = Math.incrementExact(max);
         sql().update("""
                 INSERT INTO asset_version(id,asset_id,version_number,name,name_key,origin,saved,
-                                          source_note,change_note,restored_from,content)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                """, version, id, number, edit.name().strip(), normalize(edit.name()), Origin.MANUAL.name(),
-                Instant.now().toString(), edit.sourceNote(), edit.changeNote(),
+                                          source_note,change_note,restored_from,content,resource_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """, version, id, number, edit.name().strip(), normalize(edit.name()), origin.name(),
+                Instant.now().toString(), note(edit.sourceNote()), note(edit.changeNote()),
                 restored == null ? null : restored.version().value().toString(),
-                TextSnapshot.encode((TextContent) edit.content()));
-        int ordinal = 0;
-        for (var link : edit.inputs()) {
-            sql().update("""
-                    INSERT INTO version_link(output_id,revision,ordinal,input_asset_id,input_id,use_kind,position,note)
-                    VALUES(?,0,?,?,?,?,?,?)
-                    """, version, ordinal++, link.input().asset().value().toString(),
-                    link.input().version().value().toString(), link.use().name(), link.position(), link.note());
-        }
+                VersionContent.encode(edit.content()),
+                edit.content() instanceof ImageContent image ? image.resource().value().toString() : null);
+        LinkRepository.insert(saved, 0, edit.inputs());
+        if (restored != null && edit.kind() == Kind.NOVEL) StructureOperations.copyChapters(restored, saved);
         if (base != null) move(base, saved, revision);
         history(op, base, saved, revision);
-        return receipt(op, mark, saved, number, true);
+        return new Binding(local, saved, number);
     }
 
-    private static long advance() {
+    private static String note(String text) {
+        return text == null || text.isBlank() ? null : text;
+    }
+
+    static long advance() {
         requireOne(sql().update("UPDATE project SET data_rev=data_rev+1,graph_rev=graph_rev+1 WHERE singleton=1"));
         return graphRevision();
     }

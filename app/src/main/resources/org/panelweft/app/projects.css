@@ -1,0 +1,58 @@
+/* Global pages use the same list density, toolbar order and palette as the project editors. */
+.projects, .workspace-settings { -fx-background-color: -pw-paper; }
+.projects .project-title {
+    -fx-padding: 12 16;
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-border-width: 0 0 1 0;
+}
+.projects .project-title .headline { -fx-font-size: 17px; }
+.projects .project-create, .projects .project-actions {
+    -fx-padding: 8 16;
+    -fx-background-color: -pw-panel;
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-border-width: 0 0 1 0;
+}
+.projects .project-actions .tool-title { -fx-font-size: 13px; }
+.projects .project-actions .menu-button {
+    -fx-border-color: transparent;
+    -fx-background-color: transparent;
+}
+.projects .project-actions .menu-button:hover { -fx-background-color: -pw-hover; }
+.projects .recent-projects .list-cell {
+    -fx-padding: 10 16;
+    -fx-graphic-text-gap: 0;
+}
+.projects .recent-projects .list-cell:filled {
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-border-width: 0 0 1 0;
+}
+.projects .recent-projects .list-cell:empty { -fx-padding: 0; -fx-pref-height: 56; }
+.projects .recent-projects .current-project {
+    -fx-opacity: 1;
+    -fx-text-fill: -pw-accent;
+    -fx-background-color: transparent;
+    -fx-cursor: default;
+}
+.projects .recent-projects .current-project .glyph { -fx-stroke: -pw-accent; }
+.projects .recent-projects .list-cell:selected .muted { -fx-text-fill: -pw-muted; }
+
+.start-tools.tool-panel { -fx-padding: 8; -fx-background-color: -pw-panel; }
+.start-tools .tool-title { -fx-padding: 4 8 8 8; }
+.start-tools .button.flat {
+    -fx-alignment: center-left;
+    -fx-padding: 6 8;
+    -fx-graphic-text-gap: 10;
+}
+.start-tools .separator { -fx-padding: 6 8; }
+.workspace-settings { -fx-padding: 20; }
+.workspace-settings .toggle-button { -fx-padding: 5 12; }
+
+.pending-inbox {
+    -fx-padding: 6 12;
+    -fx-background-color: -pw-panel;
+    -fx-border-color: -pw-line transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
+}
+.pending-inbox .tool-title { -fx-font-size: 13px; -fx-graphic-text-gap: 8; }
+.pending-inbox .pending-row { -fx-padding: 2 0; }
+.pending-inbox .pending-row .button { -fx-padding: 3 10; }
