@@ -1,0 +1,113 @@
+/* Reference and impact editors share the workbench palette in both themes. */
+.evidence {
+    -fx-padding: 0;
+    -fx-background-color: -pw-paper;
+}
+.evidence .evidence-identity {
+    -fx-padding: 8 12;
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-border-width: 0 0 1 0;
+}
+.evidence .evidence-identity .tool-title {
+    -fx-font-size: 16px;
+    -fx-graphic-text-gap: 8;
+}
+.evidence .evidence-status {
+    -fx-padding: 5 12;
+    -fx-min-height: 28;
+    -fx-background-color: -pw-canvas;
+    -fx-border-color: -pw-line transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
+}
+.evidence .evidence-directions {
+    -fx-background-color: -pw-panel;
+    -fx-padding: 2;
+    -fx-background-radius: 5;
+}
+.evidence .evidence-directions .toggle-button {
+    -fx-padding: 2 10;
+    -fx-min-height: 25;
+    -fx-font-size: 12px;
+    -fx-background-radius: 4;
+}
+.evidence .evidence-directions .toggle-button:selected {
+    -fx-font-weight: bold;
+    -fx-text-fill: -pw-accent;
+    -fx-background-color: -pw-selected;
+}
+.evidence .evidence-table .table-row-cell { -fx-cell-size: 36; }
+.evidence .evidence-table .table-cell {
+    -fx-padding: 5 10;
+    -fx-graphic-text-gap: 0;
+    -fx-alignment: center-left;
+}
+.evidence .table-cell .label { -fx-graphic-text-gap: 6; }
+.evidence .table-row-cell:selected .evidence-asset {
+    -fx-text-fill: -pw-accent;
+}
+.evidence .table-row-cell:selected .evidence-asset .glyph { -fx-stroke: -pw-accent; }
+.evidence .table-row-cell .issue-change, .evidence .issue-change { -fx-text-fill: -pw-warning; }
+.evidence .issue-change .glyph { -fx-stroke: -pw-warning; }
+.evidence .table-row-cell .issue-danger, .evidence .issue-danger { -fx-text-fill: -pw-danger; }
+.evidence .issue-danger .glyph { -fx-stroke: -pw-danger; }
+.evidence .issue-done { -fx-text-fill: -pw-success; }
+.evidence .issue-done .glyph { -fx-stroke: -pw-success; }
+.evidence .issue-open { -fx-text-fill: -pw-ink; }
+.evidence .evidence-detail-bar {
+    -fx-min-height: 40;
+    -fx-padding: 5 10 5 12;
+    -fx-background-color: -pw-panel;
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-border-width: 0 0 1 0;
+}
+.evidence .evidence-detail-bar .button.flat { -fx-padding: 3 6; }
+.evidence .evidence-paths .list-cell {
+    -fx-padding: 4 12;
+    -fx-graphic-text-gap: 0;
+}
+.evidence .evidence-paths .asset-link {
+    -fx-padding: 3 5;
+    -fx-background-radius: 4;
+    -fx-font-size: 13px;
+}
+.evidence .evidence-paths .asset-link:hover {
+    -fx-text-fill: -pw-accent;
+    -fx-background-color: -pw-selected;
+}
+.evidence .evidence-paths .asset-link:hover .glyph { -fx-stroke: -pw-accent; }
+.evidence .edge-number {
+    -fx-min-width: 30;
+    -fx-font-size: 12px;
+    -fx-text-fill: -pw-muted;
+}
+.evidence .edge-position {
+    -fx-font-size: 12px;
+    -fx-padding: 2 5;
+    -fx-background-color: -pw-panel;
+    -fx-background-radius: 4;
+    -fx-text-fill: -pw-muted;
+}
+.evidence .issue-history {
+    -fx-padding: 6 12;
+    -fx-graphic-text-gap: 8;
+    -fx-border-color: -pw-line transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
+}
+.evidence .issue-review {
+    -fx-padding: 4 12 10 12;
+    -fx-background-color: -pw-paper;
+}
+.evidence .issue-summary { -fx-padding: 4 12; }
+.evidence .correction-scroll, .evidence .correction-scroll > .viewport { -fx-background-color: -pw-paper; }
+.evidence .correction { -fx-padding: 16; }
+.evidence .correction .list-view {
+    -fx-border-color: -pw-line;
+    -fx-border-radius: 5;
+    -fx-padding: 3;
+}
+.evidence .correction .list-cell { -fx-padding: 7 8; }
+.evidence .correction .correction-form {
+    -fx-background-color: -pw-panel;
+    -fx-background-radius: 5;
+    -fx-padding: 12;
+}

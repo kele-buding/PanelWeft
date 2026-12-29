@@ -10,7 +10,11 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 在「项目」页输入名称、选择空目录完成创建，再从最近项目中打开。也可以直接打开包含 `panelweft.sqlite` 的目录。右下角「核对操作」按原操作号查询未交付结果。
 
-Core 已支持文本设定的首存、检索、精确读取和版本操作。编辑器、生成与输出界面待各模块接入。见 [D1～D2 接入与验证记录](./docs/development/d1-d2-core.md)和[工程初始化说明](./docs/development/project-initialization.md)。
+打开项目后，在「影响清单」勾选成稿的变更原因，点「更新预案」选择引用版本和等待关系。右击项目资源可查看历史、切版和对照。编辑器、候选审核和成品导出仍待 A、B 接入。
+
+- [D5～D6 运行记录与《潮汐邮局》实窗演示](./docs/development/d5-d6-core.md) · [增量更新](./docs/development/update-plan.md) · [历史与版本比较](./docs/development/version-comparison.md)
+- [模块交接、联调条件与排期](./docs/development/module-integration-status.md) · [候选事务与百炼准备](./docs/development/candidate-integration.md)
+- [D1～D2 公共能力](./docs/development/d1-d2-core.md) · [D3～D4 业务服务](./docs/development/d3-d4-core.md) · [工程初始化](./docs/development/project-initialization.md)
 
 ### 三级验证
 

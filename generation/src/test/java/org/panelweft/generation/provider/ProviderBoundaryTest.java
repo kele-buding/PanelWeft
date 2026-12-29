@@ -3,8 +3,11 @@ package org.panelweft.generation.provider;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -166,6 +169,132 @@ class ProviderBoundaryTest {
     }
 
     @Test
+    void failedReprobeRevokesEarlierSuccessAndBlocksDispatch() {
+        var credentials = new FakeCredentials(CredentialState.PRESENT);
+        var probe = new CountingProbe(ProviderCapabilities.mock());
+        var cache = new EndpointCapabilityCache();
+        var service = new ConnectionService(cache, new CredentialGuard(credentials, cache), probe,
+                CLOCK);
+        var setting = new ServiceSetting(realEndpoint(), true, 1);
+
+        assertEquals(Status.OK, await(service.probe(setting)).status());
+        assertEquals(Status.OK, await(service.readyForDispatch(setting)).status());
+        probe.fail = true;
+
+        var failed = await(service.probe(setting));
+
+        assertEquals(Status.FAILED, failed.status());
+        assertTrue(service.cached(setting).isEmpty());
+        assertEquals(Status.FAILED, await(service.readyForDispatch(setting)).status());
+    }
+
+    @Test
+    void exceptionalProbeRevokesEarlierSuccessAndLateOlderResultsDoNotWin() {
+        var credentials = new FakeCredentials(CredentialState.PRESENT);
+        var probe = new ManualProbe();
+        var cache = new EndpointCapabilityCache();
+        var service = new ConnectionService(cache, new CredentialGuard(credentials, cache), probe,
+                CLOCK);
+        var setting = new ServiceSetting(realEndpoint(), true, 2);
+        var first = service.probe(setting);
+        assertEquals(1, probe.calls.size());
+        probe.calls.getFirst().completeExceptionally(new IllegalStateException("probe down"));
+
+        assertEquals(Status.FAILED, await(first).status());
+        assertTrue(service.cached(setting).isEmpty());
+
+        var older = service.probe(setting);
+        var newer = service.probe(setting);
+        assertEquals(3, probe.calls.size());
+        var high = new ProviderCapabilities(Support.YES, Support.YES, Support.YES,
+                Support.YES, Support.YES, Support.YES, Support.NO, Support.NO, Support.YES,
+                Support.UNKNOWN);
+        var low = new ProviderCapabilities(Support.YES, Support.YES, Support.YES,
+                Support.YES, Support.YES, Support.NO, Support.NO, Support.NO, Support.YES,
+                Support.UNKNOWN);
+        probe.calls.get(2).complete(new Result<>(Status.OK, high, null));
+        assertEquals(Status.OK, await(newer).status());
+        probe.calls.get(1).complete(new Result<>(Status.OK, low, null));
+
+        assertEquals(Status.FAILED, await(older).status());
+        assertEquals(high, service.cached(setting).orElseThrow().capabilities());
+    }
+
+    @Test
+    void newerFailedProbePreventsLateOlderSuccessFromPublishing() {
+        var credentials = new FakeCredentials(CredentialState.PRESENT);
+        var probe = new ManualProbe();
+        var cache = new EndpointCapabilityCache();
+        var service = new ConnectionService(cache, new CredentialGuard(credentials, cache), probe,
+                CLOCK);
+        var setting = new ServiceSetting(realEndpoint(), true, 3);
+        var older = service.probe(setting);
+        var newer = service.probe(setting);
+        probe.calls.get(1).complete(ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
+                "newer probe failed"));
+
+        assertEquals(Status.FAILED, await(newer).status());
+        assertTrue(service.cached(setting).isEmpty());
+        probe.calls.getFirst().complete(new Result<>(Status.OK,
+                ProviderCapabilities.mock(), null));
+
+        assertEquals(Status.FAILED, await(older).status());
+        assertTrue(service.cached(setting).isEmpty());
+        assertEquals(Status.FAILED, await(service.readyForDispatch(setting)).status());
+    }
+
+    @Test
+    void keyDeletionOrCacheClearDiscardsEveryInFlightProbe() {
+        for (String action : List.of("set", "remove", "clear")) {
+            var credentials = new FakeCredentials(CredentialState.PRESENT);
+            var probe = new ManualProbe();
+            var cache = new EndpointCapabilityCache();
+            var guard = new CredentialGuard(credentials, cache);
+            var service = new ConnectionService(cache, guard, probe, CLOCK);
+            var endpoint = realEndpoint();
+            var setting = new ServiceSetting(endpoint, true, 4);
+            var inFlight = service.probe(setting);
+            assertEquals(1, probe.calls.size());
+
+            switch (action) {
+                case "set" -> await(guard.set(endpoint, "new-secret".toCharArray()));
+                case "remove" -> await(guard.remove(endpoint));
+                case "clear" -> cache.clear();
+                default -> throw new AssertionError(action);
+            }
+            probe.calls.getFirst().complete(new Result<>(Status.OK,
+                    ProviderCapabilities.mock(), null));
+
+            assertEquals(Status.FAILED, await(inFlight).status(), action);
+            assertTrue(service.cached(setting).isEmpty(), action);
+            assertEquals(Status.FAILED, await(service.readyForDispatch(setting)).status(),
+                    action);
+        }
+    }
+
+    @Test
+    void dispatchRechecksTheCacheAfterAwaitingCredentialState() {
+        var credentials = new FakeCredentials(CredentialState.PRESENT);
+        var probe = new CountingProbe(ProviderCapabilities.mock());
+        var cache = new EndpointCapabilityCache();
+        var guard = new CredentialGuard(credentials, cache);
+        var service = new ConnectionService(cache, guard, probe, CLOCK);
+        var endpoint = realEndpoint();
+        var setting = new ServiceSetting(endpoint, true, 5);
+        assertEquals(Status.OK, await(service.probe(setting)).status());
+        credentials.delayedStatus = new CompletableFuture<>();
+
+        var ready = service.readyForDispatch(setting);
+        cache.invalidate(endpoint);
+        credentials.delayedStatus.complete(new Result<>(Status.OK, CredentialState.PRESENT,
+                null));
+
+        var result = await(ready);
+        assertEquals(Status.FAILED, result.status());
+        assertTrue(service.cached(setting).isEmpty());
+    }
+
+    @Test
     void borrowedSecretIsWipedAfterUseAndStatusNeverNeedsPlaintext() {
         var credentials = new FakeCredentials(CredentialState.PRESENT);
         var cache = new EndpointCapabilityCache();
@@ -224,12 +353,24 @@ class ProviderBoundaryTest {
         }
     }
 
+    private static final class ManualProbe implements ProviderProbe {
+        final List<CompletableFuture<Result<ProviderCapabilities>>> calls = new ArrayList<>();
+
+        @Override
+        public CompletionStage<Result<ProviderCapabilities>> probe(ServiceSetting setting) {
+            var future = new CompletableFuture<Result<ProviderCapabilities>>();
+            calls.add(future);
+            return future;
+        }
+    }
+
     private static final class FakeCredentials implements CredentialStore {
         private CredentialState state;
         private char[] lastSetCopy;
         private char[] lastBorrowed;
         private int statusCalls;
         private boolean failStatus;
+        private CompletableFuture<Result<CredentialState>> delayedStatus;
 
         private FakeCredentials(CredentialState state) {
             this.state = state;
@@ -238,6 +379,9 @@ class ProviderBoundaryTest {
         @Override
         public CompletionStage<Result<CredentialState>> status(Endpoint service) {
             statusCalls++;
+            if (delayedStatus != null) {
+                return delayedStatus;
+            }
             if (failStatus) {
                 return java.util.concurrent.CompletableFuture.failedFuture(
                         new IllegalStateException("controlled status failure"));

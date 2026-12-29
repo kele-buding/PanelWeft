@@ -29,6 +29,7 @@ public final class PanelWeftApplication extends Application {
     private Path smokeRoot;
 
     @Override public void init() throws IOException {
+        org.panelweft.ui.Typography.initialize();
         if (getParameters().getRaw().contains("--smoke")) {
             smokeRoot = Files.createTempDirectory("panelweft-smoke-");
             runtime = new ProjectRuntime(smokeRoot, List.of());
@@ -40,9 +41,8 @@ public final class PanelWeftApplication extends Application {
     @Override public void start(Stage window) {
         workbench = new FxWorkbench(runtime);
         runtime.onLeave(workbench::prepareLeave, workbench::refreshSession);
-        workbench.register(StartViews.navigation(), List.of(new StartViews.Tools()),
-                List.of(new StartViews(runtime, workbench)));
-        var scene = new Scene(workbench.root(), 1060, 700);
+        EvidenceViews.install(runtime, workbench);
+        var scene = new Scene(workbench.root(), 1280, 800);
         var stylesheet = Objects.requireNonNull(getClass().getResource("workbench.css"));
         scene.getStylesheets().add(stylesheet.toExternalForm());
         window.setTitle("PanelWeft");
@@ -82,7 +82,18 @@ public final class PanelWeftApplication extends Application {
         return runtime.projects().create(project).thenCompose(created -> {
             var info = requireSuccess(created);
             return runtime.projects().open(null, info.id(), info.directory());
-        }).thenCompose(opened -> runtime.projects().close(requireSuccess(opened).session()))
+        }).thenComposeAsync(opened -> {
+            var session = requireSuccess(opened).session();
+            var target = EvidenceViews.at(org.panelweft.ui.View.IMPACT, session, null);
+            return openStartPage(target).thenCompose(ignored -> openStartPage(target))
+                    .thenCompose(ignored -> {
+                        var tabs = (TabPane) workbench.root().lookup(".tab-pane");
+                        if (tabs.getTabs().size() != 3 || workbench.root().lookup(".evidence") == null) {
+                            throw new IllegalStateException("影响清单没有复用工作台标签页");
+                        }
+                        return openStartPage(StartViews.HOME);
+                    }).thenCompose(ignored -> runtime.projects().close(session));
+        }, Platform::runLater)
                 .thenAccept(PanelWeftApplication::requireSuccess);
     }
 
