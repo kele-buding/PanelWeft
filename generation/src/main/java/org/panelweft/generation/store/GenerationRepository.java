@@ -537,6 +537,29 @@ public final class GenerationRepository {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    /** The current attempt has confirmed-sent evidence and a successful call. */
+    public boolean hasSuccessfulResponseEvidence(Session session, TaskId taskId, int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<Integer> rows = sql().query("""
+                SELECT 1
+                  FROM gen_task t
+                  JOIN gen_attempt a ON a.task_id=t.task_id AND a.attempt_no=?
+                  JOIN gen_send_intent i ON i.task_id=a.task_id AND i.attempt_no=a.attempt_no
+                  JOIN gen_call c ON c.intent_id=i.intent_id AND c.task_id=i.task_id
+                                AND c.attempt_no=i.attempt_no AND c.call_no=i.call_no
+                 WHERE t.task_id=? AND t.current_attempt_no=? AND t.project_id=?
+                   AND a.remote_outcome='SUCCEEDED'
+                   AND i.state='CONFIRMED_SENT'
+                   AND i.send_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                   AND c.remote_outcome='SUCCEEDED'
+                   AND c.sent_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                 LIMIT 1
+                """, row -> 1, attemptNo, taskId.value().toString(), attemptNo,
+                session.project().value().toString());
+        return !rows.isEmpty();
+    }
+
     public boolean insertCandidate(Session session, CandidateRecord candidate) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(candidate, "candidate");
