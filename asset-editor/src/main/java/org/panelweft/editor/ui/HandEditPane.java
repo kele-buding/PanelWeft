@@ -7,8 +7,6 @@ import java.util.function.Consumer;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
-import javafx.scene.layout.HBox;
-import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import org.panelweft.api.Code;
@@ -35,7 +33,6 @@ public final class HandEditPane extends VBox {
     private final Label status = Ui.label("", "subtitle");
     private final Label conflict = Ui.label("", "warning");
     private final Label fileLabel = Ui.label("尚未选择手修文件", "muted");
-    private final Label referencesLabel = Ui.label("无已知引用", "muted");
     private final TextField nameField = new TextField();
     private final TextField sourceNoteField = new TextField();
     private final TextField changeNoteField = new TextField();
@@ -71,20 +68,18 @@ public final class HandEditPane extends VBox {
         nameField.setPromptText("名称（默认沿用基准版）");
         sourceNoteField.setPromptText("可选");
         changeNoteField.setPromptText("可选");
-        HBox.setHgrow(nameField, Priority.ALWAYS);
         save.getStyleClass().add("primary");
         conflict.setWrapText(true);
         conflict.managedProperty().bind(conflict.visibleProperty());
         nameField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onNameChanged(n); });
         sourceNoteField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onSourceNoteChanged(n); });
         changeNoteField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onChangeNoteChanged(n); });
-        var actions = Ui.toolbar(chooseFile, confirmFormat, save, confirmDuplicate, rebase, cancelCheck, verify, retryAck, cancel);
-        getChildren().addAll(Ui.label("追加外部手修稿", "headline"), targetLabel, fileLabel,
-                Ui.row(8, Ui.label("名称*", "section"), nameField),
-                Ui.row(8, Ui.label("来源备注", "muted"), sourceNoteField),
-                Ui.row(8, Ui.label("变更说明", "muted"), changeNoteField),
-                Ui.label("实际引用（可选，不自动继承原稿）", "section"), referencesBox,
-                actions, conflict, status);
+        var actions = EditorLayout.actions(chooseFile, confirmFormat, save, confirmDuplicate, rebase, cancelCheck,
+                verify, retryAck, cancel);
+        getChildren().addAll(Ui.label("追加手修稿", "headline"), EditorLayout.wrap(targetLabel), actions,
+                EditorLayout.wrap(status), conflict, EditorLayout.wrap(fileLabel),
+                EditorLayout.field("画格名称", nameField), EditorLayout.notes(sourceNoteField, changeNoteField),
+                Ui.label("实际引用", "section"), referencesBox);
         if (initialBase != null) {
             controller.selectTarget(initialBase.asset(), initialBase);
         }
@@ -167,9 +162,8 @@ public final class HandEditPane extends VBox {
             if (state.base() == null) {
                 targetLabel.setText("尚未选择目标画格");
             } else {
-                targetLabel.setText("目标画格 " + EditorText.shortId(state.targetFrame().value())
-                        + " · 基准版本 " + EditorText.shortId(state.base().version().value())
-                        + (state.baseChanged() ? " · 基准已落后于当前版" : ""));
+                targetLabel.setText("基准版本 V" + state.versionNumber()
+                        + (state.baseChanged() ? " · 当前版本 V" + state.currentVersionNumber() : ""));
             }
             PreparedImage prepared = state.prepared();
             if (prepared != null) {
@@ -177,11 +171,9 @@ public final class HandEditPane extends VBox {
                         + "×" + prepared.image().height()
                         + (prepared.extensionMismatch()
                         ? (state.formatConfirmed() ? " · 已确认格式差异" : " · 扩展名与真实格式不一致，需确认")
-                        : " · 扩展名一致")
-                        + (state.preparationReleased() ? " · 准备已结清" : " · 准备保护中"));
-            } else if (state.contentResource() != null) {
-                fileLabel.setText("已从草稿恢复图像资源 " + EditorText.shortId(state.contentResource().value())
-                        + "（无活动准备，保存前先暂存保护）");
+                        : ""));
+            } else if (state.contentResource() != null && controller.dirtyDraft() && controller.drafts().lastHead() != null) {
+                fileLabel.setText("已从草稿恢复图片");
             } else {
                 fileLabel.setText("尚未选择手修文件");
             }
@@ -194,12 +186,10 @@ public final class HandEditPane extends VBox {
             changeNoteField.setEditable(editable);
             referencesBox.getChildren().clear();
             if (state.inputs().isEmpty()) {
-                referencesBox.getChildren().add(Ui.label("无已知引用", "muted"));
+                referencesBox.getChildren().add(EditorLayout.wrap(Ui.label("本稿未添加引用，不会继承原稿的引用。", "muted")));
             } else {
                 for (Link link : state.inputs()) {
-                    referencesBox.getChildren().add(Ui.row(6, Ui.label(link.use() + " → "
-                            + EditorText.shortId(link.input().asset().value()) + " @ "
-                            + EditorText.shortId(link.input().version().value()), "muted")));
+                    referencesBox.getChildren().add(EditorLayout.wrap(Ui.label("引用位置 · " + link.position(), "muted")));
                 }
             }
             status.setText(statusText(state));
@@ -238,7 +228,9 @@ public final class HandEditPane extends VBox {
             verify.setManaged(verify.isVisible());
             retryAck.setVisible(controller.saves().hasPendingAck());
             retryAck.setManaged(retryAck.isVisible());
-            cancel.setText(controller.releasePending() ? "重试释放旧准备" : "取消并释放准备");
+            cancel.setText(controller.releasePending() ? "重试释放" : "暂存并释放图片");
+            cancel.setVisible(controller.releasePending() || state.prepared() != null && !state.preparationReleased());
+            cancel.setManaged(cancel.isVisible());
             cancel.setDisable(controller.saving() || controller.preparing() || controller.cleaning()
                     || controller.hasPendingUnknown() && !controller.releasePending());
         } finally {
@@ -247,7 +239,8 @@ public final class HandEditPane extends VBox {
     }
 
     private String statusText(HandEditState state) {
-        if (state.baseLoaded() == false) return "请先选择目标画格与基准版本";
+        if (controller.loadProblem() != null) return "读取画格失败，" + EditorText.describe(controller.loadProblem());
+        if (!state.baseLoaded()) return state.pendingProblem() == null ? "正在读取画格…" : "读取画格失败，" + EditorText.describe(state.pendingProblem());
         if (controller.releasePending()) return "旧准备释放失败，请重试释放";
         if (controller.preparing()) return "正在准备手修图…";
         if (controller.saves().hasPendingAck()) return "交付确认失败，请重试确认交付";
@@ -264,7 +257,7 @@ public final class HandEditPane extends VBox {
                         + " / 共 " + state.versionCount() + " 版）";
             default:
                 if (state.prepared() != null && controller.needsFormatConfirmation()) return "请先确认扩展名与真实图片格式的差异";
-                if (controller.dirtyDraft()) return "未保存（草稿序号 " + controller.sequence() + "）";
+                if (controller.dirtyDraft()) return EditorLayout.draftStatus(controller.drafts());
                 return "已加载基准版本，请选择手修文件";
         }
     }

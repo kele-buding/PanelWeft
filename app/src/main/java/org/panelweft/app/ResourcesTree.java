@@ -60,14 +60,7 @@ final class ResourcesTree implements SidePanelHandle {
         });
         locate.setDisable(true);
         options.getItems().addAll(item("展开全部分类", Icon.COLLAPSE, () -> expand(true)),
-                item("收起全部分类", Icon.EXPAND, () -> expand(false)), new SeparatorMenuItem());
-        if (host.registered(View.LIBRARY)) {
-            options.getItems().add(item("资产管理 · 新建与导入", Icon.FOLDER, () -> navigate(View.LIBRARY, null)));
-        } else {
-            var unavailable = new MenuItem("新建与导入 · 资产管理尚未接入", Icon.PLUS.node());
-            unavailable.setDisable(true);
-            options.getItems().add(unavailable);
-        }
+                item("收起全部分类", Icon.EXPAND, () -> expand(false)));
         category.getStyleClass().add("soft");
         category.setContentDisplay(ContentDisplay.RIGHT);
         category.setVisible(false);
@@ -78,7 +71,7 @@ final class ResourcesTree implements SidePanelHandle {
     }
 
     @Override public List<Node> actions() {
-        var more = Ui.describe(new Button("", Icon.MORE.node()), "分类和资产管理");
+        var more = Ui.describe(new Button("", Icon.MORE.node()), "显示分类");
         more.getStyleClass().add("icon-button");
         more.setOnAction(e -> options.show(more, Side.BOTTOM, 0, 0));
         return List.of(locate, Ui.icon(Icon.REFRESH, "刷新资源", search::refresh), more);
@@ -196,7 +189,7 @@ final class ResourcesTree implements SidePanelHandle {
     private void open(Summary item) {
         var editor = switch (item.kind()) {
             case PAGE -> View.PAGE;
-            case FRAME -> View.FRAME;
+            case FRAME -> host.registered(View.FRAME) ? View.FRAME : View.EDIT;
             default -> View.EDIT;
         };
         if (!host.registered(editor)) navigate(View.HISTORY, item.current());
@@ -226,13 +219,20 @@ final class ResourcesTree implements SidePanelHandle {
 
     private ContextMenu menu(Summary asset) {
         var exact = asset.current();
-        var menu = new ContextMenu(item("打开资产", Icon.FILE, () -> open(asset)), new SeparatorMenuItem(),
+        String action = switch (asset.kind()) {
+            case IMAGE -> "预览图片";
+            case FRAME -> "预览与追加手修稿";
+            case NOVEL -> "编辑原文与章节";
+            case CHARACTER, SCENE, PROP -> "编辑设定";
+            default -> "查看版本详情";
+        };
+        var menu = new ContextMenu(item(action, Icon.kind(asset.kind()), () -> open(asset)), new SeparatorMenuItem(),
                 item("查看依赖图", Icon.GRAPH, () -> host.openGraph(EvidenceViews.at(View.TRACE, session, exact))
                         .thenAccept(this::opened)),
                 item("依赖追溯", Icon.STACK, () -> navigate(View.TRACE, exact)),
                 item("查看版本历史", Icon.HISTORY, () -> navigate(View.HISTORY, exact)),
                 item("查看相关变更", Icon.REVIEW, () -> navigate(View.IMPACT, exact)));
-        if (host.registered(View.LIBRARY)) {
+        if (host.registered(View.LIBRARY) && asset.kind() != Kind.FRAME && asset.kind() != Kind.IMAGE) {
             menu.getItems().addAll(new SeparatorMenuItem(),
                     item("在资产管理中查看", Icon.FOLDER, () -> navigate(View.LIBRARY, exact)));
         }
@@ -275,7 +275,7 @@ final class ResourcesTree implements SidePanelHandle {
                 return;
             }
             boolean broken = asset.content() != Access.AVAILABLE && asset.content() != Access.UNCHECKED;
-            var state = !asset.active() ? "停用" : broken ? "内容异常" : !asset.problems().isEmpty() ? "有待核对的引用" : "";
+            var state = !asset.active() ? "已停用" : broken ? "内容异常" : !asset.problems().isEmpty() ? "有待核对的引用" : "";
             if (!state.isEmpty()) {
                 var warning = new Label("", Icon.WARNING.node(13));
                 warning.getStyleClass().add(broken || !asset.active() ? "error" : "warning");

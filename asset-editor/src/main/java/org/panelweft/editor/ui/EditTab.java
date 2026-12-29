@@ -15,6 +15,7 @@ import org.panelweft.api.Edit;
 import org.panelweft.api.Event;
 import org.panelweft.api.Kind;
 import org.panelweft.api.NovelEdit;
+import org.panelweft.api.PendingOperation;
 import org.panelweft.api.Problem;
 import org.panelweft.api.Query;
 import org.panelweft.api.Ref;
@@ -34,9 +35,11 @@ import org.panelweft.editor.service.EditorResults;
 import org.panelweft.editor.service.NovelEditorController;
 import org.panelweft.editor.service.PendingRecoveryCoordinator;
 import org.panelweft.editor.service.SettingsEditorController;
+import org.panelweft.ui.Icon;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.TabAction;
+import org.panelweft.ui.Ui;
 import org.panelweft.ui.View;
 import org.panelweft.ui.Workbench;
 import org.panelweft.ui.WorkspaceTab;
@@ -69,9 +72,12 @@ public final class EditTab implements WorkspaceTab {
     private SettingsEditorPane pane;
     private NovelEditorPane novelPane;
     private boolean loaded;
+    private boolean restoring;
+    private boolean scanFailed;
     private boolean closed;
     private Long consentSequence;
-    private boolean externalChange;
+    private Runnable changed = () -> { };
+    private java.util.function.Predicate<Ref> ownedElsewhere = ref -> false;
 
     public EditTab(EditorServices services, Workbench workbench, UiScheduler ui, Location target,
                    NewDraftIntentCache intents) {
@@ -100,6 +106,7 @@ public final class EditTab implements WorkspaceTab {
                         ui, () -> !closed, this::onControllerChanged);
                 attachSettingsLoading();
             } else {
+                restoring = true;
                 dispatchDraft(target.draft());
             }
         } else {
@@ -124,6 +131,82 @@ public final class EditTab implements WorkspaceTab {
         return planBlocked;
     }
 
+    /** Window-local adapter for the workbench. No controller or stored draft is shared across tabs. */
+    public void onChanged(Runnable listener) {
+        if (!closed) changed = java.util.Objects.requireNonNull(listener);
+    }
+
+    public void otherWriter(java.util.function.Predicate<Ref> owner) {
+        if (!closed) ownedElsewhere = java.util.Objects.requireNonNull(owner);
+    }
+
+    public boolean isReadOnly() {
+        return planBlocked || (novel != null ? novel.readOnly() : controller != null && controller.readOnly());
+    }
+
+    public boolean ready() { return loaded; }
+
+    public String displayTitle() {
+        if (!loaded || controller == null && novel == null) return "编辑";
+        String name = novel != null ? novel.state().name() : controller.state().name();
+        long version = novel != null ? novel.state().versionNumber() : controller.state().versionNumber();
+        if (name == null || name.isBlank()) name = novel != null ? "原文" :
+                controller.kind() == null ? "编辑" : "新建" + EditorText.kind(controller.kind());
+        String suffix = isReadOnly() ? " · 只读" : location().draft() == null ? "" : " · 草稿";
+        return name + (version > 0 ? " V" + version : "") + suffix;
+    }
+
+    public Ref baseRef() {
+        return novel != null ? novel.baseN() : controller != null ? controller.base() : null;
+    }
+
+    public DraftId draftId() {
+        return novel != null ? novel.draftId() : controller != null ? controller.draftId() : initial.draft();
+    }
+
+    public long sequence() {
+        return novel != null ? novel.sequence() : controller != null ? controller.sequence() : 0;
+    }
+
+    public boolean leaveBlocked() {
+        if (restoring) return true;
+        return novel != null ? novel.leaveBlocked() : controller != null && (controller.hasPendingUnknown()
+                || controller.saving() || controller.saves().acknowledging() || controller.hasPendingAck());
+    }
+
+    /** Whole-project close must finish removing an untouched placeholder while its session is valid. */
+    public CompletionStage<Result<Unit>> cleanupPlaceholder() {
+        if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (leaveBlocked()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        if (controller == null || !controller.isUntouchedPlaceholder()) {
+            return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        }
+        return controller.cleanupPlaceholder();
+    }
+
+    public boolean ownsPending(PendingOperation operation) {
+        if (closed || planBlocked || operation == null || !session.project().equals(operation.key().project())) {
+            return false;
+        }
+        if (restoring && operation.submitted() != null) {
+            return initial.draft().equals(operation.submitted().draft());
+        }
+        return novel != null ? novel.saves().ownsPending(operation)
+                : controller != null && controller.saves().ownsPending(operation);
+    }
+
+    /** A successful flush keeps the draft dirty relative to the official version. */
+    public CompletionStage<Result<Unit>> keepDraft() {
+        if (closed || !loaded || isReadOnly() || leaveBlocked() || !dirty()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        long approved = sequence();
+        var drafts = novel != null ? novel.drafts() : controller.drafts();
+        return drafts.keepCurrent().thenApply(result ->
+                closed || approved != sequence() || leaveBlocked()
+                        ? EditorResults.failed(Code.STATE_CONFLICT) : result);
+    }
+
     private void dispatchDraft(DraftId draftId) {
         long token = dispatchToken.next();
         EditorResults.guard(services.drafts().read(new Query(session, UUID.randomUUID()), draftId))
@@ -135,8 +218,7 @@ public final class EditTab implements WorkspaceTab {
                         if (initial.asset() != null && (book.base() == null || !initial.asset().equals(book.base().asset()))
                                 || initial.exact() != null && !initial.exact().equals(book.base())) {
                             workbench.notifyUser("整书草稿与定位资产不符，请核对草稿", java.util.Optional.empty());
-                            loaded = true;
-                            render();
+                            finishLoading();
                             return;
                         }
                         openNovelDraft(draftId);
@@ -170,9 +252,8 @@ public final class EditTab implements WorkspaceTab {
                 openNovel(novelRef, pinned);
                 return;
             }
-            loaded = true;
-            render();
-            scanPending();
+            if (restoring) scanPending();
+            else finishLoading();
         }));
     }
 
@@ -183,9 +264,7 @@ public final class EditTab implements WorkspaceTab {
                 this::onControllerChanged);
         novel.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed) return;
-            loaded = true;
-            render();
-            scanPending();
+            finishLoading();
         }));
     }
 
@@ -196,8 +275,6 @@ public final class EditTab implements WorkspaceTab {
                 this::onControllerChanged);
         novel.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed) return;
-            loaded = true;
-            render();
             scanPending();
         }));
     }
@@ -207,10 +284,18 @@ public final class EditTab implements WorkspaceTab {
         if (novelPane != null && novel != null) novelPane.refresh();
         else if (pane != null && controller != null) pane.refresh();
         else if (root != null) render();
+        changed.run();
     }
 
     private void onEvent(Event event) {
-        if (closed || controller == null || novel != null) return;
+        if (closed) return;
+        if (novel != null) {
+            if (event.topic() == Topic.CURRENT_CHANGED && event.version().asset().equals(novel.assetId())) {
+                novel.refreshPointer();
+            }
+            return;
+        }
+        if (controller == null) return;
         if (controller.kind() == null || !NewDraftIntentCache.isSettings(controller.kind())) return;
         if (controller.assetId() == null) return;
         if (event.version() == null || !event.version().asset().equals(controller.assetId())) return;
@@ -219,31 +304,45 @@ public final class EditTab implements WorkspaceTab {
             controller.refreshPinned();
             return;
         }
-        if (controller.dirty() || controller.saving() || controller.hasPendingUnknown()) {
-            externalChange = true;
-            return;
-        }
-        controller.refreshFromCurrent();
+        if (controller.dirty() || leaveBlocked()) return;
+        controller.refreshFromCurrent(ownedElsewhere);
     }
 
+    private void finishLoading() {
+        restoring = false;
+        loaded = true;
+        render();
+        changed.run();
+    }
+
+    /** A restored draft may already own a committed or uncertain operation. Never resubmit it. */
     private void scanPending() {
-        if (closed || recovery == null) return;
-        recovery.scan().whenComplete((result, error) -> ui.run(() -> {
-            if (closed || result == null || result.status() != Status.OK) return;
+        if (closed || !restoring) return;
+        scanFailed = false;
+        render();
+        ui.deliver(recovery::scan).whenComplete((result, error) -> ui.run(() -> {
+            if (closed || !restoring) return;
+            if (error != null || result == null || result.status() != Status.OK) {
+                scanFailed = true;
+                render();
+                changed.run();
+                return;
+            }
+            // recover() installs the original key synchronously before starting receipt lookup.
+            // From then on the editor itself protects the pending operation and offers verification.
             for (var operation : result.value()) {
                 if (controller != null && operation.key().action() == Action.SAVE_ASSET) {
                     if (!controller.ownsPending(operation)) continue;
-                    if (controller.hasPendingUnknown()) return;
-                    controller.recover(operation);
-                    return;
+                    if (!controller.hasPendingUnknown()) controller.recover(operation);
+                    break;
                 }
                 if (novel != null && operation.key().action() == Action.SAVE_NOVEL) {
                     if (!novel.ownsPending(operation)) continue;
-                    if (novel.hasPendingUnknown()) return;
-                    novel.recover(operation);
-                    return;
+                    if (!novel.hasPendingUnknown()) novel.recover(operation);
+                    break;
                 }
             }
+            finishLoading();
         }));
     }
 
@@ -251,6 +350,7 @@ public final class EditTab implements WorkspaceTab {
     public Node content() {
         if (root == null) {
             root = new VBox(10);
+            root.setMinSize(0, 0);
             placeholder = new Label(planBlocked
                     ? "计划内手工步骤（步骤交接）将在后续阶段接入；当前不开放编辑与保存。"
                     : "正在加载…");
@@ -265,7 +365,15 @@ public final class EditTab implements WorkspaceTab {
     private void render() {
         if (root == null || closed || planBlocked) return;
         if (!loaded) {
-            placeholder.setText("正在加载…");
+            if (scanFailed) {
+                placeholder.setText("无法核对上次保存结果。草稿已保留，请重试后继续编辑。");
+                placeholder.getStyleClass().setAll("error");
+                root.getChildren().setAll(placeholder, Ui.button("重试核对", Icon.REFRESH, this::retryScan));
+            } else {
+                placeholder.setText(restoring ? "正在恢复草稿并核对上次保存结果…" : "正在加载…");
+                placeholder.getStyleClass().setAll("muted");
+                root.getChildren().setAll(placeholder);
+            }
             return;
         }
         if (novel != null) {
@@ -277,7 +385,7 @@ public final class EditTab implements WorkspaceTab {
             }
             if (novelPane == null) {
                 novelPane = new NovelEditorPane(novel, workbench);
-                root.getChildren().setAll(novelPane);
+                root.getChildren().setAll(EditorLayout.scroll(novelPane));
             }
             novelPane.refresh();
             return;
@@ -292,7 +400,7 @@ public final class EditTab implements WorkspaceTab {
         if (kind != null && NewDraftIntentCache.isSettings(kind)) {
             if (pane == null) {
                 pane = new SettingsEditorPane(controller, workbench, previews);
-                root.getChildren().setAll(pane);
+                root.getChildren().setAll(EditorLayout.scroll(pane));
             }
             pane.refresh();
             return;
@@ -347,8 +455,8 @@ public final class EditTab implements WorkspaceTab {
                 : initial.asset() != null ? initial.asset()
                 : initial.exact() != null ? initial.exact().asset() : null;
         Ref exact;
-        if (controller.readOnly() && initial.exact() != null) {
-            exact = initial.exact();
+        if (controller.readOnly() && controller.base() != null) {
+            exact = controller.base();
         } else if (initial.exact() != null) {
             // Editable tab opened with an exact ref (e.g. resource tree double-click): keep an exact
             // identity so the same current ref reuses this tab; follow the saved base after a commit.
@@ -394,20 +502,25 @@ public final class EditTab implements WorkspaceTab {
                 }
             }
         }
-        if (novelPane != null) novelPane.refresh();
+        if (scanFailed) retryScan();
+        else if (novelPane != null) novelPane.refresh();
         else if (pane != null) pane.refresh();
+    }
+
+    private void retryScan() {
+        if (scanFailed) scanPending();
     }
 
     @Override public void deactivate() { }
 
     @Override
     public boolean dirty() {
-        if (novel != null) return novel.dirty() || novel.leaveBlocked();
-        return controller != null && (controller.dirty() || controller.hasPendingUnknown());
+        return leaveBlocked() || (novel != null ? novel.dirty() : controller != null && controller.dirty());
     }
 
     @Override
     public Set<TabAction> enabled() {
+        if (closed || !loaded) return Set.of();
         if (novel != null) return novel.canSave() ? Set.of(TabAction.SAVE) : Set.of();
         return controller != null && controller.canSave() ? Set.of(TabAction.SAVE) : Set.of();
     }
@@ -420,14 +533,31 @@ public final class EditTab implements WorkspaceTab {
         }
         CompletionStage<Result<org.panelweft.api.Receipt>> stage =
                 novel != null ? novel.save() : controller.save();
-        return stage.thenApply(result -> result.status() == Status.OK
-                ? EditorResults.ok(Unit.DONE)
-                : new Result<Unit>(result.status(), null, result.problem()));
+        var saves = novel != null ? novel.saves() : controller.saves();
+        return stage.thenCompose(result -> {
+            if (result.status() != Status.OK) {
+                return EditorResults.completed(new Result<Unit>(result.status(), null, result.problem()));
+            }
+            var key = result.value().key();
+            return saves.awaitDelivery(key).thenApply(delivery -> {
+                // The business result is final. A failed acknowledgement keeps the page open
+                // via dirty()/leaveBlocked(), and can only be retried with this operation key.
+                if (!closed && delivery.status() != Status.OK && saves.pendingAcknowledgements().contains(key)) {
+                    workbench.notifyUser("版本已保存，结果确认失败，请重试确认交付", java.util.Optional.empty());
+                    return EditorResults.ok(Unit.DONE);
+                }
+                return delivery;
+            });
+        });
     }
 
     @Override
     public CompletionStage<Result<Leave>> requestLeave() {
         if (closed) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
+        if (restoring) {
+            workbench.notifyUser(scanFailed ? "请先重试核对上次保存结果" : "请等待草稿恢复完成", java.util.Optional.empty());
+            return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
+        }
         if (novel != null) {
             if (novel.leaveBlocked()) {
                 workbench.notifyUser("请等待保存完成，或先核对原操作并确认交付", java.util.Optional.empty());
@@ -438,7 +568,8 @@ public final class EditTab implements WorkspaceTab {
             return EditorResults.completed(EditorResults.ok(Leave.DISCARD));
         }
         if (controller == null) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
-        if (controller.hasPendingUnknown() || controller.saving()) {
+        if (leaveBlocked()) {
+            workbench.notifyUser("请等待保存完成，或先核对原操作并确认交付", java.util.Optional.empty());
             return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
         }
         if (!controller.dirty()) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
@@ -448,6 +579,7 @@ public final class EditTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Unit>> discardConfirmed() {
+        if (closed || restoring) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         if (novel != null) {
             if (novel.leaveBlocked()) {
                 return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
@@ -461,7 +593,7 @@ public final class EditTab implements WorkspaceTab {
         if (controller == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有可放弃的编辑"));
         }
-        if (controller.hasPendingUnknown() || controller.saving()) {
+        if (leaveBlocked()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
         }
         if (consentSequence == null || consentSequence != controller.sequence()) {
@@ -474,8 +606,11 @@ public final class EditTab implements WorkspaceTab {
     public void close() {
         if (closed) return;
         closed = true;
+        changed = () -> { };
+        ownedElsewhere = ref -> false;
         dispatchToken.invalidate();
         router.close();
+        if (pane != null) pane.dispose();
         if (previews != null) previews.close();
         if (controller != null) controller.close();
         if (novel != null) novel.close();

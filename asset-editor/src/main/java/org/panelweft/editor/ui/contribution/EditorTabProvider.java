@@ -1,5 +1,6 @@
 package org.panelweft.editor.ui.contribution;
 
+import java.lang.ref.WeakReference;
 import java.util.Objects;
 import java.util.Set;
 import org.panelweft.editor.app.EditorServices;
@@ -20,6 +21,7 @@ public final class EditorTabProvider implements TabProvider {
     private final Workbench workbench;
     private final NewDraftIntentCache intents;
     private final UiScheduler ui;
+    private WeakReference<LibraryTab> mounted = new WeakReference<>(null);
 
     public EditorTabProvider(EditorServices services, Workbench workbench,
                              NewDraftIntentCache intents, UiScheduler ui) {
@@ -41,11 +43,23 @@ public final class EditorTabProvider implements TabProvider {
             case PROJECTS -> new ProjectsTab(services, workbench, ui);
             case LIBRARY -> {
                 if (target.session() == null) throw new IllegalArgumentException("资料库需要项目会话");
-                yield new LibraryTab(services, workbench, ui, target);
+                var library = new LibraryTab(services, workbench, ui, target);
+                mounted = new WeakReference<>(library);
+                yield library;
             }
             case EDIT -> createEdit(target);
             default -> throw new IllegalArgumentException("不支持的视图");
         };
+    }
+
+    /** Only the library actually mounted by this project's workbench can host an import. */
+    void startImport(Location target, boolean images) {
+        LibraryTab library = mounted.get();
+        if (library == null || library.controller().closed() || !target.session().equals(library.location().session())) {
+            workbench.notifyUser("资产管理已关闭，请重新打开后再导入", java.util.Optional.empty());
+            return;
+        }
+        library.startImport(images);
     }
 
     private WorkspaceTab createEdit(Location target) {

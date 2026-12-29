@@ -48,6 +48,7 @@ import org.panelweft.api.Status;
 import org.panelweft.api.TaskManager;
 import org.panelweft.api.Unit;
 import org.panelweft.ui.*;
+import org.panelweft.editor.ui.EditTab;
 
 /** One window. Registration, tab lifecycle and UI callbacks belong to the FX thread. */
 final class FxWorkbench implements Workbench, AutoCloseable {
@@ -71,6 +72,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     private final Map<TabAction, MenuItem> actions = new EnumMap<>(TabAction.class);
     private final MenuItem closeTab = new MenuItem("关闭标签页");
     private Location pendingFocus;
+    private Runnable disposeModule = () -> {};
+    void onDispose(Runnable dispose) { disposeModule = dispose; }
     private boolean closed;
     private boolean leaving;
     private boolean exiting;
@@ -118,7 +121,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         });
         tasks = new LocalTaskManager(session, Platform::runLater, this::showJob);
         activity = new BottomPanel(job -> tasks.cancel(job.session(), job.job()), () -> panes.strip(false));
-        pending = new PendingPanel(runtime, this::hasEditor, () -> {
+        pending = new PendingPanel(runtime, this::hasEditor, location -> open(location).thenAccept(this::failedRoute), () -> {
             if (selected() instanceof OverviewTab home) home.refreshRecovery();
         });
         var brand = Ui.label("PanelWeft", "brand");
@@ -228,6 +231,20 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     private void toggleLeft() { panes.left(!panes.leftShown()); }
 
+    void showLibrary() {
+        if (panels != null) panels.show("library");
+    }
+
+    void newSetting() {
+        showLibrary();
+        Platform.runLater(() -> {
+            if (!closed && panes.leftShown() && panes.tools.lookup("#library-new") instanceof javafx.scene.control.MenuButton menu) {
+                menu.requestFocus();
+                menu.show();
+            }
+        });
+    }
+
     private void search() {
         var library = panels == null ? null : panels.library();
         if (library != null) library.search();
@@ -321,10 +338,14 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     private boolean hasEditor(PendingOperation operation) {
-        return tabs.getTabs().stream().map(tab -> page(tab).location())
-                .filter(l -> l.view() == View.EDIT || l.view() == View.PAGE).anyMatch(location ->
-                operation.submitted() != null && operation.submitted().draft().equals(location.draft())
-                || operation.asset() != null && operation.asset().equals(location.asset()));
+        return tabs.getTabs().stream().map(FxWorkbench::page).anyMatch(page -> {
+            var location = page.location();
+            if (page instanceof EditTab edit) return edit.ownsPending(operation);
+            if (page instanceof org.panelweft.editor.ui.LibraryTab library) return library.ownsPending(operation);
+            if (location.view() != View.EDIT && location.view() != View.PAGE) return false;
+            return operation.submitted() != null && operation.submitted().draft().equals(location.draft())
+                    || operation.asset() != null && operation.asset().equals(location.asset());
+        });
     }
 
     void refreshPending() {
@@ -600,11 +621,16 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         long ticket = ++route;
         if (target.session() == null || target.view() == View.PROJECTS || !registered(target.view())
                 || !session.get().equals(Optional.of(target.session()))) return open(target, graph, null);
-        return RouteChecks.check(runtime, target, revision).thenComposeAsync(code -> {
-            if (ticket != route || !current.getAsBoolean()) return failure(Code.STALE_QUERY, "已切换到另一请求");
-            if (code != null) return failure(code, Feedback.describe(code));
-            return open(target, graph, null);
-        }, Platform::runLater);
+        return RouteChecks.check(runtime, target, revision)
+                .thenCompose(code -> code == null ? EditorRoutes.resolve(runtime, target)
+                        : FxWorkbench.<EditorRoutes.Target>failure(code, Feedback.describe(code)))
+                .exceptionally(error -> Feedback.failed(Code.PERSISTENCE_ERROR))
+                .thenComposeAsync(resolved -> {
+                    if (ticket != route || closed || !current.getAsBoolean()) return failure(Code.STALE_QUERY, "已切换到另一请求");
+                    if (resolved.status() != Status.OK) return failure(resolved.problem().code(), "无法定位该版本");
+                    var request = resolved.value();
+                    return open(request.location(), graph, null, request.historical());
+                }, Platform::runLater);
     }
 
     void plan(List<org.panelweft.api.Issue> scope) {
@@ -630,6 +656,11 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     private CompletionStage<Result<Unit>> open(Location target, boolean graph, org.panelweft.api.Issue issue) {
+        return open(target, graph, issue, false);
+    }
+
+    private CompletionStage<Result<Unit>> open(Location target, boolean graph, org.panelweft.api.Issue issue,
+                                                boolean historical) {
         if (leaving) return failure(Code.STATE_CONFLICT, "正在切换项目");
         if (closed || (target.session() != null && !session.get().equals(Optional.of(target.session())))) {
             return failure(Code.SESSION_INVALID, "项目会话已失效");
@@ -656,7 +687,9 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         for (var tab : tabs.getTabs()) {
             var existing = page(tab);
             if (graph != (existing instanceof GraphTab)) continue;
-            if (ViewRegistry.sameTab(existing.location(), target)) {
+            if (existing instanceof EditTab edit
+                    ? EditorRoutes.matches(edit, new EditorRoutes.Target(target, historical))
+                    : ViewRegistry.sameTab(existing.location(), target)) {
                 if (existing instanceof GraphTab diagram) diagram.focus(issue);
                 if (tab == tabs.getSelectionModel().getSelectedItem()) {
                     activate(existing, target);
@@ -681,7 +714,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 case SETTINGS -> "工作台设置";
                 case IMPACT -> target.exact() == null ? "影响清单" : "复核记录";
                 case TRACE -> graph ? "依赖图" : "依赖追溯";
-                case LIBRARY -> "资产";
+                case LIBRARY -> "资产管理";
                 case EDIT -> "编辑";
                 case HISTORY -> "版本历史";
                 case COMPARE -> "版本比较";
@@ -710,13 +743,43 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 event.consume();
                 requestClose(tab);
             });
-            tabs.getTabs().add(tab);
-            tabs.getSelectionModel().select(tab);
+            pendingFocus = target;
+            try {
+                tabs.getTabs().add(tab);
+                tabs.getSelectionModel().select(tab);
+            } finally {
+                pendingFocus = null;
+            }
+            if (created instanceof EditTab edit) {
+                edit.otherWriter(ref -> tabs.getTabs().stream().map(FxWorkbench::page)
+                        .anyMatch(other -> other != edit && other instanceof EditTab writer
+                                && EditorRoutes.writes(writer, ref)));
+                edit.onChanged(() -> editorUpdated(tab, edit));
+                editorUpdated(tab, edit);
+            } else if (created instanceof org.panelweft.editor.ui.LibraryTab library) {
+                library.onChanged(() -> {
+                    if (!live(tab)) return;
+                    pending.editorChanged();
+                    updateDirty();
+                });
+            }
             return success(Unit.DONE);
         } catch (RuntimeException error) {
             if (created != null) created.close();
             status.setText("视图加载失败");
             return failure(Code.INTERNAL, status.getText());
+        }
+    }
+
+    private void editorUpdated(Tab tab, EditTab edit) {
+        if (!live(tab)) return;
+        pending.editorChanged();
+        var name = edit.displayTitle();
+        if (!name.equals(tab.getText())) title(edit, name);
+        updateDirty();
+        if (selected() == edit) {
+            updateCommands();
+            contextChanged(edit);
         }
     }
 
@@ -747,16 +810,41 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         return !closed && tabs.getTabs().contains(tab) && (owner == null || session.get().filter(owner::equals).isPresent());
     }
 
-    private CompletionStage<Boolean> ready(List<Tab> selected) {
-        var pages = selected.stream().map(FxWorkbench::page).toList();
-        var checks = new LeaveChecks(Platform::runLater,
+    private CompletionStage<LeaveChecks.EditorChoice> askEditor(EditTab page) {
+        var dialog = Ui.confirmation(root.getScene().getWindow(), "关闭前处理修改",
+                "「" + page.displayTitle() + "」有未保存的修改。暂存后可在项目概览恢复草稿。");
+        var save = new ButtonType("保存");
+        var keep = new ButtonType("暂存草稿");
+        var discard = new ButtonType("放弃修改");
+        var cancel = new ButtonType("取消", javafx.scene.control.ButtonBar.ButtonData.CANCEL_CLOSE);
+        var pane = dialog.getDialogPane();
+        pane.getButtonTypes().setAll(save, keep, discard, cancel);
+        pane.lookupButton(save).setDisable(!page.enabled().contains(TabAction.SAVE));
+        pane.lookupButton(save).getStyleClass().add("primary");
+        pane.setPrefWidth(520);
+        var answer = new CompletableFuture<LeaveChecks.EditorChoice>();
+        dialog.setOnHidden(event -> {
+            var chosen = dialog.getResult();
+            answer.complete(chosen == save ? LeaveChecks.EditorChoice.SAVE
+                    : chosen == keep ? LeaveChecks.EditorChoice.KEEP
+                    : chosen == discard ? LeaveChecks.EditorChoice.DISCARD : LeaveChecks.EditorChoice.CANCEL);
+        });
+        dialog.show();
+        return answer;
+    }
+
+    private LeaveChecks checks(List<Tab> selected) {
+        return new LeaveChecks(Platform::runLater,
                 () -> !closed && selected.stream().allMatch(this::live),
                 target -> {
                     var tab = selected.stream().filter(item -> page(item) == target).findFirst().orElseThrow();
                     String owner = project.getText().isBlank() ? "" : "项目「" + project.getText() + "」中";
                     return confirm("放弃编辑", "确定放弃" + owner + "标签页「" + tab.getText() + "」尚未保存的修改？");
-                });
-        return checks.prepare(pages);
+                }, this::askEditor);
+    }
+
+    private CompletionStage<Boolean> ready(List<Tab> selected) {
+        return checks(selected).prepare(selected.stream().map(FxWorkbench::page).toList());
     }
 
     private void remove(Tab tab) {
@@ -804,17 +892,19 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         updateCommands();
         var selected = tabs.getTabs().stream()
                 .filter(tab -> exiting || expected.equals(page(tab).location().session())).toList();
+        var checks = checks(selected);
         // Don't discard input when an already-running task or an unknown write prevents leaving.
         // Check again after the pages have had an opportunity to save.
         return runtime.projects().pending(Optional.of(expected)).thenComposeAsync(pending ->
                 LeaveChecks.settled(pending) && tasks.idle() && session.get().equals(Optional.of(expected))
-                        ? ready(selected) : CompletableFuture.completedFuture(false), Platform::runLater)
+                        ? checks.prepare(selected.stream().map(FxWorkbench::page).toList())
+                        : CompletableFuture.completedFuture(false), Platform::runLater)
                 .thenCompose(allowed -> {
             if (!allowed) return CompletableFuture.completedFuture(false);
             return runtime.projects().pending(Optional.of(expected)).thenApply(LeaveChecks::settled);
         }).handleAsync((allowed, error) -> {
             if (error != null || !allowed || !session.get().equals(Optional.of(expected)) || closed
-                    || selected.stream().anyMatch(tab -> !live(tab) || page(tab).dirty()) || !tasks.pauseIfIdle()) {
+                    || selected.stream().anyMatch(tab -> !live(tab) || !checks.ready(page(tab))) || !tasks.pauseIfIdle()) {
                 leaving = false;
                 updateCommands();
                 return Feedback.<Unit>failed(Code.STATE_CONFLICT);
@@ -875,6 +965,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             page(tab).close();
         });
         tabs.getTabs().clear();
+        disposeModule.run();
         thumbnails.close();
         themes.close();
     }

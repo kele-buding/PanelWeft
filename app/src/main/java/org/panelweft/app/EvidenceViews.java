@@ -3,6 +3,9 @@ package org.panelweft.app;
 import java.util.*;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
+import org.panelweft.editor.app.AssetEditorModule;
+import org.panelweft.editor.ui.contribution.LibraryNavigation;
+import org.panelweft.editor.ui.contribution.ProjectToolPaneProvider;
 
 final class EvidenceViews implements TabProvider, NavigationContribution {
     private final ProjectRuntime runtime;
@@ -10,11 +13,36 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
 
     static void install(ProjectRuntime runtime, FxWorkbench host) {
         var evidence = new EvidenceViews(runtime, host);
-        host.register(evidence.navigation(), evidence.panels(), List.of(new StartViews(runtime, host), evidence));
+        var module = new AssetEditorModule(runtime.editorServices(host.tasks()), host);
+        try {
+            var bundle = module.contributions();
+            var library = bundle.navigation().stream().filter(n -> LibraryNavigation.KEY.equals(n.key()))
+                    .findFirst().orElseThrow();
+            var panels = new ArrayList<>(evidence.panels());
+            bundle.toolPanes().stream().filter(p -> !ProjectToolPaneProvider.KEY.equals(p.key())).forEach(panels::add);
+            var tabs = new ArrayList<TabProvider>(List.of(new StartViews(runtime, host), evidence));
+            for (var provider : bundle.tabs()) tabs.add(withoutProjects(provider));
+            host.register(evidence.navigation(library), panels, tabs);
+            host.onDispose(module::dispose);
+        } catch (RuntimeException failure) {
+            module.dispose();
+            throw failure;
+        }
+    }
+
+    private static TabProvider withoutProjects(TabProvider provider) {
+        var views = EnumSet.noneOf(View.class);
+        views.addAll(provider.views());
+        views.remove(View.PROJECTS);
+        return restrict(provider, Set.copyOf(views));
     }
 
     List<NavigationContribution> navigation() {
-        return List.of(new ProjectEntry("asset-editor.library", "资产库", View.LIBRARY),
+        return navigation(new LibraryNavigation());
+    }
+
+    private List<NavigationContribution> navigation(NavigationContribution library) {
+        return List.of(library,
                 new ProjectEntry("app.graph", "依赖关系", View.TRACE), this,
                 new ProjectEntry("app.plan", "更新计划", View.PLAN),
                 new ProjectEntry("generation.tasks", "AI 生成", View.TASK),
@@ -31,16 +59,15 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
                 evidence, new ProjectEntry("app.plan", "更新计划", View.PLAN),
                 tasks, pages, settings);
         var panes = new ArrayList<>(tools);
+        panes.removeIf(tool -> ProjectToolPaneProvider.KEY.equals(tool.key()));
         panes.addAll(0, evidence.panels());
         var tabs = new ArrayList<TabProvider>();
         var start = new StartViews(runtime, host);
         tabs.add(evidence);
         tabs.add(restrict(start, Set.of(View.PROJECTS)));
         for (var provider : providers) {
-            var views = EnumSet.noneOf(View.class);
-            views.addAll(provider.views());
-            views.remove(View.PROJECTS);
-            if (!views.isEmpty()) tabs.add(restrict(provider, Set.copyOf(views)));
+            var filtered = withoutProjects(provider);
+            if (!filtered.views().isEmpty()) tabs.add(filtered);
         }
         requireAllViews(tabs);
         host.register(navigation, panes, tabs);

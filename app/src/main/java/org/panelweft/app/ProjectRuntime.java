@@ -132,6 +132,11 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         this.refresh = refresh;
     }
 
+    org.panelweft.editor.app.EditorServices editorServices(TaskManager tasks) {
+        return new org.panelweft.editor.app.EditorServices(projects(), queries(), commands(), structures(),
+                drafts(), resources(), dependencies(), plans(), tasks, events());
+    }
+
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
     org.panelweft.core.GraphQuery graph() { return new org.panelweft.core.GraphQuery(writes); }

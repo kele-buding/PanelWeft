@@ -20,6 +20,8 @@ final class HistoryTab extends VersionTab {
     private final Button more = flat("加载更多", Icon.MORE, this::more);
     private final Button switchTo = flat("切为当前", Icon.CHECK, () -> pointer(false));
     private final Button restore = flat("恢复另存", Icon.UNDO, () -> pointer(true));
+    private final Button openVersion = flat("打开所选版本", Icon.FILE, () -> open(
+            this.detail != null && !EditorRoutes.editable(this.detail.kind()) ? View.LIBRARY : View.EDIT, this.selected));
     private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, this.selected));
     private final Button compare = flat("对照", Icon.LEFT, this::compare);
     private final ComboBox<VersionInfo> left = picker("左侧版本");
@@ -74,7 +76,7 @@ final class HistoryTab extends VersionTab {
         tools.disableProperty().bind(root.centerProperty().isNotEqualTo(main)
                 .and(root.centerProperty().isNotEqualTo(journal)).or(deliveryBusyProperty()));
         compact(720, compare, more);
-        compact(590, switchTo, restore, trace);
+        compact(720, openVersion, switchTo, restore, trace);
         root.setTop(new VBox(top, tools));
 
         versions.setId("history-versions");
@@ -122,7 +124,7 @@ final class HistoryTab extends VersionTab {
         var snapshot = line(preview, fields);
         HBox.setHgrow(fields, Priority.ALWAYS);
         VBox.setVgrow(snapshot, Priority.ALWAYS);
-        var controls = line(title, Ui.spacer(), trace, switchTo, restore);
+        var controls = line(title, Ui.spacer(), openVersion, trace, switchTo, restore);
         controls.getStyleClass().add("evidence-detail-bar");
         var split = new SplitPane(versions, new VBox(controls, snapshot));
         split.setOrientation(Orientation.VERTICAL);
@@ -281,6 +283,11 @@ final class HistoryTab extends VersionTab {
         toggle.setDisable(busy || (formal.isSelected() && detail == null));
         compare.setDisable(busy || left.getValue() == null || right.getValue() == null || Objects.equals(first, second));
         trace.setDisable(detail == null);
+        boolean opens = detail != null && (EditorRoutes.editable(detail.kind())
+                || detail.kind() == Kind.IMAGE || detail.kind() == Kind.FRAME);
+        openVersion.setVisible(opens && host.registered(View.EDIT));
+        openVersion.setManaged(openVersion.isVisible());
+        openVersion.setDisable(busy || !opens || !detail.info().ability().readable());
         boolean locked = busy || detail == null || selected.equals(summary.current()) || !detail.info().ability().readable();
         switchTo.setDisable(locked);
         restore.setDisable(locked);

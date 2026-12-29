@@ -45,8 +45,9 @@ final class PlanTab extends EvidenceTab {
         super(runtime, host, target);
         id = target.plan();
         notices = runtime.events().subscribe(Optional.of(session), Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED,
-                Topic.CURRENT_CHANGED, Topic.LINKS_CHANGED, Topic.ISSUES_CHANGED), event -> Platform.runLater(() -> {
-            if (visible && alive() && !dirty()) refresh();
+                Topic.CURRENT_CHANGED, Topic.VERSION_CREATED, Topic.ASSET_STATE_CHANGED,
+                Topic.LINKS_CHANGED, Topic.ISSUES_CHANGED, Topic.ORDER_CHANGED), event -> Platform.runLater(() -> {
+            if (visible && alive() && !deliveryBusy()) refresh();
         }));
         heading.setMinWidth(0);
         for (var table : List.of(plans, steps)) {

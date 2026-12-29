@@ -28,9 +28,10 @@ final class ImpactTab extends EvidenceTab {
     private final Button submit = Ui.button("确认本项", Icon.CHECK, this::decide);
     private final Button recheck = flat("重新核实", Icon.REFRESH, this::recheck);
     private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, selected().output()));
-    private final Button source = flat("引用版本", Icon.FILE, () -> open(View.TRACE, selected().actual()));
+    private final Button source = flat("打开引用版本", Icon.BOOK, () -> open(View.EDIT, selected().actual()));
     private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
-    private final HBox controls = line(trace, source, highlight, nextPath, recheck);
+    private final Button openAsset = flat("打开成稿", Icon.FILE, () -> open(View.EDIT, selected().output()));
+    private final HBox controls = line(openAsset, trace, source, highlight, nextPath, recheck);
     private final HBox choices = line(decision, reason, submit);
     private record Form(long revision, int choice, String reason) {}
     private final Map<UUID, Form> forms = new HashMap<>();
@@ -159,7 +160,7 @@ final class ImpactTab extends EvidenceTab {
         choices.getStyleClass().add("issue-review");
         controls.setSpacing(4);
         controls.setMinWidth(Region.USE_PREF_SIZE);
-        compact(950, trace, source, nextPath);
+        compact(1050, openAsset, trace, source, nextPath);
         compact(710, recheck, highlight);
         Ui.describe(submit, "确认本项");
         compact(410, submit);
@@ -308,11 +309,11 @@ final class ImpactTab extends EvidenceTab {
                 }
                 menu.show(inspect, Side.BOTTOM, 0, 0);
             });
-            row.getChildren().addAll(inspect, Icon.ARROW.node(), assetLink(edges.getLast().link().input()));
+            row.getChildren().addAll(inspect, text("间接引用", "muted"), assetLink(edges.getLast().link().input()));
         } else {
             for (var edge : edges) {
                 var position = text(EvidenceViews.position(edge.link().position()), "edge-position");
-                row.getChildren().addAll(position, Icon.ARROW.node(14), assetLink(edge.link().input()));
+                row.getChildren().addAll(position, text("引用", "muted"), assetLink(edge.link().input()));
             }
         }
         return row;

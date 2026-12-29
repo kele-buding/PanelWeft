@@ -259,9 +259,10 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     }
 
     private void loadSummaryCount(AssetId assetId) {
+        Ref expected = state.base();
         EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), assetId))
                 .whenComplete((summary, error) -> ui.run(() -> {
-                    if (!live()) return;
+                    if (!live() || !Objects.equals(expected, state.base())) return;
                     if (summary != null && summary.status() == Status.OK) {
                         state.versionCount(summary.value().versionCount());
                         state.currentVersionNumber(summary.value().currentVersionNumber());
@@ -285,9 +286,14 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         state.baseChanged(false);
         state.pendingProblem(null);
         state.saveStatus(SaveStatus.CLEAN);
+        applyLinks(detail.effective());
+        invalidateRebase();
+    }
+
+    private void applyLinks(List<Link> links) {
         state.references().clear();
         state.preservedLinks().clear();
-        for (Link link : detail.effective()) {
+        for (Link link : links) {
             if (link.use() == Use.REFERENCE_IMAGE) {
                 // Keep the complete original Link (position, note, source fields) for unchanged slots.
                 state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0, link));
@@ -295,7 +301,6 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
                 state.preservedLinks().add(link);
             }
         }
-        invalidateRebase();
     }
 
     private void loadDraft() {
@@ -347,15 +352,7 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         state.changeNote(edit.changeNote() == null ? "" : edit.changeNote());
         state.assetId(edit.base() == null ? null : edit.base().asset());
         state.sequence(draft.head().sequence());
-        state.references().clear();
-        state.preservedLinks().clear();
-        for (Link link : edit.inputs()) {
-            if (link.use() == Use.REFERENCE_IMAGE) {
-                state.references().add(new ReferenceSlot(link.position(), link.input(), "", 0, link));
-            } else {
-                state.preservedLinks().add(link);
-            }
-        }
+        applyLinks(edit.inputs());
         invalidateRebase();
     }
 
@@ -549,6 +546,11 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
             state.description(value.content() instanceof TextContent text ? text.text() : "");
             state.sourceNote(value.info().sourceNote() == null ? "" : value.info().sourceNote());
             state.changeNote("");
+            // Retire removals only after the matching save. A newer edit still owns its own slots.
+            state.references().removeIf(ReferenceSlot::removalPending);
+            if (recoveryDisplay || state.references().isEmpty() && state.preservedLinks().isEmpty()) {
+                applyLinks(value.effective());
+            }
         }
         // With newer local input (sequence > submitted) all local fields are preserved, including
         // a temporarily empty name; only the formal identity/base/linkRevision below are updated.
@@ -786,6 +788,11 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
 
     /** Re-reads the official current version only when there is no local dirty input. */
     public CompletionStage<Result<Detail>> refreshFromCurrent() {
+        return refreshFromCurrent(ref -> false);
+    }
+
+    /** A separate restored draft may have acquired the new writable version in this window. */
+    public CompletionStage<Result<Detail>> refreshFromCurrent(java.util.function.Predicate<Ref> ownedElsewhere) {
         if (!live() || state.readOnly() || dirty() || state.assetId() == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前有未保存输入"));
         }
@@ -798,7 +805,14 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
                 .whenComplete((detail, error) -> ui.run(() -> {
                     if (!live() || !loadToken.accepts(token) || dirty() || state.readOnly()
                             || detail == null || detail.status() != Status.OK) return;
-                    applyDetail(detail.value(), false);
+                    Ref current = detail.value().info().ref();
+                    if (state.base() != null && !state.base().equals(current) && ownedElsewhere.test(current)) {
+                        // Keep this clean page on its old base. The saving tab retains all newer input.
+                        state.readOnly(true);
+                        state.currentVersionNumber(detail.value().info().currentVersionNumber());
+                    } else {
+                        applyDetail(detail.value(), false);
+                    }
                     loadSummaryCount(assetId);
                     changed();
                 }));
@@ -884,7 +898,14 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         if (!isUntouchedPlaceholder()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有未编辑的占位稿"));
         }
-        return drafts.discardPlaceholder();
+        return drafts.discardPlaceholder().thenApply(result -> {
+            if (!live()) return EditorResults.failed(Code.SESSION_INVALID);
+            if (result.status() != Status.OK) return result;
+            // A new edit during the sequence-0 discard owns a later mark and must keep the tab open.
+            if (!isUntouchedPlaceholder()) return EditorResults.failed(Code.STATE_CONFLICT);
+            placeholderDraft = false;
+            return result;
+        });
     }
 
     @Override

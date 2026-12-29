@@ -36,7 +36,7 @@ public final class PanelWeftApplication extends Application {
         desktop.start();
         if (smoke) smoke(window).whenCompleteAsync((ignored, error) -> {
             failure = error;
-            if (error == null) System.out.println("PanelWeft smoke passed (launcher, overview, routing, SQLite and disposal)");
+            if (error == null) System.out.println("PanelWeft smoke passed (launcher, overview, asset library, routing, SQLite and disposal)");
             desktop.quit();
         }, Platform::runLater);
     }
@@ -62,6 +62,9 @@ public final class PanelWeftApplication extends Application {
             requireSuccess(opened);
             var window = desktop.windows().getFirst();
             var host = window.host();
+            if (!host.registered(View.EDIT) || !host.registered(View.LIBRARY)) {
+                throw new IllegalStateException("资产编辑器未完成注册");
+            }
             var tabs = host.tabs();
             if (launcher.isShowing() || tabs.getTabs().size() != 1
                     || !(tabs.getTabs().getFirst().getUserData() instanceof OverviewTab)) {
@@ -86,6 +89,11 @@ public final class PanelWeftApplication extends Application {
             }).thenCompose(result -> {
                 requireSuccess(result);
                 if (tabs.getSelectionModel().getSelectedItem() != first) throw new IllegalStateException("概览未复用");
+                return host.open(EvidenceViews.at(View.LIBRARY, session, null));
+            }).thenCompose(result -> {
+                requireSuccess(result);
+                if (!(tabs.getSelectionModel().getSelectedItem().getUserData()
+                        instanceof org.panelweft.editor.ui.LibraryTab)) throw new IllegalStateException("资产管理未就绪");
                 return desktop.requestClose(window);
             }).thenAccept(closed -> {
                 if (!closed || !launcher.isShowing() || !tabs.getTabs().isEmpty() || !desktop.windows().isEmpty()

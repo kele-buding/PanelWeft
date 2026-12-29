@@ -11,7 +11,6 @@ import javafx.scene.control.TextField;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
-import org.panelweft.api.Change;
 import org.panelweft.api.Code;
 import org.panelweft.api.Result;
 import org.panelweft.api.Status;
@@ -72,7 +71,8 @@ public final class NovelEditorPane extends VBox {
         nameField.setPromptText("原文名称");
         chapterTitleField.setPromptText("章节标题");
         bodyArea.setWrapText(true);
-        bodyArea.setPrefRowCount(12);
+        bodyArea.setPrefRowCount(10);
+        bodyArea.setAccessibleText("章节正文");
         HBox.setHgrow(nameField, Priority.ALWAYS);
         message.setWrapText(true);
         conflict.setWrapText(true);
@@ -92,6 +92,11 @@ public final class NovelEditorPane extends VBox {
             if (selected != null) controller.editBody(selected.local(), n);
         });
         chapterList.setPrefHeight(190);
+        chapterList.setAccessibleText("章节列表");
+        chapterList.setMinWidth(126);
+        chapterList.setPrefWidth(190);
+        VBox.setVgrow(chapterList, Priority.ALWAYS);
+        VBox.setVgrow(bodyArea, Priority.ALWAYS);
         chapterList.setPlaceholder(Ui.label("尚无章节", "muted"));
         chapterList.setCellFactory(ignored -> new ListCell<>() {
             @Override protected void updateItem(ChapterDraft item, boolean empty) {
@@ -100,12 +105,14 @@ public final class NovelEditorPane extends VBox {
                 int index = getIndex() + 1;
                 String titleText = item.title().isBlank() ? "（空标题）" : item.title();
                 var name = Ui.label(index + " " + titleText, "project-name");
-                String bases = item.isNew() ? "新建 · B=null"
-                        : "M " + EditorText.shortId(item.baseM() == null ? null : item.baseM().version().value())
-                        + " / B " + EditorText.shortId(item.baseB() == null ? null : item.baseB().version().value())
-                        + " / C " + EditorText.shortId(item.currentC() == null ? null : item.currentC().version().value());
-                var meta = Ui.label(bases + (item.title().isBlank() ? " · 标题不能为空" : ""), "muted");
-                setGraphic(new VBox(2, name, meta));
+                var box = new VBox(2, name);
+                box.prefWidthProperty().bind(chapterList.widthProperty().subtract(28));
+                if (item.title().isBlank()) box.getChildren().add(Ui.label("标题不能为空", "error"));
+                else if (item.isNew()) box.getChildren().add(Ui.label("新增章节", "muted"));
+                else if (item.currentC() != null && !item.currentC().equals(item.baseM())) {
+                    box.getChildren().add(Ui.label("章节已有其他当前版", "warning"));
+                }
+                setGraphic(box);
                 setText(null);
             }
         });
@@ -115,18 +122,20 @@ public final class NovelEditorPane extends VBox {
                 refresh();
             }
         });
-        var actions = Ui.toolbar(addChapter, moveUp, moveDown, cancelReorder, removeChapter);
-        var saveActions = Ui.toolbar(save, confirmDuplicate, rebase, cancelCheck, verify, retryAck);
-        var nameRow = Ui.row(8, Ui.label("原文名称*", "section"), nameField);
-        var notes = new VBox(4, Ui.row(8, Ui.label("来源备注", "muted"), sourceNoteField),
-                Ui.row(8, Ui.label("变更说明", "muted"), changeNoteField));
-        var chapterEditor = new VBox(4, Ui.label("选中章标题*", "section"), chapterTitleField,
-                Ui.label("正文（纯文本，保留换行）", "section"), bodyArea);
-        var lists = new HBox(12, new VBox(4, Ui.label("章节列表（顺序即保存顺序）", "section"), chapterList, actions),
-                chapterEditor);
+        var actions = EditorLayout.actions(addChapter, moveUp, moveDown, cancelReorder, removeChapter);
+        actions.visibleProperty().bind(addChapter.disabledProperty().not());
+        actions.managedProperty().bind(actions.visibleProperty());
+        var saveActions = EditorLayout.actions(confirmDuplicate, rebase, cancelCheck, verify, retryAck);
+        saveActions.visibleProperty().bind(confirmDuplicate.visibleProperty().or(rebase.visibleProperty())
+                .or(cancelCheck.visibleProperty()).or(verify.visibleProperty()).or(retryAck.visibleProperty()));
+        saveActions.managedProperty().bind(saveActions.visibleProperty());
+        var chapterEditor = new VBox(6, EditorLayout.field("章节标题", chapterTitleField), bodyArea);
+        var lists = new HBox(12, new VBox(6, Ui.label("章节列表", "section"), chapterList), chapterEditor);
         HBox.setHgrow(chapterEditor, Priority.ALWAYS);
-        HBox.setHgrow(lists.getChildren().get(0), Priority.SOMETIMES);
-        getChildren().addAll(title, status, nameRow, notes, lists, saveActions, conflict, message);
+        VBox.setVgrow(lists, Priority.ALWAYS);
+        getChildren().addAll(Ui.row(8, title, Ui.spacer(), save), EditorLayout.wrap(status),
+                conflict, EditorLayout.wrap(message), saveActions, EditorLayout.field("原文名称", nameField),
+                actions, lists, EditorLayout.notes(sourceNoteField, changeNoteField));
         refresh();
     }
 
@@ -162,7 +171,7 @@ public final class NovelEditorPane extends VBox {
         ChapterDraft chapter = controller.state().chapters().get(index);
         long sequence = controller.sequence();
         workbench.confirm("移除章节", "从当前编排移除「" + (chapter.title().isBlank() ? "空标题" : chapter.title())
-                + "」？章资产、当前指针和历史保留，旧引用不受影响。")
+                + "」？已保存的章节和历史版本将保留。")
                 .whenComplete((answer, error) -> controller.onUi(() -> {
                     if (error != null || answer == null || answer.status() != Status.OK) {
                         workbench.notifyUser("确认失败，已保留章节", Optional.empty());
@@ -202,8 +211,7 @@ public final class NovelEditorPane extends VBox {
         refreshing = true;
         try {
             NovelEditState state = controller.state();
-            title.setText("原文 · " + (state.assetId() == null ? "新建" : EditorText.shortId(state.assetId().value()))
-                    + (state.versionNumber() > 0 ? " · v" + state.versionNumber() + " / 共 " + state.versionCount() + " 版" : ""));
+            title.setText("整书编辑" + (state.versionNumber() > 0 ? " · V" + state.versionNumber() : ""));
             if (!nameField.getText().equals(state.name())) nameField.setText(state.name());
             if (!sourceNoteField.getText().equals(state.sourceNote())) sourceNoteField.setText(state.sourceNote());
             if (!changeNoteField.getText().equals(state.changeNote())) changeNoteField.setText(state.changeNote());
@@ -211,7 +219,7 @@ public final class NovelEditorPane extends VBox {
             nameField.setEditable(editable);
             sourceNoteField.setEditable(editable);
             changeNoteField.setEditable(editable);
-            chapterList.getItems().setAll(state.chapters());
+            if (!chapterList.getItems().equals(state.chapters())) chapterList.getItems().setAll(state.chapters());
             ChapterDraft selected = state.selectedChapter();
             if (selected != null) chapterList.getSelectionModel().select(selected);
             boolean hasSelection = selected != null;
@@ -239,6 +247,8 @@ public final class NovelEditorPane extends VBox {
             conflict.setText(conflictText(check));
             conflict.setVisible(!conflictText(check).isEmpty());
             save.setDisable(!controller.canSave());
+            save.setVisible(editable);
+            save.setManaged(editable);
             confirmDuplicate.setVisible(check != null && check.problem().code() == Code.DUPLICATE_NAME);
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             boolean versionConflict = check != null && (check.problem().code() == Code.VERSION_CONFLICT
@@ -263,23 +273,20 @@ public final class NovelEditorPane extends VBox {
             return "加载失败：" + EditorText.describe(controller.loadProblem());
         }
         if (controller.hasPendingUnknown()) return "保存结果待核对：请点击「核对原操作」，不要重复提交";
-        if (state.readOnly()) return "历史版本只读显示（非当前原文版本）";
+        if (state.readOnly()) return "历史版本 · 只读 · 当前 V" + state.currentVersionNumber();
         SaveStatus s = state.saveStatus();
         if (s == SaveStatus.SAVING) return "保存中…";
         if (s == SaveStatus.CHECK) return "需要核对（见下方说明）";
         if (s == SaveStatus.FAILED) return "保存失败：" + EditorText.describe(state.pendingProblem());
         if (s == SaveStatus.AWAITING_VERIFY) return "保存结果待核对";
-        if (controller.dirty()) return "未保存（草稿序号 " + controller.sequence() + "）";
-        if (state.versionNumber() > 0) {
-            return "已保存 v" + state.versionNumber() + "（当前 v" + state.currentVersionNumber()
-                    + " / 共 " + state.versionCount() + " 版）";
-        }
+        if (controller.dirty()) return EditorLayout.draftStatus(controller.drafts());
+        if (state.versionNumber() > 0) return "已保存 · 共 " + state.versionCount() + " 版";
         return "尚未保存";
     }
 
     private String messageText(NovelEditState state) {
         if (controller.saves().hasPendingAck()) return "结果已应用，确认交付失败，请重试确认。";
-        if (state.baseChanged()) return "整书基准已落后于现行组合：保存前请对照当前版本并明确重定基准，不自动跟随。";
+        if (state.baseChanged() && !state.readOnly()) return "当前版本已变更，草稿保留原版本。请在保存前核对。";
         if (state.unchanged()) return "与原稿一致，未新增版本。";
         return "";
     }
@@ -291,15 +298,7 @@ public final class NovelEditorPane extends VBox {
                     + " 项。确认后新建独立原文/章版；取消可继续修改。";
         }
         if (check.problem().code() == Code.VERSION_CONFLICT || check.problem().code() == Code.STRUCTURE_CONFLICT) {
-            var text = new StringBuilder("保存未完成：");
-            for (Change change : check.problem().differences()) {
-                text.append(EditorText.shortId(change.seen().asset().value())).append(" @ ")
-                        .append(EditorText.shortId(change.seen().version().value())).append(" → ")
-                        .append(EditorText.shortId(change.current().asset().value())).append(" @ ")
-                        .append(EditorText.shortId(change.current().version().value())).append("  ");
-            }
-            text.append("\n本地完整章序与正文已保留。可明确重定基准后继续，或取消/重新载入对照。");
-            return text.toString();
+            return "当前原文或章节已有变更，本地章序与正文已保留。请核对后再继续保存。";
         }
         return EditorText.describe(check.problem());
     }

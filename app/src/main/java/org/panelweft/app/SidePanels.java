@@ -123,7 +123,7 @@ final class SidePanels implements AutoCloseable {
                 body.getChildren().add(content);
             }
             if (item.link()) {
-                var link = Ui.button("打开" + item.title(), item.icon(), () -> open.accept(item.destination()));
+                var link = Ui.button(item.destination().view() == View.LIBRARY ? "资产管理" : "打开" + item.title(), item.icon(), () -> open.accept(item.destination()));
                 link.getStyleClass().add("side-row");
                 link.setMaxWidth(Double.MAX_VALUE);
                 body.getChildren().add(link);

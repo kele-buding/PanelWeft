@@ -180,7 +180,7 @@ final class OverviewTab implements WorkspaceTab {
             var asset = save.caption();
             String version = "V" + asset.number() + (!asset.current() ? "  历史版" : !asset.active() ? "  已停用" : "");
             var entry = item(Icon.kind(asset.kind()), asset.name(), version,
-                    () -> open(EvidenceViews.at(View.HISTORY, session, asset.ref())));
+                    () -> open(EvidenceViews.at(host.registered(View.EDIT) ? View.EDIT : View.HISTORY, session, asset.ref())));
             var when = Ui.label(DATE.format(save.at()), "muted");
             when.setMinWidth(Region.USE_PREF_SIZE);
             when.visibleProperty().bind(list.widthProperty().greaterThan(335));
@@ -230,23 +230,15 @@ final class OverviewTab implements WorkspaceTab {
         tips.setMaxWidth(560);
         var create = Ui.button("体验示例项目", Icon.BOOK, host::openSample);
         create.setId("overview-sample");
-        create.getStyleClass().add("primary");
         var example = Ui.label("通过《潮汐邮局》了解资产依赖与版本管理", "muted");
         example.setWrapText(true);
-        tips.getChildren().addAll(unavailable(Icon.FILE, "导入小说原文"),
-                unavailable(Icon.CHARACTER, "创建角色、场景或道具"),
-                unavailable(Icon.IMAGE, "导入已有素材"), new Separator(), example, create);
+        var library = Ui.button("新建设定", Icon.PLUS, host::newSetting);
+        var imports = Ui.button("导入原文或图片", Icon.FOLDER, () -> open(EvidenceViews.at(View.LIBRARY, session, null)));
+        imports.setDisable(!host.registered(View.LIBRARY));
+        library.setDisable(!host.registered(View.EDIT));
+        library.getStyleClass().add("primary");
+        tips.getChildren().addAll(new FlowPane(8, 8, library, imports), new Separator(), example, create);
         return tips;
-    }
-
-    private static Node unavailable(Icon icon, String action) {
-        var label = new Label(action, icon.node());
-        label.setWrapText(true);
-        var status = Ui.label("暂未接入", "muted");
-        status.setMinWidth(Region.USE_PREF_SIZE);
-        var row = Ui.row(6, label, Ui.spacer(), status);
-        row.getStyleClass().add("overview-unavailable");
-        return row;
     }
 
     private Node attention(Snapshot snapshot) {
@@ -379,7 +371,7 @@ final class OverviewTab implements WorkspaceTab {
             button.prefHeightProperty().bind(row.prefHeightProperty());
             button.setMaxHeight(Region.USE_PREF_SIZE);
             Ui.describe(button, "查看「" + asset.name() + "」第 " + asset.number() + " 版");
-            button.setOnAction(e -> open(EvidenceViews.at(View.HISTORY, session, asset.ref())));
+            button.setOnAction(e -> open(EvidenceViews.at(host.registered(View.EDIT) ? View.EDIT : View.HISTORY, session, asset.ref())));
             row.getChildren().add(button);
             previews.put(image, asset.ref());
             if (visible) image.show(session, asset.ref());
@@ -409,8 +401,8 @@ final class OverviewTab implements WorkspaceTab {
         resume.invalidate();
         recovery.start(q -> runtime.pending(Optional.of(session)), operations -> {
             pending.getChildren().clear();
-            drafts.getChildren().clear();
             if (!operations.isEmpty()) {
+                drafts.getChildren().clear();
                 pending.getChildren().add(item(Icon.REFRESH, "待核对操作", operations.size() + " 项", host::checkPending));
                 drafts.getChildren().add(Ui.label("请先核对操作，再检查可恢复的草稿。", "muted"));
             } else loadDrafts(null);
@@ -435,10 +427,10 @@ final class OverviewTab implements WorkspaceTab {
             }
             for (var head : batch.items()) {
                 View view = head.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-                boolean available = host.registered(view);
+                boolean available = host.registered(view) && (view == View.PAGE || EditorRoutes.editable(head.kind()));
                 var entry = item(Icon.kind(head.kind()), EvidenceViews.kind(head.kind()) + " · "
                                 + DATE.format(head.savedAt()) + (head.sequence() > 0 ? " · 第 " + head.sequence() + " 次编辑" : ""),
-                        available ? "恢复草稿" : "编辑器暂未接入", () -> restore(head, view));
+                        available ? "恢复草稿" : "此类草稿暂不支持恢复", () -> restore(head, view));
                 entry.setDisable(!available);
                 drafts.getChildren().add(entry);
             }
