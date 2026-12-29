@@ -31,10 +31,14 @@
   - 已有页读取 `AssetQueryService.detail`，核对 `Kind.PAGE`、可读性、`PageLayout` 和
     `linkRevision`；也支持只提供资产号时用 `summary.current` 定位当前版；
   - 提供草稿号时调用 `DraftService.read`，恢复同一 `DraftId`、原编辑和 `sequence`；
+  - 没有显式草稿号时用 `DraftService.list` 按 `savedAt` 倒序、`DraftId` 升序选择该页最新
+    页面草稿；最新稿读失败或不是版式稿时不会静默新建另一份草稿；
   - 正式保存构造 `PageEdit`（新页带 `orderRevision`，已有页带 `base/linkRevision`），
     使用 `Write.submitted = coordinator.submitMark()` 调用 `savePage`；
   - 仅在回执键为本项目 `SAVE_PAGE` 本次操作时调用 `formalSaveSucceeded`；`CHECK`、
     `FAILED`、调用异常或未知结果不清稿，不推进正式下界。
+  - `reconcileSaved` 按原 `OperationId` 查询 `AssetCommandService.receipt`：外层查询失败、
+    查空或内层 `UNKNOWN` 保留正式下界和脏状态；只有匹配原键的 `OK` 回执才推进。
 - `PageEditing`、`PageSaveOutcome`、`PageResults`：编辑表单、保存结果和统一结果工厂。
 
 ## 本地测试证据
@@ -51,12 +55,13 @@
 不覆盖高序号、失败/UNKNOWN 不推进、恢复 seq7 后续写 seq8/9、正式保存成功时保留
 保存期间的新输入。
 
-`PageEditServiceTest` 7 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
+`PageEditServiceTest` 11 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
 身份与序列、新页保存使用 `Write.submitted` 与 `orderRevision` 且成功后才清 dirty、
 已有页保存使用 base/linkRevision、CHECK 不清稿、页名为空/缺槽/画格不可读时不调用
-`savePage`。
+`savePage`、按草稿列表恢复最新版式稿、列表读失败不新建稿、原键回执查回后推进正式下界、
+查询失败或未决回执保持脏状态。
 
-结果：`generation` 56 项、根工程 clean verify 157 项通过，失败/错误/跳过均为 0。
+结果：`generation` 60 项、根工程 clean verify 161 项通过，失败/错误/跳过均为 0。
 测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）
@@ -66,5 +71,5 @@
 - 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
   或组长提供的页面写替身）。
 - 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
-- 尚未实现保存后 `Receipt` 的页绑定回写、UNKNOWN 原键查询交付、草稿 `list` 恢复入口
-  和离开时 `discardConfirmed` 的页面交互；这些属于 B-S2-02 验收完整体及后续 T16。
+- 尚未实现保存后 `Receipt` 的页绑定回写到编辑器表单；`reconcileSaved` 需要界面保留原
+  `OperationId` 与草稿标记后显式调用，离开时 `discardConfirmed` 的页面交互也尚未实现。

@@ -19,6 +19,7 @@ import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
+import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Draft;
@@ -29,6 +30,7 @@ import org.panelweft.api.DraftService;
 import org.panelweft.api.Edit;
 import org.panelweft.api.ImageContent;
 import org.panelweft.api.Kind;
+import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.Order;
@@ -51,6 +53,7 @@ import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
 import org.panelweft.api.Summary;
 import org.panelweft.api.Unit;
+import org.panelweft.api.Window;
 import org.panelweft.api.VersionId;
 import org.panelweft.api.VersionInfo;
 import org.panelweft.api.Write;
@@ -264,6 +267,113 @@ class PageEditServiceTest {
         assertEquals(0, commands.savePageCalls.get());
     }
 
+    @Test
+    void reopeningAnExistingPageResumesTheLatestPageDraftFromTheCoreList() {
+        Ref page = pageRef();
+        Ref frame = frameRef();
+        DraftId olderId = new DraftId(UUID.randomUUID());
+        DraftId newerId = new DraftId(UUID.randomUUID());
+        DraftHead older = new DraftHead(olderId, 2, Kind.PAGE, page, NOW);
+        DraftHead newer = new DraftHead(newerId, 5, Kind.PAGE, page, NOW.plusSeconds(10));
+        var drafts = new DraftStub();
+        drafts.listHeads.add(older);
+        drafts.listHeads.add(newer);
+        drafts.reads.put(newerId, PageResults.ok(Optional.of(new Draft(newer,
+                new PageEdit(page, "恢复页", PageLayoutModel.single(frame), null, null, 4L,
+                        null, null)))));
+        var queries = new QueryStub();
+        var service = service(queries, new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), new CommandStub(), drafts);
+
+        var result = await(service.open(existingLocation(page, null)));
+
+        assertEquals(Status.OK, result.status());
+        PageEditing editing = result.value();
+        assertEquals(newerId, editing.drafts().draftId());
+        assertEquals(5, editing.drafts().localSequence());
+        assertEquals("恢复页", editing.name());
+        assertEquals(page, editing.base());
+        assertEquals(4L, editing.linkRevision());
+        assertTrue(editing.drafts().dirty());
+        assertEquals(1, drafts.listCalls.get());
+        assertEquals(0, queries.detailCalls.get());
+    }
+
+    @Test
+    void aDraftListFailureBlocksOpeningInsteadOfCreatingANewDraft() {
+        Ref page = pageRef();
+        var drafts = new DraftStub();
+        drafts.listResponse = PageResults.failed(Code.PERSISTENCE_ERROR, "draft list unavailable");
+        var queries = new QueryStub();
+        var service = service(queries, new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), new CommandStub(), drafts);
+
+        var result = await(service.open(existingLocation(page, null)));
+
+        assertEquals(Status.FAILED, result.status());
+        assertEquals(Code.PERSISTENCE_ERROR, result.problem().code());
+        assertEquals(0, queries.detailCalls.get());
+    }
+
+    @Test
+    void lostSaveResponseCanBeReconciledByOriginalKeyWithoutResubmitting() {
+        var queries = new QueryStub();
+        var commands = new CommandStub();
+        var service = service(queries, new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), commands, new DraftStub());
+        PageEditing editing = await(service.open(newLocation())).value()
+                .withName("第一页");
+        assertEquals(Status.OK, await(editing.drafts().store(SESSION,
+                new PageOrder(5, List.of()))).status());
+        DraftMark submitted = editing.drafts().submitMark();
+        OperationId operation = new OperationId(UUID.randomUUID());
+        OpKey key = new OpKey(SESSION.project(), Action.SAVE_PAGE, operation);
+        commands.receiptResponse = PageResults.ok(new Lookup(key,
+                PageResults.ok(receipt(operation))));
+
+        var result = await(service.reconcileSaved(editing, operation, submitted));
+
+        assertEquals(Status.OK, result.status());
+        assertEquals(submitted, result.value().submitted());
+        assertEquals(1, editing.drafts().formalSequence());
+        assertFalse(editing.drafts().dirty());
+        assertEquals(1, commands.receiptCalls.get());
+        assertEquals(key, commands.lastReceiptKey);
+        assertEquals(0, commands.savePageCalls.get());
+    }
+
+    @Test
+    void reconciliationKeepsTheFormalDraftDirtyForUnknownOrFailedQueries() {
+        var commands = new CommandStub();
+        var service = service(new QueryStub(), new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), commands, new DraftStub());
+        PageEditing editing = await(service.open(newLocation())).value().withName("第一页");
+        assertEquals(Status.OK, await(editing.drafts().store(SESSION,
+                new PageOrder(5, List.of()))).status());
+        OperationId operation = new OperationId(UUID.randomUUID());
+        OpKey key = new OpKey(SESSION.project(), Action.SAVE_PAGE, operation);
+        commands.receiptResponse = PageResults.ok(new Lookup(key,
+                PageResults.<Receipt>unknown("still pending")));
+
+        var unknown = await(service.reconcileSaved(editing, operation,
+                editing.drafts().submitMark()));
+
+        assertEquals(Status.UNKNOWN, unknown.status());
+        assertEquals(0, editing.drafts().formalSequence());
+        assertTrue(editing.drafts().dirty());
+
+        commands.receiptResponse = PageResults.<Lookup>failed(Code.PERSISTENCE_ERROR,
+                "query failed");
+        var failed = await(service.reconcileSaved(editing, operation,
+                editing.drafts().submitMark()));
+
+        assertEquals(Status.UNKNOWN, failed.status());
+        assertEquals(0, editing.drafts().formalSequence());
+        assertTrue(editing.drafts().dirty());
+        assertEquals(2, commands.receiptCalls.get());
+        assertEquals(0, commands.savePageCalls.get());
+    }
+
     private PageEditService service(QueryStub queries, StructureStub structures,
                                     CommandStub commands, DraftStub drafts) {
         return new PageEditService(queries.proxy, structures.proxy, commands.proxy, drafts.proxy);
@@ -351,9 +461,12 @@ class PageEditServiceTest {
 
     private static final class CommandStub {
         final AtomicInteger savePageCalls = new AtomicInteger();
+        final AtomicInteger receiptCalls = new AtomicInteger();
         volatile Write lastWrite;
         volatile PageEdit lastPageEdit;
+        volatile OpKey lastReceiptKey;
         volatile Result<Receipt> response;
+        volatile Result<Lookup> receiptResponse;
         final AssetCommandService proxy = (AssetCommandService) Proxy.newProxyInstance(
                 AssetCommandService.class.getClassLoader(),
                 new Class<?>[]{AssetCommandService.class}, (self, method, args) -> {
@@ -366,6 +479,14 @@ class PageEditServiceTest {
                         }
                         return CompletableFuture.completedFuture(response);
                     }
+                    if (method.getName().equals("receipt")) {
+                        receiptCalls.incrementAndGet();
+                        lastReceiptKey = (OpKey) args[1];
+                        if (receiptResponse == null) {
+                            throw new IllegalStateException("no scripted receipt response");
+                        }
+                        return CompletableFuture.completedFuture(receiptResponse);
+                    }
                     throw new UnsupportedOperationException(method.getName());
                 });
     }
@@ -373,6 +494,9 @@ class PageEditServiceTest {
     private static final class DraftStub {
         final Map<DraftId, Result<Optional<Draft>>> reads = new HashMap<>();
         final List<DraftMark> marks = new ArrayList<>();
+        final List<DraftHead> listHeads = new ArrayList<>();
+        final AtomicInteger listCalls = new AtomicInteger();
+        volatile Result<Batch<DraftHead>> listResponse;
         final DraftService proxy = (DraftService) Proxy.newProxyInstance(
                 DraftService.class.getClassLoader(),
                 new Class<?>[]{DraftService.class}, (self, method, args) -> {
@@ -385,6 +509,15 @@ class PageEditServiceTest {
                         marks.add(mark);
                         return CompletableFuture.completedFuture(PageResults.ok(new DraftHead(
                                 mark.draft(), mark.sequence(), Kind.PAGE, null, NOW)));
+                    }
+                    if (method.getName().equals("list")) {
+                        listCalls.incrementAndGet();
+                        if (listResponse != null) {
+                            return CompletableFuture.completedFuture(listResponse);
+                        }
+                        Window window = (Window) args[0];
+                        return CompletableFuture.completedFuture(PageResults.ok(
+                                new Batch<>(window.query(), listHeads, null, 0L)));
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });

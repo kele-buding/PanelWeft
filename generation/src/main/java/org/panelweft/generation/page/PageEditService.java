@@ -4,6 +4,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -11,6 +13,8 @@ import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Access;
+import org.panelweft.api.AssetId;
+import org.panelweft.api.Batch;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
@@ -18,6 +22,7 @@ import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
 import org.panelweft.api.Kind;
+import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.Order;
@@ -33,6 +38,7 @@ import org.panelweft.api.Slot;
 import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
 import org.panelweft.api.Unit;
+import org.panelweft.api.Window;
 import org.panelweft.api.Write;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.View;
@@ -110,7 +116,17 @@ public final class PageEditService {
 
     private CompletionStage<Result<PageEditing>> openWithoutDraft(Location location, Query query) {
         if (location.exact() != null || location.asset() != null) {
-            return openExisting(location, query);
+            AssetId asset = location.asset() != null ? location.asset()
+                    : location.exact().asset();
+            return latestPageDraft(query, asset).thenCompose(found -> {
+                if (found.status() != Status.OK) {
+                    return completed(PageResults.copyFailure(found));
+                }
+                if (found.value().isPresent()) {
+                    return completed(resume(location.session(), found.value().get()));
+                }
+                return openExisting(location, query);
+            });
         }
         CompletionStage<Result<Order>> ordered;
         try {
@@ -137,6 +153,84 @@ public final class PageEditService {
                     PageLayoutModel.single(null),
                     new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()))));
         });
+    }
+
+    private CompletionStage<Result<Optional<Draft>>> latestPageDraft(Query query,
+                                                                     AssetId asset) {
+        CompletionStage<Result<Batch<DraftHead>>> listed;
+        try {
+            listed = drafts.list(new Window(query, 0, 100, null), asset);
+            if (listed == null) {
+                listed = CompletableFuture.completedFuture(PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            listed = CompletableFuture.completedFuture(PageResults.failed(
+                    org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表读取失败"));
+        }
+        CompletionStage<Result<Batch<DraftHead>>> safe = listed.exceptionally(failure ->
+                PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表读取失败"));
+        return safe.thenCompose(result -> {
+            if (result.status() != Status.OK) {
+                return completed(PageResults.copyFailure(result));
+            }
+            Batch<DraftHead> batch = result.value();
+            if (batch == null) {
+                return completed(PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表结果为空"));
+            }
+            List<DraftHead> heads = new ArrayList<>();
+            for (DraftHead head : batch.items()) {
+                if (head != null && head.kind() == Kind.PAGE) {
+                    heads.add(head);
+                }
+            }
+            heads.sort(Comparator.comparing(DraftHead::savedAt).reversed()
+                    .thenComparing(head -> head.id().value().toString()));
+            return readLatestPageDraft(query, heads, 0);
+        });
+    }
+
+    private CompletionStage<Result<Optional<Draft>>> readLatestPageDraft(
+            Query query, List<DraftHead> heads, int index) {
+        if (index >= heads.size()) {
+            return completed(PageResults.ok(Optional.empty()));
+        }
+        DraftId draftId = heads.get(index).id();
+        CompletionStage<Result<Optional<Draft>>> read;
+        try {
+            read = drafts.read(query, draftId);
+            if (read == null) {
+                read = CompletableFuture.completedFuture(PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            read = CompletableFuture.completedFuture(PageResults.failed(
+                    org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"));
+        }
+        return read.exceptionally(failure -> PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"))
+                .thenCompose(result -> {
+                    if (result.status() != Status.OK) {
+                        return completed(PageResults.copyFailure(result));
+                    }
+                    if (result.value().isEmpty()) {
+                        return readLatestPageDraft(query, heads, index + 1);
+                    }
+                    Draft draft = result.value().get();
+                    if (!(draft.edit() instanceof PageEdit)) {
+                        return completed(PageResults.failed(
+                                org.panelweft.api.Code.STATE_CONFLICT,
+                                "最新页面草稿不是版式草稿"));
+                    }
+                    try {
+                        PageLayoutModel.requireDraft(((PageEdit) draft.edit()).layout());
+                    } catch (IllegalArgumentException invalid) {
+                        return completed(PageResults.failed(
+                                org.panelweft.api.Code.INVALID_ARGUMENT, "页面布局无效"));
+                    }
+                    return completed(PageResults.ok(Optional.of(draft)));
+                });
     }
 
     private CompletionStage<Result<PageEditing>> openExisting(Location location, Query query) {
@@ -272,6 +366,65 @@ public final class PageEditService {
         });
     }
 
+    /**
+     * Reconcile a page save whose response was lost. The caller supplies the original operation
+     * id and the draft marker it submitted; only a matching persisted OK receipt advances the
+     * formal draft lower bound. Query failures, a missing record or an UNKNOWN inner result keep
+     * the original attempt intact.
+     */
+    public CompletionStage<Result<PageSaveOutcome>> reconcileSaved(PageEditing editing,
+                                                                    OperationId operationId,
+                                                                    DraftMark submitted) {
+        Objects.requireNonNull(editing, "editing");
+        Objects.requireNonNull(operationId, "operationId");
+        Objects.requireNonNull(submitted, "submitted");
+        if (!editing.drafts().draftId().equals(submitted.draft())) {
+            return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
+                    "页面保存标记不属于当前草稿"));
+        }
+        OpKey expected = new OpKey(editing.session().project(), Action.SAVE_PAGE, operationId);
+        Query query = new Query(editing.session(), UUID.randomUUID());
+        CompletionStage<Result<Lookup>> lookup;
+        try {
+            lookup = commands.receipt(query, expected);
+            if (lookup == null) {
+                return completed(PageResults.unknown("回执查询没有返回结果，保留原操作号"));
+            }
+        } catch (RuntimeException failure) {
+            return completed(PageResults.unknown("回执查询失败，保留原操作号"));
+        }
+        return lookup.handle((result, failure) -> new LookupCall(result, failure))
+                .thenCompose(call -> {
+                    if (call.failure() != null || call.result() == null
+                            || call.result().status() != Status.OK
+                            || call.result().value() == null) {
+                        return completed(PageResults.unknown(
+                                "回执查询失败或未找到，保留原操作号"));
+                    }
+                    Lookup found = call.result().value();
+                    if (!expected.equals(found.key())) {
+                        return completed(PageResults.unknown(
+                                "回执查询返回了其他操作，保留原操作号"));
+                    }
+                    Result<Receipt> outcome = found.outcome();
+                    if (outcome.status() == Status.UNKNOWN) {
+                        return completed(PageResults.unknown(
+                                "页面保存结果仍未决，保留原操作号"));
+                    }
+                    if (outcome.status() != Status.OK) {
+                        return completed(PageResults.copyFailure(outcome));
+                    }
+                    Receipt receipt = outcome.value();
+                    if (receipt == null || receipt.key() == null
+                            || !receipt.key().equals(expected)) {
+                        return completed(PageResults.unknown(
+                                "页面保存回执与本次操作不匹配，保留原操作号"));
+                    }
+                    editing.drafts().formalSaveSucceeded(submitted);
+                    return completed(PageResults.ok(new PageSaveOutcome(receipt, submitted)));
+                });
+    }
+
     private CompletionStage<Result<Unit>> validateFrames(PageLayout layout, Query query) {
         CompletionStage<Result<Unit>> checked = CompletableFuture.completedFuture(
                 PageResults.ok(Unit.DONE));
@@ -316,4 +469,6 @@ public final class PageEditService {
     }
 
     private record SaveCall(Result<Receipt> result, Throwable failure) {}
+
+    private record LookupCall(Result<Lookup> result, Throwable failure) {}
 }
