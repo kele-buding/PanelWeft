@@ -85,7 +85,15 @@ public final class SendIntentCoordinator {
                     }
                     AttemptContext context = inspected.value();
                     if (!context.intents().isEmpty()) {
-                        return handleExisting(session, context);
+                        SendIntentRecord intent = context.intents().getFirst();
+                        if (intent.state() == SendIntentRecord.State.PREPARED
+                                || intent.state() == SendIntentRecord.State.SENDING
+                                || context.attempt().phase() == AttemptRecord.Phase.SENDING) {
+                            return completed(TaskResults.failed(Code.RESOURCE_BUSY,
+                                    "发送意图正在执行，不能重复派发"));
+                        }
+                        return completed(TaskResults.failed(Code.STATE_CONFLICT,
+                                "任务已有发送记录，不会自动重发"));
                     }
                     if (context.task().state() != TaskState.QUEUED
                             || context.attempt().phase() != AttemptRecord.Phase.PREPARED) {
@@ -102,6 +110,28 @@ public final class SendIntentCoordinator {
                         }
                         return prepareAndSend(session, context);
                     });
+                })
+                .exceptionally(failure -> TaskResults.<DispatchOutcome>storageFailure(failure));
+    }
+
+    /**
+     * Explicit recovery entry. Callers must only use this after confirming that the previous
+     * executor has stopped. It never sends a new provider request.
+     */
+    public CompletionStage<Result<DispatchOutcome>> recover(Session session, TaskId taskId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        return transactions.read(session, () -> inspect(session, taskId))
+                .thenCompose(inspected -> {
+                    if (inspected.status() != Status.OK) {
+                        return completed(TaskResults.<DispatchOutcome>copyFailure(inspected));
+                    }
+                    AttemptContext context = inspected.value();
+                    if (context.intents().isEmpty()) {
+                        return completed(TaskResults.failed(Code.STATE_CONFLICT,
+                                "没有可恢复的发送意图"));
+                    }
+                    return handleExisting(session, context);
                 })
                 .exceptionally(failure -> TaskResults.<DispatchOutcome>storageFailure(failure));
     }
