@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +33,10 @@ import org.panelweft.generation.store.SendIntentRecord;
 public final class BailianImageProvider implements ImageProviderAdapter {
     public static final String ENDPOINT_PATH =
             "/api/v1/services/aigc/multimodal-generation/generation";
+    private static final Set<String> APPROVED_WORKSPACE_REGIONS =
+            Set.of("cn-beijing", "ap-southeast-1");
+    private static final Set<String> APPROVED_SHARED_HOSTS =
+            Set.of("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com");
 
     private final BailianTransport transport;
     private final ObjectMapper mapper;
@@ -322,9 +327,9 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                     || address.getUserInfo() != null || address.getQuery() != null
                     || address.getFragment() != null
                     || (address.getPort() != -1 && address.getPort() != 443)
-                    || !address.getHost().toLowerCase(Locale.ROOT).endsWith(".aliyuncs.com")) {
+                    || !approvedHost(address.getHost())) {
                 throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
-                        "百炼端点必须是阿里云 HTTPS 地址");
+                        "百炼端点不是已批准的官方业务空间或共享主机");
             }
             String path = address.getPath() == null ? "" : address.getPath();
             while (path.endsWith("/")) {
@@ -348,6 +353,20 @@ public final class BailianImageProvider implements ImageProviderAdapter {
             throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
                     "百炼端点地址无效");
         }
+    }
+
+    private static boolean approvedHost(String host) {
+        String normalized = host.toLowerCase(Locale.ROOT);
+        if (APPROVED_SHARED_HOSTS.contains(normalized)) {
+            return true;
+        }
+        String[] labels = normalized.split("\\.", -1);
+        return labels.length == 5
+                && labels[0].matches("[a-z0-9][a-z0-9_-]*")
+                && APPROVED_WORKSPACE_REGIONS.contains(labels[1])
+                && labels[2].equals("maas")
+                && labels[3].equals("aliyuncs")
+                && labels[4].equals("com");
     }
 
     private static ProviderCallException callFailure(boolean maybeAccepted, Code code,

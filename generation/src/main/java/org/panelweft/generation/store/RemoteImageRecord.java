@@ -14,7 +14,8 @@ public record RemoteImageRecord(
         int fetchAttemptCount,
         String lastFetchError,
         Instant createdAt,
-        Instant fetchedAt) {
+        Instant fetchedAt,
+        String fetchClaim) {
 
     public RemoteImageRecord {
         Objects.requireNonNull(candidateId, "candidateId");

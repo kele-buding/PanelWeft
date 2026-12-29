@@ -5,6 +5,9 @@ import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -69,6 +72,46 @@ class JdkRemoteImageFetcherTest {
             assertEquals(Status.FAILED, tooLarge.status());
             assertEquals(Code.INVALID_ARGUMENT, tooLarge.problem().code());
         } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void bodyThatStopsAfterFirstByteTimesOutInsteadOfHanging() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/stalled.png", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            exchange.getResponseBody().write('x');
+            exchange.getResponseBody().flush();
+            started.countDown();
+            release.join();
+            exchange.close();
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .followRedirects(HttpClient.Redirect.NEVER)
+                    .build();
+            var fetcher = new JdkRemoteImageFetcher(client, Duration.ofMillis(500), 1024,
+                    uri -> true);
+
+            var future = fetcher.fetch(base + "/stalled.png", Media.PNG)
+                    .toCompletableFuture();
+            assertTrue(started.await(1, TimeUnit.SECONDS));
+            long startedAt = System.nanoTime();
+            var result = future.get(2, TimeUnit.SECONDS);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.PROVIDER_UNAVAILABLE, result.problem().code());
+            assertTrue(elapsedMillis < 1500, "elapsed=" + elapsedMillis);
+        } finally {
+            release.complete(null);
             server.stop(0);
         }
     }

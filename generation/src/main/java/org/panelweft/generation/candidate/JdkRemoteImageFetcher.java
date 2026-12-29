@@ -9,7 +9,9 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
 import org.panelweft.api.Media;
@@ -70,34 +72,54 @@ public final class JdkRemoteImageFetcher implements RemoteImageFetcher {
             return failed(org.panelweft.api.Code.PROVIDER_UNAVAILABLE, "图片下载地址无效");
         }
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
-                .thenApplyAsync(response -> {
-                    try (InputStream body = response.body()) {
-                        if (response.statusCode() != 200) {
-                            return CandidateResults.<RawImage>failed(
-                                    org.panelweft.api.Code.PROVIDER_UNAVAILABLE,
-                                    "图片下载失败");
-                        }
-                        int limit = maxBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE
-                                : (int) Math.min(maxBytes + 1, Integer.MAX_VALUE);
-                        byte[] bytes = body.readNBytes(limit);
-                        if (bytes.length == 0) {
-                            return CandidateResults.<RawImage>failed(
-                                    org.panelweft.api.Code.PROVIDER_UNAVAILABLE,
-                                    "图片下载为空");
-                        }
-                        if (bytes.length > maxBytes) {
-                            return CandidateResults.<RawImage>failed(
-                                    org.panelweft.api.Code.INVALID_ARGUMENT,
-                                    "生成图片超过保存上限");
-                        }
-                        return CandidateResults.ok(new RawImage(media, bytes));
-                    } catch (IOException failure) {
-                        return CandidateResults.<RawImage>failed(
-                                org.panelweft.api.Code.PROVIDER_UNAVAILABLE, "图片下载失败");
+                .thenCompose(response -> {
+                    InputStream body = response.body();
+                    if (response.statusCode() != 200) {
+                        closeQuietly(body);
+                        return failed(org.panelweft.api.Code.PROVIDER_UNAVAILABLE, "图片下载失败");
                     }
+                    CompletableFuture<Result<RawImage>> read = CompletableFuture.supplyAsync(
+                            () -> readBody(body, media));
+                    return read.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
+                            .whenComplete((ignored, failure) -> {
+                                if (failure != null) {
+                                    closeQuietly(body);
+                                }
+                            })
+                            .exceptionally(failure -> CandidateResults.failed(
+                                    org.panelweft.api.Code.PROVIDER_UNAVAILABLE,
+                                    "图片下载超时或失败"));
                 })
                 .exceptionally(failure -> CandidateResults.failed(
                         org.panelweft.api.Code.PROVIDER_UNAVAILABLE, "图片下载失败"));
+    }
+
+    private Result<RawImage> readBody(InputStream body, Media media) {
+        try (body) {
+            int limit = maxBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE
+                    : (int) Math.min(maxBytes + 1, Integer.MAX_VALUE);
+            byte[] bytes = body.readNBytes(limit);
+            if (bytes.length == 0) {
+                return CandidateResults.failed(
+                        org.panelweft.api.Code.PROVIDER_UNAVAILABLE, "图片下载为空");
+            }
+            if (bytes.length > maxBytes) {
+                return CandidateResults.failed(
+                        org.panelweft.api.Code.INVALID_ARGUMENT, "生成图片超过保存上限");
+            }
+            return CandidateResults.ok(new RawImage(media, bytes));
+        } catch (IOException failure) {
+            return CandidateResults.failed(org.panelweft.api.Code.PROVIDER_UNAVAILABLE,
+                    "图片下载失败");
+        }
+    }
+
+    private static void closeQuietly(InputStream body) {
+        try {
+            body.close();
+        } catch (IOException ignored) {
+            // The request is already failing; closing is best effort.
+        }
     }
 
     private static CompletionStage<Result<RawImage>> failed(org.panelweft.api.Code code,

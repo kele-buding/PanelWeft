@@ -3,6 +3,7 @@ package org.panelweft.generation.candidate;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 
 import org.panelweft.api.Code;
@@ -52,6 +53,10 @@ public final class RemoteImageDownloadService {
                     }
                     DownloadContext context = loaded.value();
                     if (context.candidate().state() == CandidateRecord.State.EXPECTED) {
+                        if (context.remote().fetchClaim() != null) {
+                            return completed(CandidateResults.failed(Code.RESOURCE_BUSY,
+                                    "远程图片正在下载，不能重复进入"));
+                        }
                         return beginFetch(session, context);
                     }
                     return recoverStored(session, context);
@@ -82,11 +87,17 @@ public final class RemoteImageDownloadService {
 
     private CompletionStage<Result<CandidateRecord>> beginFetch(Session session,
                                                                 DownloadContext context) {
+        UUID claim = UUID.randomUUID();
         return transactions.write(session, () -> {
-                    if (!repository.beginRemoteFetch(session,
-                            context.candidate().candidateId())) {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            context.task().taskId(), context.attempt().attemptNo())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
-                                "远程图片引用已不可下载");
+                                "任务尝试或成功调用证据已变化");
+                    }
+                    if (!repository.beginRemoteFetch(session,
+                            context.candidate().candidateId(), claim)) {
+                        return CandidateResults.failed(Code.RESOURCE_BUSY,
+                                "远程图片正在下载或领取状态已变化");
                     }
                     AttemptRecord attempt = repository.findAttempt(session,
                             context.task().taskId(), context.attempt().attemptNo());
@@ -113,12 +124,12 @@ public final class RemoteImageDownloadService {
                     if (started.status() != Status.OK) {
                         return completed(CandidateResults.copyFailure(started));
                     }
-                    return fetch(session, context);
+                    return fetch(session, context, claim);
                 });
     }
 
     private CompletionStage<Result<CandidateRecord>> fetch(Session session,
-                                                           DownloadContext context) {
+                                                           DownloadContext context, UUID claim) {
         CompletionStage<Result<RawImage>> fetched;
         try {
             fetched = fetcher.fetch(context.remote().sourceUrl(), context.remote().media());
@@ -128,22 +139,22 @@ public final class RemoteImageDownloadService {
         }
         return fetched.thenCompose(result -> {
             if (result.status() != Status.OK) {
-                return fetchFailed(session, context, result);
+                return fetchFailed(session, context, claim, result);
             }
             RawImage image = result.value();
             return landing.land(session, context.task().taskId(),
                             context.attempt().attemptNo(), List.of(image))
-                    .thenCompose(landed -> markFetchedIfStored(session,
-                            context.candidate().candidateId(), landed));
+                    .thenCompose(landed -> finishAfterLanding(session,
+                            context.candidate().candidateId(), claim, landed));
         });
     }
 
     private CompletionStage<Result<CandidateRecord>> fetchFailed(
-            Session session, DownloadContext context, Result<?> failure) {
+            Session session, DownloadContext context, UUID claim, Result<?> failure) {
         String error = failure.problem().code().name();
         return transactions.write(session, () -> {
                     if (!repository.markRemoteFetchFailed(session,
-                            context.candidate().candidateId(), error)) {
+                            context.candidate().candidateId(), claim, error)) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "远程图片引用状态已变化");
                     }
@@ -152,6 +163,12 @@ public final class RemoteImageDownloadService {
                     TaskRecord task = repository.findTask(session, context.task().taskId());
                     if (attempt == null || task == null) {
                         throw new IllegalStateException("download failure has no task");
+                    }
+                    if (task.currentAttemptNo() != context.attempt().attemptNo()
+                            || task.state() != TaskState.RUNNING
+                            || attempt.phase() == AttemptRecord.Phase.CLOSED) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "下载失败时任务尝试已结束或已切换");
                     }
                     if (attempt.phase() != AttemptRecord.Phase.CLOSED
                             && !repository.updateDelivery(session, context.task().taskId(),
@@ -178,6 +195,27 @@ public final class RemoteImageDownloadService {
                         context.candidate().candidateId(), recovered));
     }
 
+    private CompletionStage<Result<CandidateRecord>> finishAfterLanding(
+            Session session, org.panelweft.api.CandidateId candidateId, UUID claim,
+            Result<CandidateRecord> landed) {
+        return transactions.write(session, () -> {
+                    CandidateRecord candidate = repository.findCandidate(session, candidateId);
+                    boolean stored = candidate != null && candidate.downloadedSha256() != null
+                            && candidate.byteSize() != null;
+                    boolean updated = stored
+                            ? repository.markRemoteFetched(session, candidateId, claim,
+                            clock.instant())
+                            : repository.releaseRemoteFetchClaim(session, candidateId, claim);
+                    if (!updated) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "下载领取身份已失效");
+                    }
+                    return CandidateResults.ok(Unit.DONE);
+                }, result -> result.status() == Status.OK)
+                .thenApply(saved -> saved.status() == Status.OK
+                        ? landed : CandidateResults.<CandidateRecord>copyFailure(saved));
+    }
+
     private CompletionStage<Result<CandidateRecord>> markFetchedIfStored(
             Session session, org.panelweft.api.CandidateId candidateId,
             Result<CandidateRecord> result) {
@@ -185,9 +223,12 @@ public final class RemoteImageDownloadService {
                     CandidateRecord candidate = repository.findCandidate(session, candidateId);
                     if (candidate != null && candidate.downloadedSha256() != null
                             && candidate.byteSize() != null) {
+                        repository.clearRemoteFetchClaim(session, candidateId);
                         if (!repository.markRemoteFetched(session, candidateId, clock.instant())) {
                             throw new IllegalStateException("remote reference not marked fetched");
                         }
+                    } else {
+                        repository.clearRemoteFetchClaim(session, candidateId);
                     }
                     return CandidateResults.ok(Unit.DONE);
                 }, ignored -> ignored.status() == Status.OK)

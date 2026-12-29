@@ -214,6 +214,8 @@ public final class GenerationSchema {
                             last_fetch_error TEXT,
                             created_at TEXT NOT NULL,
                             fetched_at TEXT
-                        ) STRICT""")));
+                        ) STRICT""")),
+                new Migration("generation", 3, List.of(
+                        "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")));
     }
 }

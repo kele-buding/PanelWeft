@@ -519,7 +519,7 @@ public final class SendIntentCoordinator {
                         var remote = result.remoteImages().getFirst();
                         if (!repository.insertRemoteImage(session, new RemoteImageRecord(
                                 candidate.candidateId(), remote.url(), remote.media(), 0, null,
-                                now, null))) {
+                                now, null, null))) {
                             throw new IllegalStateException("remote image reference not inserted");
                         }
                     }

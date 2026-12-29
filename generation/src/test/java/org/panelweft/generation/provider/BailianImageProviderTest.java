@@ -198,6 +198,44 @@ class BailianImageProviderTest {
     }
 
     @Test
+    void inferenceHostsMatchOnlyApprovedRegionsWorkspacesAndSharedHosts() {
+        for (String host : List.of(
+                "https://workspace.cn-beijing.maas.aliyuncs.com",
+                "https://workspace.ap-southeast-1.maas.aliyuncs.com",
+                "https://dashscope.aliyuncs.com",
+                "https://dashscope-intl.aliyuncs.com")) {
+            var transport = new FakeTransport();
+            transport.response = new BailianHttpResponse(200, wanSuccess(1));
+            var credentials = new FakeCredentials();
+            var provider = new BailianImageProvider(transport);
+
+            var result = await(provider.submit(request("wan2.7-image", host, 1024, 1024),
+                    guard(credentials)));
+
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, result.remoteOutcome(), host);
+            assertEquals(1, transport.calls.get(), host);
+            assertEquals(1, credentials.borrowCalls.get(), host);
+        }
+        for (String host : List.of(
+                "https://workspace.cn-shanghai.maas.aliyuncs.com",
+                "https://workspace.cn-beijing.ecs.aliyuncs.com",
+                "https://workspace.cn-beijing.maas.aliyuncs.com.evil.invalid",
+                "https://second.workspace.cn-beijing.maas.aliyuncs.com",
+                "https://workspace.cn-beijing.maas.aliyuncs.com:8443",
+                "https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/services/other")) {
+            var transport = new FakeTransport();
+            var credentials = new FakeCredentials();
+            var provider = new BailianImageProvider(transport);
+
+            assertLocalFailure(() -> provider.submit(request("wan2.7-image", host, 1024, 1024),
+                    guard(credentials)), "ENDPOINT");
+
+            assertEquals(0, transport.calls.get(), host);
+            assertEquals(0, credentials.borrowCalls.get(), host);
+        }
+    }
+
+    @Test
     void modelProfilesAndRemoteReferenceDoNotPersistCredentials() {
         assertEquals(List.of("wan2.7-image", "wan2.7-image-pro", "qwen-image-3.0-pro"),
                 BailianModels.modelNames());
@@ -277,6 +315,7 @@ class BailianImageProviderTest {
     private static final class FakeCredentials implements CredentialStore {
         volatile boolean present = true;
         volatile char[] lastBorrowed;
+        final AtomicInteger borrowCalls = new AtomicInteger();
 
         @Override
         public CompletionStage<Result<CredentialState>> status(Endpoint service) {
@@ -292,6 +331,7 @@ class BailianImageProviderTest {
 
         @Override
         public CompletionStage<Result<Unit>> use(Endpoint service, Consumer<char[]> authorized) {
+            borrowCalls.incrementAndGet();
             if (!present) {
                 return CompletableFuture.completedFuture(ProviderResults.failed(
                         Code.CREDENTIAL_UNAVAILABLE, "missing credential"));

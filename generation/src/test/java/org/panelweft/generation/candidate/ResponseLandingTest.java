@@ -381,7 +381,7 @@ class ResponseLandingTest {
             assertEquals(1, fetcher.calls.get());
             assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
             assertEquals(0, rig.resources.prepareCalls.get());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
             RemoteImageRecord failed = rig.remote();
             assertEquals(1, failed.fetchAttemptCount());
             assertEquals("PROVIDER_UNAVAILABLE", failed.lastFetchError());
@@ -404,7 +404,7 @@ class ResponseLandingTest {
             assertNull(fetched.lastFetchError());
             assertNotNull(fetched.fetchedAt());
             assertEquals(TaskState.RUNNING, rig.task().state());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -435,7 +435,72 @@ class ResponseLandingTest {
             assertEquals(2, rig.resources.prepareCalls.get());
             assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
             assertEquals(TaskState.RUNNING, rig.task().state());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void concurrentRemoteDownloadClaimsTheReferenceBeforeASecondGet() throws Exception {
+        try (var rig = new Rig("remote-concurrent", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var fetcher = new GateFetcher();
+            var download = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.service, CLOCK);
+
+            var first = download.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            fetcher.entered.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            var second = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, second.status());
+            assertEquals(Code.RESOURCE_BUSY, second.problem().code());
+            assertEquals(1, fetcher.calls.get());
+            fetcher.pending.complete(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            var completed = first.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertEquals(Status.OK, completed.status());
+            assertEquals(1, fetcher.calls.get());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void oldDownloadFailureCannotRollBackSuccessfulOrClosedDelivery() throws Exception {
+        try (var rig = new Rig("remote-stale-failure", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var fetcher = new GateFetcher();
+            var download = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.service, CLOCK);
+            var pending = download.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            fetcher.entered.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            await(rig.support.write(rig.session, () -> {
+                assertEquals(1, sql().update("UPDATE gen_candidate SET state='RETAIN_PENDING' "
+                        + "WHERE candidate_id=?", rig.candidateId.value().toString()));
+                assertEquals(1, sql().update("UPDATE gen_remote_image SET fetch_claim=NULL, "
+                                + "fetched_at=? WHERE candidate_id=?",
+                        NOW.toString(), rig.candidateId.value().toString()));
+                assertEquals(1, sql().update("UPDATE gen_attempt SET phase='CLOSED' "
+                                + "WHERE task_id=? AND attempt_no=1",
+                        rig.taskId.value().toString()));
+                assertEquals(1, sql().update("UPDATE gen_task SET state='SUCCEEDED', "
+                                + "available_count=1 WHERE task_id=?",
+                        rig.taskId.value().toString()));
+                return Unit.DONE;
+            }, ignored -> true));
+            fetcher.pending.complete(CandidateResults.failed(Code.PROVIDER_UNAVAILABLE,
+                    "late old failure"));
+
+            var late = pending.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertEquals(Status.FAILED, late.status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(TaskState.SUCCEEDED, rig.task().state());
+            assertEquals(AttemptRecord.Phase.CLOSED, rig.attempt().phase());
+            assertNotNull(rig.remote().fetchedAt());
         }
     }
 
@@ -543,7 +608,7 @@ class ResponseLandingTest {
         void addRemoteReference(String url) {
             await(support.write(session, () -> {
                 assertTrue(repository.insertRemoteImage(session, new RemoteImageRecord(
-                        candidateId, url, Media.PNG, 0, null, NOW, null)));
+                        candidateId, url, Media.PNG, 0, null, NOW, null, null)));
                 return CandidateResults.<Unit>ok(Unit.DONE);
             }, result -> result.status() == Status.OK));
         }
@@ -631,6 +696,19 @@ class ResponseLandingTest {
             return CompletableFuture.completedFuture(next != null ? next
                     : CandidateResults.failed(Code.PROVIDER_UNAVAILABLE,
                     "no fake download response"));
+        }
+    }
+
+    private static final class GateFetcher implements RemoteImageFetcher {
+        final AtomicInteger calls = new AtomicInteger();
+        final CompletableFuture<Result<RawImage>> pending = new CompletableFuture<>();
+        final CompletableFuture<Void> entered = new CompletableFuture<>();
+
+        @Override
+        public CompletionStage<Result<RawImage>> fetch(String sourceUrl, Media media) {
+            calls.incrementAndGet();
+            entered.complete(null);
+            return pending;
         }
     }
 }
