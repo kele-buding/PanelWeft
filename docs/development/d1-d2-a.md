@@ -1,6 +1,6 @@
 # D1～D2 模块 A 实现与自测记录
 
-2026-12-28 · 杨允喆（A）· [任务书 §5.2](development-acceptance-plan.md#s1) · 基线 `f04c856`（`feature/module-a` 快进到 main）。本记录覆盖 A-S1-01～A-S1-06 的本地实现与自动化断言；改动仅在 `asset-editor` 的源码与测试源集，未提交、未改其他模块或公共夹具。
+2026-12-28 · 杨允喆（A）· [任务书 §5.2](development-acceptance-plan.md#s1)。本阶段从 `main` 的 `f04c856` 开始，A-S1-01～06 已提交为 `2c74f5b`。下表保留 D1～D2 的实现记录，当前状态见[第二轮整改](#pr-18-第二轮评审整改)。
 
 | 任务 | 本地实现 | 主要自动化断言 |
 | --- | --- | --- |
@@ -11,7 +11,7 @@
 | A-S1-05 保存三类设定 | `SettingsEditorController`、`SettingsEditState`/`ReferenceSlot`、`SettingsEditorPane`（同一表单按类型切换）、`EditTab`（带 draft 的 Location 一律恢复草稿，含项目页「资产 + 草稿」菜单；带 plan/step 的 Location 在步骤交接接入前只显示阻断占位，不开放保存） | `SettingsEditorControllerTest`：空名零提交；首存建 v1 并回填 base/当前版/总数；同名 CHECK 取消/再确认/新 `Evidence` 建独立档案且原档案不变；同名确认后编辑使旧凭据失效；版本冲突展示 `Change(seen,current)`、取消保留输入、重定基准保留本地内容生成 v3 且 v2 历史不变；重载当前版本丢弃本地；草稿恢复与基准已变提示；历史 exact 只读；备注空白转 null；非脏时才随事件重读。`TabLifecycleTest`：资产+草稿 Location 恢复草稿而非正式当前版；计划步骤 Location 被阻断 |
 | A-S1-06 核对未决首存与冲突 | `SaveCoordinator` 四态状态机 + `PendingRecoveryCoordinator` + `SettingsEditorPane` 冲突/核对区；`EditTab` 打开时按原键恢复；恢复出的内层 CHECK 可用原 `Evidence` 确认，终态（含 CHECK/FAILED）都会移出未决表 | `SaveCoordinatorTest`：LOST_REPLY→UNKNOWN 后所有保存入口阻断且零新操作号，`receipt` 的 NO_RECORD/READ_FAILURE 保持待核对，原键 OK 只应用一次并确认交付；ROLLBACK 确定失败保留输入、新号重试成功；重开按 `pending` + 原 `DraftKey` 找回成功且不重复建版；重开恢复同名 CHECK 后确认只增一版。`TabLifecycleTest`：关闭标签丢弃迟到保存且不确认交付；离开同意序号过期拒绝丢弃；UNKNOWN 期间拒绝离开；重开按草稿 Location 恢复未决成功并更新 Location 为正式资产 |
 
-## 本地复验
+## D1～D2 初次复验（历史记录）
 
 Windows 11 x86-64、JDK 25 运行（`--release 21` 编译）、Maven Wrapper 3.9.11：
 
@@ -31,7 +31,7 @@ Windows 11 x86-64、JDK 25 运行（`--release 21` 编译）、Maven Wrapper 3.9
 
 ## PR #18 组长评审整改（2026-12-29）
 
-评审基于 `2c74f5b`，共 28 条行级意见。整改仍只改 `asset-editor` 源码与测试源集、本文件和 `d3-d4-a.md`，未改公共模块；保留原有提交历史。
+首轮评审基于 `2c74f5b`，共 28 条行级意见。下表记录 `c9a908f` 当时的处理方式。草稿改绑和页面交付等逻辑的后续修订见第二轮记录。
 
 | 评审项 | 修复方法 | 回归测试 |
 | --- | --- | --- |
@@ -64,20 +64,27 @@ Windows 11 x86-64、JDK 25 运行（`--release 21` 编译）、Maven Wrapper 3.9
 | P2 同名确认后果文案错误（#27） | `SettingsEditorPane.describeConflict` 按冻结快照是否带 `base` 区分「新建独立档案」与「为原资产 X 追加同名版本」；原 Evidence 校验不变 | `SettingsReviewTest.duplicatePromptExplainsActualTarget` |
 | P3 核对按钮统一提示已核对（#28） | `SettingsEditorPane.verifyMessage` 区分查询异常/失败、内层 PENDING、CHECK、FAILED、应用进行中与已应用；面板按结果反馈 | `SettingsReviewTest.verifyMessagesDistinguishOutcomes` |
 
-新增回归测试类：`SettingsReviewTest`(14)、`ProjectReviewTest`(10)、`BrowseReviewTest`(8)，新增测试替身：`QueuedUiScheduler`、`ToggleFailQueries`、`ToggleFailDrafts`、`ToggleFailProjects`、`ExceptionalSaveCommands`，并扩展 `DelayedDetailQueries`、`ProjectFlowDouble`、`RecordingWorkbench`。
+新增回归测试类：`SettingsReviewTest`(14)、`ProjectReviewTest`(10)、`BrowseReviewTest`(9)，新增测试替身：`QueuedUiScheduler`、`ToggleFailQueries`、`ToggleFailDrafts`、`ToggleFailProjects`、`ExceptionalSaveCommands`，并扩展 `DelayedDetailQueries`、`ProjectFlowDouble`、`RecordingWorkbench`。
 
-### 本轮执行结果与待联调
+### 第一轮执行结果（历史记录）
 
 - 环境：Windows 11 x86-64，JDK 25 运行（`--release 21`），Maven Wrapper 3.9.11，离线依赖。
-- `.\mvnw.cmd -o -B -ntp -pl asset-editor -am test`：asset-editor 137 项全部通过（原 104 + 新增 33），失败/错误/跳过 0；上游 core-api/persistence/core/ui-common 及其测试通过。
+- `.\mvnw.cmd -o -B -ntp -pl asset-editor -am test`：asset-editor 137 项全部通过（S1 原 63 + S2 新增 41 + 首轮回归 33），失败/错误/跳过 0；本次模块构建还包含 core-api、test-support 与 ui-common。
 - `.\mvnw.cmd -o -B -ntp verify`：9 个模块全部 SUCCESS（结果见提交前记录）。
-- 以上均为控制器/状态机与模块替身的 headless 验证；真实 JavaFX 实窗、真实 Core SQLite 持久事务与 app 全量装配仍属待联调项（见下节与 `d3-d4-a.md`），不以此替代实窗验证。
+- 第一轮的模块验证只覆盖控制器、状态机与模块替身。当时尚未执行真实 Core 与 JavaFX 专项。
 - 提交：`c9a908f`（feature/module-a，PR #18）；GitHub Actions [PR 检查](https://github.com/kele-buding/PanelWeft/actions/runs/52339742627) 中 `verify (ubuntu-latest)`、`verify (windows-latest)` 与 `notify` 均通过。28 条评审线程已逐项回复。
 
-## 暂缓 / 待联调（未做，不虚报）
+## PR #18 第二轮评审整改
 
-- **app 装配接线待组长**：`PanelWeftApplication` 仍调用 `EvidenceViews.install(runtime, host)`（`StartViews` 占 PROJECTS/SETTINGS + 占位 LIBRARY 入口），按职责边界 A 未改 `app`。main 已提供 `EvidenceViews.install(…, projects, library, tasks, pages, settings, tools, providers)` 全量装配重载，需组长把 `AssetEditorModule.contributions()` 的三类贡献（`ProjectNavigation`/`LibraryNavigation`、两个工具面板、`EditorTabProvider` 的 PROJECTS/LIBRARY/EDIT）传入并补齐其余视图；真实 `FxWorkbench` 的 JavaFX 冒烟（A-DD-T41 实窗部分）在此之后执行，当前仅用记录型 `Workbench` 做了 headless 注册/路由/关闭断言。
-- **真实显示环境 UI 冒烟未执行**：本机未启动 JavaFX 显示会话；所有 JavaFX 节点延迟到 `content()` 创建，控制器/状态机测试不依赖显示。按 V-A06 记录为待补，不标通过。
-- **D3+ 内容不在本批**：参考图选择器/受控预览（W03 后半，D4；届时按 `ui-design-guidelines` 由装配层传入共享 `ThumbnailService`，当前 `EditorServices` 仍是设计中的 10 项）、TXT/原文/章节/脚本/分镜编辑器（W06～W09）、图片批量导入与手修（W05）、离开三选一完整交互/计划步骤/撤销重做（W10/W11）均未实现；工具面板仅开放角色/场景/道具新建，其他编辑类型在 `EditTab` 显示「后续阶段接入」占位，计划步骤定位显示阻断占位。
-- **夹具限制**：`InMemoryContractFixture` 无停用资产，`includeDisabled` 只断言 `Filter` 构造与传参，真实 Core 的停用隐藏/显式可查待联调；真实 Core 的整书/分镜草稿交错（T33/T34/T37 的后续部分）待 D3+ 接入 `StructureFlowDouble`/`StructuredDraftDouble`。
-- **其他角色**：B 的 D1～D2 增量未合入 main；模块 A 的 D1～D2 不依赖 B。真实 Core 的文本保存/回执/pending/acknowledge 已按 main 接口接入；结构/计划/资源预算接口的联调随对应开发日进行。
+复审基线为 `feature/module-a` 的 `ea79597`，对应 `main` 的 `f04c856`。本节更新第一轮表中 #4、#5、#7、#8、#12～15、#19、#26 的适用范围。完整的 [A18-01～07 整改表与联验步骤](d3-d4-a.md#pr-18-第二轮评审整改) 记录了 D1～D4 的现状。
+
+- **A18-01 FIXED**　`1827b41` 将本轮改绑的输入序号、原快照和新基准快照一起冻结。正式回执到达后，先等在途暂存和必要的回读结束。读、放弃或写入返回时重新校验编辑器与代次，始终成对取最新序号和内容。只有确知属于本稿的未绑定设定首存旧稿才先放弃，已有资产以更高序号替换，保留画格资源占用。未知来源或更高序号的持久稿不得覆盖。关键应用失败保留输入和原操作号，暂不确认交付。
+- **VERIFIED**　已有 `SaveCoordinator.dispatch` 对 `save` 和 `saveNovel` 使用 `guardWrite`，同步异常或无结果保留原键。第二轮补齐图片路径，保留普通只读查询的错误语义。旧的 137 项测试仍全部通过。
+- **回归证据**　`DraftRebindReviewTest` 的 13 项覆盖第 8 次提交、第 9 次触发改绑、第 10 次在读期间输入，以及放弃和写入期间编辑、未知结果核对、失败重试、关闭后回调。真实 SQLite 中正式 V2 保留第 8 次内容，重开后能读到以 V2 为基准的第 10 次未正式保存稿，续存为 V3。
+- **本轮验证**　macOS、JDK 21 跑了 3 轮模块测试，每轮 200 项。根工程 `clean verify` 共 475 项，含冻结契约及模块边界检查，失败、错误、跳过均为 0。独立 JavaFX 窗口使用真实 Core 和记录型工作台验证部分交互。
+
+## 组长联调与尚未覆盖的路径
+
+- **BLOCKED**　`PanelWeftApplication` 仍使用双参数 `EvidenceViews.install`。联合装配需传入真实 `EditorServices`，从 `AssetEditorModule.contributions()` 取项目和资料库导航、两个工具面板，以及提供 PROJECTS、LIBRARY、EDIT 的标签页提供者，配齐其他视图后调用全量重载。真实工作台的 A-DD-T41 实窗部分和 V-A06 仍待验收。
+- **NOT RUN**　停用资产的真实过滤、没有持久草稿时通过工作台未决面板核对首存、跨项目关闭整组标签及恢复尚未联验。首存恢复时，有稿才能通过 `RouteChecks` 打开草稿，无稿需先核对原键再定位正式绑定。
+- **DEFERRED**　参考图、TXT、整书章节、图片导入与手修已在 A-S2 实现。D5 及以后工作另开分支，计划步骤编辑仍保持阻断。
