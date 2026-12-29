@@ -1,8 +1,6 @@
 package org.panelweft.editor.service;
 
 import java.util.ArrayList;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,7 +12,6 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
-import org.panelweft.api.Binding;
 import org.panelweft.api.Code;
 import org.panelweft.api.Evidence;
 import org.panelweft.api.ImportImage;
@@ -25,7 +22,6 @@ import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.PreparedImage;
-import org.panelweft.api.Problem;
 import org.panelweft.api.Progress;
 import org.panelweft.api.ProjectService;
 import org.panelweft.api.Query;
@@ -42,6 +38,7 @@ import org.panelweft.editor.model.ImportItemInput;
 import org.panelweft.editor.model.ImportItemState;
 import org.panelweft.editor.model.ImportPhase;
 import org.panelweft.editor.runtime.UiScheduler;
+import org.panelweft.ui.ReceiptDelivery;
 
 /**
  * F04-A4 image import controller. One batch fixes its kind and UUID; rows run serially in
@@ -61,11 +58,10 @@ public final class ImageImportController implements AutoCloseable {
     private final Runnable listener;
 
     private ImportBatchState batch;
-    private Job<Unit> batchJob;
     private UUID jobId;
     private JobControl jobControl;
     private CompletableFuture<Result<Unit>> batchDone;
-    private final Map<UUID, CompletableFuture<Result<Receipt>>> answers = new HashMap<>();
+    private final Map<OpKey, CompletableFuture<Result<Lookup>>> verifications = new HashMap<>();
     private boolean closed;
 
     public ImageImportController(Session session, ResourceService resources, AssetCommandService commands,
@@ -86,21 +82,31 @@ public final class ImageImportController implements AutoCloseable {
     public boolean closed() { return closed; }
     public boolean running() { return batch != null && batch.running(); }
     public boolean hasPendingUnknown() {
-        return batch != null && batch.items().stream().anyMatch(item -> item.phase() == ImportPhase.UNKNOWN);
+        return batch != null && batch.pendingCount() > 0;
     }
-    /** True while an unsubmitted hand-edit-like row is still being prepared or confirmed. */
+
+    public String leaveBlockReason() {
+        return batch == null ? null : batch.leaveBlockReason();
+    }
+
     public boolean dirty() {
-        return batch != null && (batch.running() || batch.active() || batch.count(ImportPhase.WAITING) > 0
-                || batch.items().stream().anyMatch(item -> item.phase() == ImportPhase.NEEDS_CONFIRM
-                && !item.abandoned()));
+        return leaveBlockReason() != null;
     }
 
     private void changed() {
-        if (!closed) listener.run();
+        if (live()) listener.run();
     }
 
     private boolean live() {
         return !closed && alive.getAsBoolean();
+    }
+
+    private boolean owns(ImportBatchState owner, ImportItemState item) {
+        return live() && owner != null && owner == batch && item != null && owner.items().contains(item);
+    }
+
+    public boolean verifying(ImportItemState item) {
+        return item != null && verifications.containsKey(item.currentKey());
     }
 
     private void report() {
@@ -113,17 +119,16 @@ public final class ImageImportController implements AutoCloseable {
         }
     }
 
-    /** Validates and starts one serial batch. Rejects while another batch is running. */
+    /** A stopped job may still own unresolved operations or preparations. */
     public Result<Unit> startBatch(Kind kind, List<ImportItemInput> inputs) {
-        if (closed) return EditorResults.failed(Code.SESSION_INVALID, "导入标签已关闭");
+        if (!live()) return EditorResults.failed(Code.SESSION_INVALID, "导入标签已关闭");
+        String blocked = leaveBlockReason();
+        if (blocked != null) return EditorResults.failed(Code.STATE_CONFLICT, blocked);
         if (kind != Kind.IMAGE && kind != Kind.FRAME) {
             return EditorResults.failed(Code.INVALID_ARGUMENT, "导入类型只能是素材或画格", "kind");
         }
         if (inputs == null || inputs.isEmpty()) {
             return EditorResults.failed(Code.INVALID_ARGUMENT, "至少选择一个文件", "files");
-        }
-        if (batch != null && batch.running()) {
-            return EditorResults.failed(Code.STATE_CONFLICT, "仍有导入批次在进行");
         }
         var rows = new ArrayList<ImportItemState>();
         for (ImportItemInput input : inputs) {
@@ -132,39 +137,46 @@ public final class ImageImportController implements AutoCloseable {
             }
             rows.add(new ImportItemState(input));
         }
-        batch = new ImportBatchState(kind, rows);
-        batch.running(true);
-        batchDone = new CompletableFuture<>();
+        var owner = new ImportBatchState(kind, rows);
+        var done = new CompletableFuture<Result<Unit>>();
+        batch = owner;
+        owner.running(true);
+        batchDone = done;
+        jobControl = null;
+        jobId = null;
         changed();
         try {
-            Job<Unit> job = tasks.submit(session, "导入图片（" + batch.total() + " 项）", true, control -> {
-                jobControl = control;
-                ui.run(this::startNext);
-                return batchDone;
+            Job<Unit> job = tasks.submit(session, "导入图片（" + owner.total() + " 项）", true, control -> {
+                ui.run(() -> {
+                    if (!live() || batch != owner || done.isDone()) return;
+                    jobControl = control;
+                    startNext();
+                });
+                return done;
             });
-            batchJob = job;
-            jobId = job.id();
+            if (batch == owner) jobId = job.id();
             EditorResults.guard(job.completion()).whenComplete((result, error) -> ui.run(() -> {
-                if (closed || batch == null || batchDone == null) return;
-                if (!batchDone.isDone()) {
-                    // The task layer ended the job early (cancelled or session invalid).
-                    if (result == null || result.status() != Status.OK) {
-                        markRemainingNotStarted();
-                        finishBatch();
-                    }
+                if (!live() || batch != owner || done.isDone()) return;
+                if (result == null || result.status() != Status.OK) {
+                    owner.cancelRequested(true);
+                    markRemainingNotStarted();
+                    maybeFinish();
                 }
             }));
         } catch (RuntimeException failure) {
-            batch.running(false);
-            batchDone.complete(EditorResults.failed(Code.INTERNAL, "无法启动导入"));
-            changed();
+            if (batch == owner) {
+                owner.cancelRequested(true);
+                markRemainingNotStarted();
+                done.complete(EditorResults.failed(Code.INTERNAL, "无法启动导入"));
+                maybeFinish();
+            }
             return EditorResults.failed(Code.INTERNAL, "无法启动导入");
         }
         return EditorResults.ok(Unit.DONE);
     }
 
     private void startNext() {
-        if (!live() || batch == null) return;
+        if (!live() || !running() || batch.active()) return;
         if (batch.cancelRequested() || (jobControl != null && jobControl.cancellationRequested())) {
             batch.cancelRequested(true);
             markRemainingNotStarted();
@@ -187,239 +199,194 @@ public final class ImageImportController implements AutoCloseable {
             startNext();
             return;
         }
-        final ImportItemState target = next;
-        target.phase(ImportPhase.PREPARING);
-        target.problem(null);
+        prepare(next, batch);
+    }
+
+    private CompletionStage<Result<Receipt>> prepare(ImportItemState item, ImportBatchState owner) {
+        item.phase(ImportPhase.PREPARING);
+        item.problem(null);
         changed();
         report();
-        final ImportBatchState owner = batch;
-        EditorResults.guard(resources.prepare(session, target.input().sourceFile())).whenComplete((prep, error) ->
-                ui.run(() -> {
-                    if (!live() || batch != owner || target.phase() != ImportPhase.PREPARING) {
-                        if (prep != null && prep.status() == Status.OK && prep.value() != null
-                                && (closed || batch != owner)) {
-                            // A late preparation belongs to a dead view: release only it.
-                            releaseQuietly(prep.value().preparation());
-                        }
-                        return;
+        return ui.deliver(() -> owns(owner, item) && item.phase() == ImportPhase.PREPARING
+                ? EditorResults.guard(resources.prepare(session, item.input().sourceFile()))
+                : EditorResults.<PreparedImage>completedFailure(Code.SESSION_INVALID))
+                .handle((result, error) -> error == null ? result
+                        : EditorResults.<PreparedImage>failed(Code.PERSISTENCE_ERROR))
+                .thenCompose(result -> {
+                    if (!owns(owner, item) || item.phase() != ImportPhase.PREPARING) {
+                        // This late preparation was never submitted. No other hold belongs to us.
+                        if (result.status() == Status.OK) releaseQuietly(result.value().preparation());
+                        return EditorResults.completedFailure(Code.SESSION_INVALID);
                     }
-                    if (prep == null || prep.status() != Status.OK) {
-                        target.phase(ImportPhase.FAILED);
-                        target.problem(prep == null ? EditorResults.problem(Code.PERSISTENCE_ERROR, "准备图片失败", null)
-                                : prep.problem());
-                        changed();
+                    if (result.status() != Status.OK) {
+                        item.phase(ImportPhase.FAILED);
+                        item.problem(result.problem());
                         afterItemSettled();
-                        return;
+                        return EditorResults.completed(new Result<>(result.status(), null, result.problem()));
                     }
-                    PreparedImage prepared = prep.value();
-                    target.prepared(prepared);
-                    if (prepared.extensionMismatch() && !target.formatConfirmed()) {
-                        target.phase(ImportPhase.WAITING_FORMAT);
+                    item.prepared(result.value());
+                    item.preparationReleased(false);
+                    item.formatConfirmed(false);
+                    if (item.prepared().extensionMismatch()) {
+                        item.phase(ImportPhase.WAITING_FORMAT);
                         changed();
                         report();
-                        return;
+                        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "请先确认实际格式"));
                     }
-                    submitPrepared(target, owner, null);
-                }));
+                    return submitPrepared(item, owner, null);
+                });
     }
 
     /** Confirms the detected format difference for the current row and continues the serial batch. */
     public Result<Unit> confirmFormat(ImportItemState item) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.failed(Code.INVALID_ARGUMENT, "导入项不属于当前批次");
-        }
-        if (item.phase() != ImportPhase.WAITING_FORMAT || item.prepared() == null) {
+        if (!owns(batch, item)) return EditorResults.failed(Code.INVALID_ARGUMENT, "导入项不属于当前批次");
+        if (item.phase() != ImportPhase.WAITING_FORMAT || item.prepared() == null || !item.editable()) {
             return EditorResults.failed(Code.STATE_CONFLICT, "当前项不在等待格式确认");
         }
         item.formatConfirmed(true);
-        changed();
         submitPrepared(item, batch, null);
         return EditorResults.ok(Unit.DONE);
     }
 
-    private void submitPrepared(ImportItemState item, ImportBatchState owner, Evidence evidence) {
-        if (item.prepared() == null) {
-            item.phase(ImportPhase.FAILED);
-            item.problem(EditorResults.problem(Code.STATE_CONFLICT, "尚未准备图片", null));
-            changed();
-            afterItemSettled();
-            return;
-        }
-        if (item.prepared().extensionMismatch() && !item.formatConfirmed()) {
-            item.phase(ImportPhase.WAITING_FORMAT);
-            changed();
-            return;
-        }
-        OperationId opId = new OperationId(UUID.randomUUID());
-        OpKey key = new OpKey(session.project(), Action.IMPORT_IMAGE, opId);
-        item.currentKey(key);
-        item.problem(null);
-        item.abandoned(false);
-        item.phase(ImportPhase.SUBMITTING);
-        changed();
+    private CompletionStage<Result<Receipt>> submitPrepared(ImportItemState item, ImportBatchState owner,
+                                                             Evidence evidence) {
+        // Build and validate the full request before entering the formal write boundary.
+        var opId = new OperationId(UUID.randomUUID());
+        var key = new OpKey(session.project(), Action.IMPORT_IMAGE, opId);
         var write = new Write(session, opId, evidence, null, null);
         var image = new ImportImage(owner.batchId(), owner.kind(), item.prepared().image().id(),
                 item.prepared().preparation(), item.name().strip(), blankToNull(item.sourceNote()),
                 blankToNull(item.changeNote()), item.prepared().extensionMismatch() && item.formatConfirmed());
-        EditorResults.guard(commands.importImage(write, image)).whenComplete((result, error) ->
-                ui.run(() -> onImportResult(item, owner, result)));
+        item.currentKey(key);
+        item.problem(null);
+        item.phase(ImportPhase.SUBMITTING);
+        changed();
+        return ui.deliver(() -> owns(owner, item) && key.equals(item.currentKey())
+                && item.phase() == ImportPhase.SUBMITTING
+                ? EditorResults.guardWrite(commands.importImage(write, image))
+                : EditorResults.<Receipt>completedFailure(Code.SESSION_INVALID))
+                .handle((reply, error) -> {
+                    if (!owns(owner, item) || !key.equals(item.currentKey())
+                            || item.phase() != ImportPhase.SUBMITTING) return EditorResults.failed(Code.SESSION_INVALID);
+                    // A throw from importImage itself cannot prove that dispatch never happened.
+                    Result<Receipt> result = error == null ? validated(key, reply)
+                            : EditorResults.failed(Code.PENDING, "导入结果待核对");
+                    applyResult(item, owner, result, false);
+                    return result;
+                });
     }
 
-    /**
-     * Public single-row submission entry used by D8 callers and tests. Only a prepared,
-     * not-yet-submitting row of the current batch is accepted; an UNKNOWN row never gets a
-     * new key. The returned future completes with this confirmation's result.
-     */
+    /** Reconfirmation may use only the displayed evidence and the same prepared row. */
     public CompletionStage<Result<Receipt>> submitOne(ImportItemState item, ImportBatchState owner,
                                                       Evidence evidence) {
-        if (!live() || owner == null || batch != owner || item == null || !owner.items().contains(item)) {
-            return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
+        if (!owns(owner, item)) return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
+        if (item.phase() != ImportPhase.NEEDS_CONFIRM || !item.editable() || item.prepared() == null
+                || item.preparationReleased() || item.problem() == null || evidence == null
+                || !evidence.equals(item.problem().evidence()) || !item.currentKey().id().equals(evidence.prior())) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "请先核对原导入结果"));
         }
-        if (item.phase() == ImportPhase.SUBMITTING || item.phase() == ImportPhase.UNKNOWN) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
-                    item.phase() == ImportPhase.UNKNOWN ? "原导入结果待核对，禁止换号重提" : "正在提交"));
-        }
-        if (item.prepared() == null || item.preparationReleased()) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少有效准备"));
-        }
-        if (evidence != null && (item.phase() != ImportPhase.NEEDS_CONFIRM || item.problem() == null)) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有可确认的同名结果"));
-        }
-        CompletableFuture<Result<Receipt>> answer = new CompletableFuture<>();
-        answers.put(item.rowKey(), answer);
-        submitPrepared(item, owner, evidence);
-        return answer;
+        return submitPrepared(item, owner, evidence);
     }
 
-    /** Confirms a DUPLICATE_NAME CHECK with a fresh OperationId and the displayed Evidence. */
     public CompletionStage<Result<Receipt>> confirmDuplicate(ImportItemState item) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
-        }
-        if (item.phase() != ImportPhase.NEEDS_CONFIRM || item.problem() == null
-                || item.problem().code() != Code.DUPLICATE_NAME || item.problem().evidence() == null) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待确认的同名结果"));
-        }
-        return submitOne(item, batch, item.problem().evidence());
+        if (!owns(batch, item)) return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
+        return submitOne(item, batch, item.problem() == null ? null : item.problem().evidence());
     }
 
-    private void onImportResult(ImportItemState item, ImportBatchState owner, Result<Receipt> raw) {
-        if (closed || batch != owner || !owner.items().contains(item) || item.phase() != ImportPhase.SUBMITTING) {
-            return;
+    /** IMPORT_IMAGE creates one asset, without an editor DraftMark. Never ACK an unrelated result. */
+    private static Result<Receipt> validated(OpKey key, Result<Receipt> result) {
+        if (result.status() == Status.OK) {
+            Receipt receipt = result.value();
+            if (!key.equals(receipt.key()) || receipt.versions().size() != 1
+                    || receipt.versions().getFirst().local() != null) {
+                return EditorResults.failed(Code.PENDING, "导入回执与原操作不符，请核对");
+            }
+        } else if (result.status() == Status.CHECK) {
+            Evidence evidence = result.problem().evidence();
+            if (result.problem().code() != Code.DUPLICATE_NAME || evidence == null
+                    || !key.id().equals(evidence.prior())) {
+                return EditorResults.failed(Code.PENDING, "导入确认依据与原操作不符，请核对");
+            }
         }
-        Result<Receipt> result = raw == null ? EditorResults.failed(Code.INTERNAL, "导入未返回结果") : raw;
-        CompletableFuture<Result<Receipt>> answer = answers.remove(item.rowKey());
+        return result;
+    }
+
+    /** Apply exactly once, regardless of whether the outcome came from the write or its receipt. */
+    private void applyResult(ImportItemState item, ImportBatchState owner, Result<Receipt> result,
+                             boolean fromLookup) {
+        item.problem(result.problem());
         switch (result.status()) {
             case OK -> {
-                item.phase(ImportPhase.SUCCESS);
-                item.problem(null);
                 item.receipt(result.value());
-                Binding binding = result.value().versions().isEmpty() ? null : result.value().versions().getFirst();
-                item.savedRef(binding == null ? null : binding.saved());
-                item.abandoned(false);
-                acknowledge(item.currentKey(), Status.OK);
-                changed();
-                if (answer != null) answer.complete(result);
-                afterItemSettled();
+                item.savedRef(result.value().versions().getFirst().saved());
+                item.phase(ImportPhase.SUCCESS);
             }
-            case CHECK -> {
-                item.phase(ImportPhase.NEEDS_CONFIRM);
-                item.problem(result.problem());
-                acknowledge(item.currentKey(), Status.CHECK);
-                changed();
-                if (answer != null) answer.complete(result);
-            }
+            case CHECK -> item.phase(ImportPhase.NEEDS_CONFIRM);
             case FAILED -> {
                 item.phase(ImportPhase.FAILED);
-                item.problem(result.problem());
-                acknowledge(item.currentKey(), Status.FAILED);
-                if (result.problem() != null && result.problem().code() == Code.SESSION_INVALID) {
-                    owner.cancelRequested(true);
-                }
-                changed();
-                if (answer != null) answer.complete(result);
-                releaseThen(item, owner, this::afterItemSettled);
+                if (result.problem().code() == Code.SESSION_INVALID) owner.cancelRequested(true);
             }
             case UNKNOWN -> {
                 item.phase(ImportPhase.UNKNOWN);
-                item.problem(result.problem() != null ? result.problem()
-                        : EditorResults.problem(Code.PENDING, "导入结果待核对", null));
-                // Keep currentKey and the preparation protected; never acknowledge or resubmit.
-                changed();
-                if (answer != null) answer.complete(result);
                 afterItemSettled();
+                return;
             }
+        }
+        item.pendingDelivery(result);
+        acknowledge(item, owner, fromLookup);
+        if (result.status() == Status.FAILED) {
+            release(item, owner);
+        } else if (result.status() == Status.OK) {
+            afterItemSettled();
         }
     }
 
-    /** Only verifies the original key of an UNKNOWN row; never submits a new operation. */
+    /** Only verifies the original key. Complete callers after the UI has applied that row's result. */
     public CompletionStage<Result<Lookup>> verifyItem(ImportItemState item) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
-        }
+        if (!owns(batch, item)) return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
         if (item.phase() != ImportPhase.UNKNOWN || item.currentKey() == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待核对的导入项"));
         }
-        final OpKey key = item.currentKey();
-        return EditorResults.guard(commands.receipt(new Query(session, UUID.randomUUID()), key))
-                .whenComplete((lookup, error) -> ui.run(() -> {
-                    if (!live() || batch == null || item.phase() != ImportPhase.UNKNOWN
-                            || !key.equals(item.currentKey())) return;
-                    if (lookup == null || lookup.status() != Status.OK) return;
-                    Result<Receipt> inner = lookup.value().outcome();
-                    if (inner.status() == Status.UNKNOWN) return;
-                    applyLookup(item, inner);
-                }));
-    }
-
-    private void applyLookup(ImportItemState item, Result<Receipt> inner) {
-        switch (inner.status()) {
-            case OK -> {
-                item.phase(ImportPhase.SUCCESS);
-                item.problem(null);
-                item.receipt(inner.value());
-                Binding binding = inner.value().versions().isEmpty() ? null : inner.value().versions().getFirst();
-                item.savedRef(binding == null ? null : binding.saved());
-                acknowledge(item.currentKey(), Status.OK);
-                changed();
-                afterItemSettled();
-            }
-            case CHECK -> {
-                item.phase(ImportPhase.NEEDS_CONFIRM);
-                item.problem(inner.problem());
-                acknowledge(item.currentKey(), Status.CHECK);
-                changed();
-            }
-            case FAILED -> {
-                item.phase(ImportPhase.FAILED);
-                item.problem(inner.problem());
-                acknowledge(item.currentKey(), Status.FAILED);
-                changed();
-                releaseThen(item, batch, this::afterItemSettled);
-            }
-            case UNKNOWN -> {
-                item.phase(ImportPhase.UNKNOWN);
-            }
-        }
+        var owner = batch;
+        var key = item.currentKey();
+        var existing = verifications.get(key);
+        if (existing != null) return existing;
+        var answer = new CompletableFuture<Result<Lookup>>();
+        verifications.put(key, answer);
+        changed();
+        ui.deliver(() -> owns(owner, item) && key.equals(item.currentKey()) && item.phase() == ImportPhase.UNKNOWN
+                ? EditorResults.guard(commands.receipt(new Query(session, UUID.randomUUID()), key))
+                : EditorResults.<Lookup>completedFailure(Code.SESSION_INVALID))
+                .whenComplete((read, error) -> {
+                    verifications.remove(key, answer);
+                    if (!owns(owner, item) || !key.equals(item.currentKey()) || item.phase() != ImportPhase.UNKNOWN) {
+                        answer.complete(EditorResults.failed(Code.SESSION_INVALID));
+                        return;
+                    }
+                    Result<Lookup> result = error == null ? read : EditorResults.failed(Code.PERSISTENCE_ERROR);
+                    if (result.status() == Status.OK && !key.equals(result.value().key())) {
+                        result = EditorResults.failed(Code.OPERATION_MISMATCH);
+                    }
+                    if (result.status() == Status.OK) {
+                        var outcome = validated(key, result.value().outcome());
+                        if (outcome != result.value().outcome()) result = EditorResults.ok(new Lookup(key, outcome));
+                        applyResult(item, owner, outcome, true);
+                    } else {
+                        item.problem(result.problem());
+                        changed();
+                    }
+                    answer.complete(result);
+                });
+        return answer;
     }
 
     private void afterItemSettled() {
         if (!live() || batch == null) return;
         changed();
+        if (!running()) return;
         report();
-        ImportBatchState owner = batch;
-        boolean waiting = false;
-        for (ImportItemState item : owner.items()) {
-            if (item.phase() == ImportPhase.WAITING) { waiting = true; break; }
-        }
-        if (waiting && !owner.cancelRequested()) {
-            startNext();
-        } else if (owner.cancelRequested()) {
-            markRemainingNotStarted();
-            maybeFinish();
-        } else {
-            maybeFinish();
-        }
+        // An earlier UNKNOWN row can settle while a later row is still in flight.
+        if (!batch.active()) startNext();
     }
 
     private void maybeFinish() {
@@ -430,8 +397,6 @@ public final class ImageImportController implements AutoCloseable {
 
     private void finishBatch() {
         if (batch == null) return;
-        batch.cancelRequested(true);
-        markRemainingNotStarted();
         if (batch.running()) {
             batch.running(false);
             changed();
@@ -469,47 +434,32 @@ public final class ImageImportController implements AutoCloseable {
         if (!batch.active()) maybeFinish();
     }
 
-    /**
-     * Abandons only the current paused row (format difference or duplicate CHECK) and
-     * releases its own unconsumed preparation. Submitting/UNKNOWN rows are never abandoned.
-     */
+    /** Nonblocking compatibility entry. An outstanding release is never reported as successful. */
     public Result<Unit> abandonItem(ImportItemState item) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.failed(Code.INVALID_ARGUMENT, "导入项不属于当前批次");
+        return abandonItemAsync(item).toCompletableFuture()
+                .getNow(EditorResults.failed(Code.PENDING, "正在释放准备资源"));
+    }
+
+    /** Explicit abandonment or retry of the original release, never a new import. */
+    public CompletionStage<Result<Unit>> abandonItemAsync(ImportItemState item) {
+        if (!owns(batch, item)) return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
+        if (item.releasing() || item.pendingDelivery() != null || (!item.awaitingDecision()
+                && !(item.phase() == ImportPhase.FAILED && item.releaseProblem() != null))) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前项不能放弃"));
         }
-        if (item.phase() == ImportPhase.SUBMITTING || item.phase() == ImportPhase.UNKNOWN) {
-            return EditorResults.failed(Code.STATE_CONFLICT, "提交中或待核对项不能放弃");
-        }
-        if (item.phase() != ImportPhase.WAITING_FORMAT && item.phase() != ImportPhase.NEEDS_CONFIRM) {
-            return EditorResults.failed(Code.STATE_CONFLICT, "当前项不在等待确认");
-        }
-        item.abandoned(true);
-        item.phase(ImportPhase.FAILED);
-        item.problem(EditorResults.problem(Code.CANCELLED, "本项已放弃", null));
-        changed();
-        releaseThen(item, batch, this::afterItemSettled);
-        return EditorResults.ok(Unit.DONE);
+        return release(item, batch);
     }
 
     /** Updates the editable fields of a row that has not been submitted or is awaiting a decision. */
     public Result<Unit> updateItem(ImportItemState item, String name, String sourceNote, String changeNote) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.failed(Code.INVALID_ARGUMENT, "导入项不属于当前批次");
-        }
-        if (item.phase() == ImportPhase.SUBMITTING || item.phase() == ImportPhase.UNKNOWN
-                || item.phase() == ImportPhase.PREPARING) {
-            return EditorResults.failed(Code.STATE_CONFLICT, "当前项已提交或待核对");
-        }
-        boolean wasConfirm = item.phase() == ImportPhase.NEEDS_CONFIRM;
+        if (!owns(batch, item)) return EditorResults.failed(Code.INVALID_ARGUMENT, "导入项不属于当前批次");
+        if (!item.editable()) return EditorResults.failed(Code.STATE_CONFLICT, "当前项已提交或待核对");
+        if (name == null || name.isBlank()) return EditorResults.failed(Code.INVALID_ARGUMENT, "名称不能为空", "name");
         item.name(name);
         item.sourceNote(sourceNote);
         item.changeNote(changeNote);
-        if (wasConfirm) {
-            item.currentKey(null);
-            item.problem(null);
-            item.abandoned(false);
-            changed();
-            // Name or notes changed: old evidence is no longer valid; submit a fresh operation.
+        if (item.phase() == ImportPhase.NEEDS_CONFIRM) {
+            // The previous CHECK is delivered. Changed fields invalidate its evidence.
             submitPrepared(item, batch, null);
         } else {
             changed();
@@ -517,61 +467,94 @@ public final class ImageImportController implements AutoCloseable {
         return EditorResults.ok(Unit.DONE);
     }
 
-    /** Re-submits a definitely failed row that still owns a live preparation, with a new key. */
+    public boolean canRetry(ImportItemState item) {
+        return owns(batch, item) && !batch.running() && !batch.active() && item.phase() == ImportPhase.FAILED
+                && !item.abandoned() && item.pendingDelivery() == null && !item.pendingCleanup()
+                && item.preparationReleased() && !item.name().isBlank();
+    }
+
+    /** A definite, delivered failure releases its hold. A new attempt must prepare the file again. */
     public CompletionStage<Result<Receipt>> retryItem(ImportItemState item) {
-        if (!live() || batch == null || item == null || !batch.items().contains(item)) {
-            return EditorResults.completedFailure(Code.INVALID_ARGUMENT);
-        }
-        if (item.phase() != ImportPhase.FAILED || item.abandoned()
-                || item.prepared() == null || item.preparationReleased()) {
+        if (!canRetry(item)) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前项不能重试"));
         }
-        if (item.name().strip().isEmpty()) {
-            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "名称不能为空", "name"));
-        }
-        CompletableFuture<Result<Receipt>> answer = new CompletableFuture<>();
-        answers.put(item.rowKey(), answer);
-        item.currentKey(null);
-        item.problem(null);
-        submitPrepared(item, batch, null);
-        return answer;
+        return prepare(item, batch);
     }
 
     public CompletionStage<Result<Receipt>> confirmDuplicateFor(ImportItemState item) {
         return confirmDuplicate(item);
     }
 
-    private void releaseThen(ImportItemState item, ImportBatchState owner, Runnable after) {
+    private CompletionStage<Result<Unit>> release(ImportItemState item, ImportBatchState owner) {
         PreparedImage prepared = item.prepared();
-        if (prepared == null || item.preparationReleased()) {
-            after.run();
-            return;
+        if (prepared == null || item.preparationReleased() || item.releasing()
+                || (!item.awaitingDecision() && item.phase() != ImportPhase.FAILED)) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
         }
-        EditorResults.guard(resources.release(session, prepared.preparation())).whenComplete((result, error) ->
-                ui.run(() -> {
-                    if (result != null && result.status() == Status.OK) {
+        item.releasing(true);
+        item.releaseProblem(null);
+        changed();
+        return ui.deliver(() -> owns(owner, item) && item.prepared() == prepared
+                ? EditorResults.guardWrite(resources.release(session, prepared.preparation()))
+                : EditorResults.<Unit>completedFailure(Code.SESSION_INVALID))
+                .handle((reply, error) -> {
+                    if (!owns(owner, item) || item.prepared() != prepared) return EditorResults.failed(Code.SESSION_INVALID);
+                    Result<Unit> result = error == null ? reply : EditorResults.failed(Code.PERSISTENCE_ERROR);
+                    item.releasing(false);
+                    if (result.status() == Status.OK) {
                         item.preparationReleased(true);
+                        if (item.awaitingDecision()) {
+                            item.abandoned(true);
+                            item.phase(ImportPhase.FAILED);
+                            item.problem(EditorResults.problem(Code.CANCELLED, "本项已放弃", null));
+                        }
+                    } else {
+                        item.releaseProblem(result.problem());
                     }
-                    changed();
-                    after.run();
-                }));
+                    afterItemSettled();
+                    return result;
+                });
     }
 
     private void releaseQuietly(org.panelweft.api.PreparationId preparation) {
         try {
             EditorResults.guard(resources.release(session, preparation));
         } catch (RuntimeException ignored) {
-            // Best-effort cleanup of a late preparation.
+            // Best-effort cleanup of a late preparation. Core reclaims orphaned holds on reopen.
         }
     }
 
-    private void acknowledge(OpKey key, Status status) {
-        if (key == null) return;
-        try {
-            EditorResults.guard(projects.acknowledge(Optional.of(session), key, status));
-        } catch (RuntimeException ignored) {
-            // Delivery confirmation failure does not change the applied terminal result.
+    public CompletionStage<Result<Unit>> retryAcknowledge(ImportItemState item) {
+        if (!owns(batch, item) || item.pendingDelivery() == null || item.acknowledging()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
         }
+        return acknowledge(item, batch, false);
+    }
+
+    private CompletionStage<Result<Unit>> acknowledge(ImportItemState item, ImportBatchState owner,
+                                                        boolean fromLookup) {
+        OpKey key = item.currentKey();
+        var displayed = item.pendingDelivery();
+        item.acknowledging(true);
+        changed();
+        return ui.deliver(() -> {
+            if (!owns(owner, item) || !key.equals(item.currentKey())) return CompletableFuture.completedFuture(false);
+            // Direct FAILED may have been rejected before registration. Require the complete durable problem.
+            if (!fromLookup && displayed.status() == Status.FAILED) {
+                return ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session), key, displayed);
+            }
+            return projects.acknowledge(Optional.of(session), key, displayed.status())
+                    .thenApply(ack -> ack != null && ack.status() == Status.OK);
+        }).handle((ok, error) -> {
+            if (!owns(owner, item) || !key.equals(item.currentKey()) || item.pendingDelivery() != displayed) {
+                return EditorResults.failed(Code.SESSION_INVALID);
+            }
+            item.acknowledging(false);
+            boolean delivered = error == null && Boolean.TRUE.equals(ok);
+            if (delivered) item.pendingDelivery(null);
+            changed();
+            return delivered ? EditorResults.ok(Unit.DONE) : EditorResults.failed(Code.PENDING, "结果交付确认失败");
+        });
     }
 
     private static String blankToNull(String value) {
@@ -589,7 +572,7 @@ public final class ImageImportController implements AutoCloseable {
             batch.cancelRequested(true);
             markRemainingNotStarted();
             for (ImportItemState item : batch.items()) {
-                if (item.phase() == ImportPhase.NEEDS_CONFIRM || item.phase() == ImportPhase.WAITING_FORMAT) {
+                if (item.awaitingDecision() || item.phase() == ImportPhase.FAILED) {
                     // Idle preparations are safe to release; in-flight/UNKNOWN rows stay protected.
                     if (item.prepared() != null && !item.preparationReleased()) {
                         releaseQuietly(item.prepared().preparation());
@@ -607,6 +590,7 @@ public final class ImageImportController implements AutoCloseable {
         if (batchDone != null && !batchDone.isDone()) {
             batchDone.complete(EditorResults.failed(Code.SESSION_INVALID, "导入标签已关闭"));
         }
-        answers.clear();
+        verifications.values().forEach(answer -> answer.complete(EditorResults.failed(Code.SESSION_INVALID)));
+        verifications.clear();
     }
 }

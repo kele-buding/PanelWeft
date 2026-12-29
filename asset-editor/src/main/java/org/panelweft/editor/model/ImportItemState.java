@@ -7,6 +7,7 @@ import org.panelweft.api.PreparedImage;
 import org.panelweft.api.Problem;
 import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
+import org.panelweft.api.Result;
 
 /** Mutable row state for one image import; only the owning controller updates it on the UI thread. */
 public final class ImportItemState {
@@ -21,6 +22,11 @@ public final class ImportItemState {
     private Ref savedRef;
     private Problem problem;
     private boolean abandoned;
+    // Delivery and cleanup outlive a row's business result. Neither failure changes that result.
+    private Result<Receipt> pendingDelivery;
+    private boolean acknowledging;
+    private boolean releasing;
+    private Problem releaseProblem;
 
     public ImportItemState(ImportItemInput input) {
         this.input = Objects.requireNonNull(input, "input");
@@ -46,6 +52,21 @@ public final class ImportItemState {
     public void problem(Problem problem) { this.problem = problem; }
     public boolean abandoned() { return abandoned; }
     public void abandoned(boolean abandoned) { this.abandoned = abandoned; }
+    public Result<Receipt> pendingDelivery() { return pendingDelivery; }
+    public void pendingDelivery(Result<Receipt> result) { pendingDelivery = result; }
+    public boolean acknowledging() { return acknowledging; }
+    public void acknowledging(boolean value) { acknowledging = value; }
+    public boolean releasing() { return releasing; }
+    public void releasing(boolean value) { releasing = value; }
+    public Problem releaseProblem() { return releaseProblem; }
+    public void releaseProblem(Problem problem) { releaseProblem = problem; }
+    public boolean pendingCleanup() { return releasing || releaseProblem != null; }
+    public boolean awaitingDecision() {
+        return phase == ImportPhase.WAITING_FORMAT || phase == ImportPhase.NEEDS_CONFIRM;
+    }
+    public boolean editable() {
+        return !pendingCleanup() && pendingDelivery == null && (phase == ImportPhase.WAITING || awaitingDecision());
+    }
 
     // Editable before submission or after a CHECK; a submitted/unknown op must not be renamed.
     private String name = null;

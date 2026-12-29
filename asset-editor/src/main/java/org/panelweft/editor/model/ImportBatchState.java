@@ -54,9 +54,29 @@ public final class ImportBatchState {
 
     public boolean active() {
         return items.stream().anyMatch(item -> item.phase() == ImportPhase.PREPARING
-                || item.phase() == ImportPhase.WAITING_FORMAT
                 || item.phase() == ImportPhase.SUBMITTING
-                || item.phase() == ImportPhase.NEEDS_CONFIRM);
+                || item.awaitingDecision() || item.releasing());
+    }
+
+    /** Serial execution can be over while a row still needs its original key or preparation. */
+    public String leaveBlockReason() {
+        int unknown = pendingCount();
+        if (unknown > 0) return "上一批导入仍有 " + unknown + " 项结果待核对，请先核对后再离开或开始新的导入。";
+        if (items.stream().anyMatch(item -> item.releaseProblem() != null)) {
+            return "准备资源释放失败，请在对应行重试释放。";
+        }
+        if (items.stream().anyMatch(item -> item.pendingDelivery() != null && !item.acknowledging())) {
+            return "导入结果确认交付失败，请在对应行重试确认交付。";
+        }
+        if (items.stream().anyMatch(ImportItemState::releasing)) return "正在释放准备资源，请稍候。";
+        if (items.stream().anyMatch(ImportItemState::acknowledging)) return "正在确认导入结果交付，请稍候。";
+        if (items.stream().anyMatch(ImportItemState::awaitingDecision)) {
+            return "请先确认或放弃待确认项。可先取消剩余导入。";
+        }
+        if (running || active() || count(ImportPhase.WAITING) > 0) {
+            return "正在导入图片，请等待完成或取消剩余导入。";
+        }
+        return null;
     }
 
     /** True once the batch has stopped and no row is waiting/planned/preparing/submitting. */
