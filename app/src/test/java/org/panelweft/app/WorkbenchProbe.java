@@ -193,7 +193,7 @@ public final class WorkbenchProbe {
         panel("graph");
         change(() -> cell(tree("dependency"), 0).lookupAll(".button").stream().filter(Button.class::isInstance)
                 .map(Button.class::cast).filter(b -> b.getAccessibleText() != null
-                        && b.getAccessibleText().startsWith("查看上下游")).findFirst().orElseThrow().fire());
+                        && b.getAccessibleText().startsWith("依赖追溯")).findFirst().orElseThrow().fire());
         until(() -> active(sample) instanceof TraceTab tab && tab.exact.equals(page));
         select(pageTab);
         graph(page);
@@ -214,7 +214,9 @@ public final class WorkbenchProbe {
         until(() -> node(stage, "#dependency-current").isVisible()
                 && stage.getScene().lookup("#dependency-title") instanceof Label title && title.getText().contains("林遥")
                 && stage.getScene().lookup("#dependency-version") instanceof Label label
-                && label.getText().contains(version) && label.getText().contains(status));
+                && label.getText().contains(version)
+                && (label.getText().contains(status) || node(stage, "#dependency-historical") instanceof Label badge
+                && badge.isVisible() && badge.getText().contains(status)));
     }
 
     private void context() throws Exception {
@@ -272,9 +274,9 @@ public final class WorkbenchProbe {
         asset("甲·远眺");
         // Right-click routes must use the clicked row even while the category has keyboard focus.
         change(() -> tree("asset").getSelectionModel().select(1));
-        var actions = Map.of("查看依赖图", GraphTab.class, "查看上下游", TraceTab.class,
+        var actions = Map.of("查看依赖图", GraphTab.class, "依赖追溯", TraceTab.class,
                 "查看版本历史", HistoryTab.class, "查看相关变更", ImpactTab.class);
-        for (var name : List.of("查看依赖图", "查看上下游", "查看版本历史", "查看相关变更")) {
+        for (var name : List.of("查看依赖图", "依赖追溯", "查看版本历史", "查看相关变更")) {
             change(() -> openMenu(cell(tree("asset"), 2), name));
             until(() -> actions.get(name).isInstance(active(sample)) && frame.equals(active(sample).location().exact()));
             var tab = fx(this::selectedTab);
@@ -598,43 +600,53 @@ public final class WorkbenchProbe {
                 pair("graph-" + width);
                 if (width == 865) narrowDocks(graph);
             } else {
-                // Some window managers clamp the Stage to the display. Keep the actual workbench mounted,
-                // let JavaFX lay it out at full size and label the Node capture separately from Scene captures.
-                var root = (Region) host.root();
-                var wrapper = fx(() -> new Group());
-                change(() -> {
-                    wrapper.setAutoSizeChildren(false);
-                    stage.getScene().setRoot(wrapper);
-                    wrapper.getChildren().add(root);
-                    root.resize(width, height);
-                });
-                try {
-                    for (var theme : Theme.values()) {
-                        change(() -> desktop.themeProperty().set(theme));
-                        Thread.sleep(350);
-                        var image = fx(() -> {
-                            check(root.getWidth() == width && root.getHeight() == height && root.getScene() == stage.getScene(),
-                                    "Incorrect live root dimensions");
-                            dimensions(graph);
-                            var params = new SnapshotParameters();
-                            params.setViewport(new Rectangle2D(0, 0, width, height));
-                            return raster(root.snapshot(params, null));
-                        });
-                        String name = theme.name().toLowerCase(Locale.ROOT) + "-root-" + width;
-                        ImageIO.write(image, "png", out.resolve(name + ".png").toFile());
-                        System.out.printf("%s live root %dx%d (exceeds native display)%n", name, width, height);
-                    }
-                } finally {
-                    change(() -> {
-                        wrapper.getChildren().clear();
-                        stage.getScene().setRoot(root);
-                        desktop.themeProperty().set(Theme.LIGHT);
-                    });
-                }
+                liveRoot(sample, out, width, height, "", () -> dimensions(graph));
             }
         }
         size(stage, 1280, 800);
         System.out.println("W14/W15 six layout targets and dual themes captured");
+    }
+
+    static void liveRoot(Desktop.ProjectWindow window, Path out, int width, int height, String prefix,
+                         Runnable verify) throws Exception {
+        liveRoot(window.host().desktop(), window.stage(), out, width, height, prefix, verify);
+    }
+
+    static void liveRoot(Desktop desktop, Stage stage, Path out, int width, int height, String prefix,
+                         Runnable verify) throws Exception {
+        // Some window managers clamp the Stage to the display. Keep the actual workbench mounted,
+        // let JavaFX lay it out at full size and label the Node capture separately from Scene captures.
+        var root = (Region) stage.getScene().getRoot();
+        var wrapper = fx(() -> new Group());
+        change(() -> {
+            wrapper.setAutoSizeChildren(false);
+            stage.getScene().setRoot(wrapper);
+            wrapper.getChildren().add(root);
+            root.resize(width, height);
+        });
+        try {
+            for (var theme : Theme.values()) {
+                change(() -> desktop.themeProperty().set(theme));
+                Thread.sleep(350);
+                var image = fx(() -> {
+                    check(root.getWidth() == width && root.getHeight() == height && root.getScene() == stage.getScene(),
+                            "Incorrect live root dimensions");
+                    verify.run();
+                    var params = new SnapshotParameters();
+                    params.setViewport(new Rectangle2D(0, 0, width, height));
+                    return raster(root.snapshot(params, null));
+                });
+                String name = theme.name().toLowerCase(Locale.ROOT) + prefix + "-root-" + width;
+                ImageIO.write(image, "png", out.resolve(name + ".png").toFile());
+                System.out.printf("%s live root %dx%d (exceeds native display)%n", name, width, height);
+            }
+        } finally {
+            change(() -> {
+                wrapper.getChildren().clear();
+                stage.getScene().setRoot(root);
+                desktop.themeProperty().set(Theme.LIGHT);
+            });
+        }
     }
 
     public static void main(String[] args) throws Exception {

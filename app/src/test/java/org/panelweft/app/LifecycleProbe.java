@@ -37,6 +37,7 @@ public final class LifecycleProbe {
         home = root.resolve("local");
     }
 
+    Stage launcher() { return launcher; }
     Desktop desktop() { return desktop; }
     Path root() { return root; }
 
@@ -71,7 +72,7 @@ public final class LifecycleProbe {
         return Objects.requireNonNull(stage.getScene().lookup(selector), selector);
     }
 
-    private static Stage owned(Stage owner) {
+    static Stage owned(Stage owner) {
         return javafx.stage.Window.getWindows().stream()
                 .filter(w -> w instanceof Stage dialog && dialog.getOwner() == owner && w.isShowing())
                 .map(Stage.class::cast).findFirst().orElse(null);

@@ -204,7 +204,7 @@ public final class PlanProbe {
         ok(fx(() -> window.host.open(EvidenceViews.plan(demo.session(), flow.plan, confirmed.getLast().spec().id()))));
         until(() -> tab == window.active() && table().getSelectionModel().getSelectedIndex() == 1);
         pair("steps");
-        press("依赖图");
+        press("查看依赖图");
         until(() -> window.active() instanceof GraphTab graph && graph.ready());
         change(() -> window.host.panes().right(true));
         until(() -> window.active() instanceof GraphTab graph && graph.ready()
