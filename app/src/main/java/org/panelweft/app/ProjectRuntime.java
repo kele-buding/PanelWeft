@@ -195,7 +195,11 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 Files.isWritable(directory) && Files.isWritable(directory.resolve("panelweft.sqlite"))));
     }
 
-    record Recent(ProjectId id, Path directory, String name, java.time.Instant opened, String problem) {}
+    record Recent(ProjectId id, Path directory, String name, java.time.Instant opened, String problem) {
+        static final String MISSING = "未找到项目文件夹";
+        static final String READ_ONLY = "项目只读，请检查目录权限";
+        boolean relocate() { return problem != null && !READ_ONLY.equals(problem); }
+    }
 
     CompletionStage<Result<List<Recent>>> recentEntries() {
         return background(() -> ok(catalog.recent().stream().map(item -> {
@@ -207,10 +211,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 if (!info.id().equals(item.id())) problem = "目录已指向其他项目";
                 else {
                     name = info.name();
-                    if (!info.writable()) problem = "项目只读，请检查目录权限";
+                    if (!info.writable()) problem = Recent.READ_ONLY;
                 }
             } catch (RuntimeException unavailable) {
-                problem = Files.notExists(directory) ? "目录不存在" : "项目不可读，请检查目录或权限";
+                problem = Files.notExists(directory) ? Recent.MISSING : "项目不可读，请检查目录或权限";
             }
             return new Recent(item.id(), directory, name, item.opened(), problem);
         }).toList()));
@@ -332,7 +336,11 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 storage.bind(id, next.id().value());
                 var suspects = new ArrayList<Ref>();
                 ProjectInfo verified = verifyAndRecover(next, path, suspects);
-                catalog.opened(verified);
+                // A project ID alone cannot establish that this is the copy with the original receipt.
+                var receipt = catalog.movedCreation(verified).filter(entry ->
+                        storage.read(id, next.id().value(), () -> CoreSchema.creation(entry.key(), entry.digest()))
+                                .toCompletableFuture().join().status() == Status.OK);
+                catalog.opened(verified, receipt);
                 if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);

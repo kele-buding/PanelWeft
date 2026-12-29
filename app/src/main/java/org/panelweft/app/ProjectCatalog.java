@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.panelweft.api.*;
 
@@ -154,9 +155,23 @@ final class ProjectCatalog implements AutoCloseable {
                 id.value().toString(), path.toString(), TIME.format(Instant.now()));
     }
 
-    void opened(ProjectInfo info) {
+    /** Only a known success may follow a move. An uncertain initialization stays at its authorized path. */
+    Optional<Entry> movedCreation(ProjectInfo info) {
+        return query("""
+                SELECT * FROM creation_index WHERE project_id=? AND directory<>?
+                AND stage='FINAL' AND status='OK' AND delivered=0""",
+                ProjectCatalog::entry, info.id().value().toString(), info.directory().toString()).stream().findFirst();
+    }
+
+    void opened(ProjectInfo info, Optional<Entry> verifiedReceipt) {
         transaction(() -> {
             remember(info.id(), info.directory());
+            verifiedReceipt.ifPresent(entry -> update("""
+                    UPDATE creation_index SET directory=?
+                    WHERE project_id=? AND operation_id=? AND digest=? AND directory=?
+                    AND stage='FINAL' AND status='OK' AND delivered=0""",
+                    info.directory().toString(), info.id().value().toString(), operation(entry.key()),
+                    entry.digest(), entry.directory().toString()));
             update("""
                     INSERT INTO recent_display(project_id,name,opened)
                     SELECT project_id,?,opened FROM recent_project WHERE project_id=? AND directory=?

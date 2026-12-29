@@ -76,7 +76,8 @@ class DesktopStateTest {
             assertNull(original.problem());
             Files.move(first.directory(), moved);
             var missing = recent(welcome, first.id());
-            assertEquals("目录不存在", missing.problem());
+            assertEquals("未找到项目文件夹", missing.problem());
+            assertTrue(missing.relocate());
             assertEquals(original.name(), missing.name());
             assertEquals(original.opened(), missing.opened());
             assertEquals(List.of(second.id()), ok(welcome.recent()).stream().map(ProjectInfo::id).toList());
@@ -97,6 +98,32 @@ class DesktopStateTest {
         try (var again = runtime()) {
             assertEquals(1, ok(again.recentEntries()).size());
             assertEquals(first.description(), ok(again.open(null, first.id(), moved)).project().description());
+        }
+    }
+
+    @Test void aMovedCreationRequiresItsOwnReceiptAndExplicitDelivery() throws IOException {
+        var first = request("待确认项目");
+        var moved = root.resolve("新目录");
+        try (var owner = runtime(); var welcome = runtime()) {
+            ok(owner.create(first));
+            Files.move(first.directory(), moved);
+            var other = new CreateProject(first.id(), new OperationId(randomUUID()), root.resolve("同名副本"),
+                    first.name(), null);
+            try (var separate = new ProjectRuntime(root.resolve("other-catalog"), List.of())) {
+                create(separate, other);
+            }
+            ok(owner.close(ok(owner.open(null, first.id(), other.directory())).session()));
+            assertEquals(first.directory(), ok(welcome.pending(Optional.empty())).getFirst().directory());
+            assertNotEquals(Status.OK, await(welcome.acknowledge(Optional.empty(), key(first), Status.OK)).status());
+            ok(owner.close(ok(owner.open(null, first.id(), moved)).session()));
+            var pending = ok(welcome.pending(Optional.empty())).getFirst();
+            assertEquals(moved, pending.directory());
+            assertEquals(key(first), pending.key());
+            assertEquals(key(first), ok(welcome.creation(pending.key())).outcome().value().key());
+            assertEquals(1, ok(welcome.pending(Optional.empty())).size());
+            ok(welcome.acknowledge(Optional.empty(), pending.key(), Status.OK));
+            assertTrue(ok(welcome.pending(Optional.empty())).isEmpty());
+            assertTrue(Files.notExists(first.directory()));
         }
     }
 
