@@ -13,7 +13,6 @@ import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.Binding;
 import org.panelweft.api.ChapterEdit;
 import org.panelweft.api.Code;
-import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
@@ -32,6 +31,8 @@ import org.panelweft.api.Span;
 import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
 import org.panelweft.api.TaskManager;
+import org.panelweft.api.Unit;
+import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftState;
 import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.SaveAttempt;
@@ -75,6 +76,10 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     private Ref savedChapterRef;
     private boolean imported;
     private Job<String> readJob;
+    private CompletableFuture<Result<String>> readDelivery;
+    private long editRevision;
+    private boolean formEdited;
+    private boolean discarding;
     private boolean closed;
 
     public TxtImportController(Session session, AssetCommandService commands, StructureService structures,
@@ -111,6 +116,13 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     public boolean saving() { return saves.status() == SaveStatus.SAVING; }
     public boolean imported() { return imported; }
     public boolean closed() { return closed; }
+    public boolean dirty() { return formEdited || drafts.dirty(); }
+    public long editRevision() { return editRevision; }
+    public boolean discarding() { return discarding; }
+    public boolean canChooseFile() {
+        return live() && !reading && !discarding && !saving() && !hasPendingUnknown()
+                && !dirty() && savedRef == null && pendingCheck() == null;
+    }
     public Ref savedRef() { return savedRef; }
     public Ref savedChapterRef() { return savedChapterRef; }
     public Receipt lastReceipt() { return lastReceipt; }
@@ -119,7 +131,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
 
     /** Confirmation is allowed once a complete source is previewed and no write is blocked. */
     public boolean canConfirm() {
-        return !closed && previewing && !reading && !imported && !saves.hasPendingUnknown()
+        return live() && previewing && !reading && !discarding && !imported && !saves.hasPendingUnknown()
                 && saves.pendingCheck() == null && !saving() && !drafts.conflict();
     }
 
@@ -144,7 +156,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
 
     /** Chooses a TXT file and pre-fills the import name from the file name. Does not read yet. */
     public void chooseFile(Path path) {
-        if (closed || reading || saving() || saves.hasPendingUnknown()) return;
+        if (!canChooseFile()) return;
         this.file = path;
         this.source = null;
         this.previewing = false;
@@ -163,7 +175,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     public void onNameChanged(String value) {
-        if (closed || imported) return;
+        if (!live() || imported) return;
         String next = value == null ? "" : value;
         if (next.equals(name)) return;
         name = next;
@@ -171,7 +183,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     public void onChapterTitleChanged(String value) {
-        if (closed || imported) return;
+        if (!live() || imported) return;
         String next = value == null ? "" : value;
         if (next.equals(chapterTitle)) return;
         chapterTitle = next;
@@ -179,7 +191,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     public void onSourceNoteChanged(String value) {
-        if (closed || imported) return;
+        if (!live() || imported) return;
         String next = value == null ? "" : value;
         if (next.equals(sourceNote)) return;
         sourceNote = next;
@@ -187,7 +199,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     public void onChangeNoteChanged(String value) {
-        if (closed || imported) return;
+        if (!live() || imported) return;
         String next = value == null ? "" : value;
         if (next.equals(changeNote)) return;
         changeNote = next;
@@ -195,15 +207,14 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     private void fieldsEdited() {
+        editRevision++;
+        formEdited = true;
         saveProblem = null;
         if (previewing) {
-            Result<NovelEdit> raw = buildNovelEdit(null);
-            if (raw.status() == Status.OK) {
-                DraftMark mark = drafts.markNewEdit(raw.value());
-                sequence = mark.sequence();
-                saves.onEdit(mark.sequence());
-                saveStatus = saves.status();
-            }
+            DraftMark mark = drafts.markNewEdit(snapshot());
+            sequence = mark.sequence();
+            saves.onEdit(mark.sequence());
+            saveStatus = saves.status();
         }
         changed();
     }
@@ -211,69 +222,56 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     /** Starts (or returns the running) background read of the chosen file. */
     public CompletionStage<Result<String>> readSource() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (readJob != null) return readJob.completion();
+        if (readDelivery != null) return readDelivery;
         if (file == null) {
             readProblem = EditorResults.problem(Code.INVALID_ARGUMENT, "请选择 TXT 文件", "file");
             saveProblem = readProblem;
             changed();
             return EditorResults.completed(new Result<>(Status.FAILED, null, readProblem));
         }
-        if (saving() || saves.hasPendingUnknown() || imported) {
+        if (saving() || saves.hasPendingUnknown() || imported || discarding || previewing) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前不能重新读取原文"));
         }
         long token = readToken.next();
+        Path selected = file;
+        var answer = new CompletableFuture<Result<String>>();
+        readDelivery = answer;
         reading = true;
         readProblem = null;
-        previewing = false;
-        source = null;
-        changed();
-        Job<String> job;
+        CompletionStage<Result<String>> raw;
         try {
-            job = tasks.submit(session, "读取原文", true,
-                    control -> CompletableFuture.completedFuture(Utf8TxtReader.read(file, control, limits)));
+            readJob = tasks.submit(session, "读取原文", true,
+                    control -> CompletableFuture.completedFuture(Utf8TxtReader.read(selected, control, limits)));
+            raw = EditorResults.guard(readJob.completion());
         } catch (RuntimeException failure) {
-            reading = false;
-            readProblem = EditorResults.problem(Code.INTERNAL, "读取原文未完成，请重试", null);
-            saveProblem = readProblem;
-            changed();
-            return EditorResults.completed(new Result<>(Status.FAILED, null, readProblem));
+            raw = EditorResults.completed(EditorResults.failed(Code.INTERNAL, "读取原文未完成，请重试"));
         }
-        readJob = job;
-        EditorResults.guard(job.completion()).whenComplete((result, error) -> ui.run(() -> {
-            if (closed || !readToken.accepts(token)) return;
-            reading = false;
-            readJob = null;
-            if (result == null || result.status() != Status.OK) {
-                readProblem = result == null || result.problem() == null
-                        ? EditorResults.problem(Code.PERSISTENCE_ERROR, "读取原文失败", null)
-                        : result.problem();
-                saveProblem = readProblem;
-                source = null;
-                previewing = false;
-                changed();
+        changed();
+        raw.whenComplete((result, error) -> ui.run(() -> {
+            if (!live() || !readToken.accepts(token)) {
+                answer.complete(EditorResults.failed(Code.CANCELLED));
                 return;
             }
-            source = result.value();
-            previewing = true;
-            readProblem = null;
-            saveProblem = null;
-            if (name.isBlank()) name = defaultName(file);
-            if (chapterTitle == null || chapterTitle.isBlank()) chapterTitle = "第一章";
-            Result<NovelEdit> raw = buildNovelEdit(null);
-            if (raw.status() == Status.OK) {
-                DraftMark mark = drafts.markNewEdit(raw.value());
-                sequence = mark.sequence();
-                saves.onEdit(mark.sequence());
-                saveStatus = saves.status();
+            reading = false;
+            readJob = null;
+            readDelivery = null;
+            if (result.status() == Status.OK) {
+                source = result.value();
+                previewing = true;
+                fieldsEdited();
+            } else {
+                readProblem = result.problem();
+                saveProblem = readProblem;
+                changed();
             }
-            changed();
+            answer.complete(result);
         }));
-        return job.completion();
+        return answer;
     }
 
     /** Chapter title defaults to 第一章 and stays editable in the preview form. */
     public void applySingleChapterMode() {
-        if (closed || imported) return;
+        if (!live() || imported) return;
         // P0 always keeps a single chapter; this only resets an edited title if asked.
         if (chapterTitle == null || chapterTitle.isBlank()) {
             chapterTitle = "第一章";
@@ -292,11 +290,15 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
         if (chapterTitle == null || chapterTitle.strip().isEmpty()) {
             return EditorResults.failed(Code.INVALID_ARGUMENT, "章节标题不能为空", "chapterTitle");
         }
-        String title = chapterTitle.strip();
-        ChapterEdit chapter = new ChapterEdit(chapterDraftId, null, title, source,
-                new Span(0, source.length()));
-        return EditorResults.ok(new NovelEdit(null, name.strip(), source, List.of(chapter), Set.of(),
-                blankToNull(sourceNote), blankToNull(changeNote)));
+        return EditorResults.ok(snapshot());
+    }
+
+    // After an import commits, newer form edits belong to that book and chapter.
+    private NovelEdit snapshot() {
+        ChapterEdit chapter = new ChapterEdit(chapterDraftId, savedChapterRef, chapterTitle.strip(), source,
+                savedRef == null ? new Span(0, source.length()) : null);
+        return new NovelEdit(savedRef, name.strip(), savedRef == null ? source : null,
+                List.of(chapter), Set.of(), blankToNull(sourceNote), blankToNull(changeNote));
     }
 
     private static String blankToNull(String value) {
@@ -311,8 +313,8 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
         if (imported) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "原文已导入"));
         }
-        if (reading) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "原文读取尚未完成"));
+        if (reading || discarding) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "原文读取或清理尚未完成"));
         }
         if (!previewing || source == null) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "尚未读取原文", "file"));
@@ -322,6 +324,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
 
     public CompletionStage<Result<Receipt>> confirmDuplicate() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (discarding) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         PendingCheck check = saves.pendingCheck();
         if (check == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待确认的同名结果"));
@@ -346,28 +349,57 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     }
 
     /** Cancels a running read and clears the preview without creating formal assets. */
-    public void cancel() {
-        if (closed) return;
-        readToken.invalidate();
-        if (readJob != null) {
-            try {
-                tasks.cancel(session, readJob.id());
-            } catch (RuntimeException ignored) {
-                // The read callback is already invalidated by the token.
-            }
-            readJob = null;
+    public CompletionStage<Result<Unit>> cancel() {
+        if (!live() || saving() || hasPendingUnknown() || discarding || saves.acknowledging()
+                || saves.hasPendingAck()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        if (reading) {
+            stopRead();
+            changed();
+            return EditorResults.completed(EditorResults.ok(Unit.DONE));
         }
-        boolean wasReading = reading;
-        reading = false;
-        previewing = false;
-        source = null;
-        readProblem = null;
-        if (!saves.saving() && !saves.hasPendingUnknown() && drafts.sequence() > 0) {
-            drafts.discard(new DraftMark(draftId, drafts.sequence()));
-        }
-        saveStatus = saves.status();
-        if (wasReading) saveStatus = SaveStatus.CLEAN;
+        long revision = editRevision;
+        discarding = true;
         changed();
+        var cleanup = drafts.dirty() ? drafts.discard(new DraftMark(draftId, sequence))
+                : EditorResults.completed(EditorResults.ok(Unit.DONE));
+        return cleanup.thenApply(result -> {
+            if (!live()) return EditorResults.<Unit>failed(Code.SESSION_INVALID);
+            discarding = false;
+            if (result.status() != Status.OK) {
+                saveProblem = result.problem();
+            } else if (editRevision != revision) {
+                result = EditorResults.failed(Code.STATE_CONFLICT, "原文输入已变化，已保留新输入");
+            } else {
+                formEdited = false;
+                previewing = false;
+                source = null;
+                file = null;
+                name = sourceNote = changeNote = "";
+                chapterTitle = "第一章";
+                readProblem = saveProblem = null;
+                saves.cancelCheck();
+                saveStatus = SaveStatus.CLEAN;
+            }
+            changed();
+            return result;
+        });
+    }
+
+    private void stopRead() {
+        readToken.invalidate();
+        var job = readJob;
+        var answer = readDelivery;
+        readJob = null;
+        readDelivery = null;
+        reading = false;
+        if (job != null) {
+            try {
+                tasks.cancel(session, job.id());
+            } catch (RuntimeException unavailable) {
+                // The read has no side effects and the generation was invalidated above.
+            }
+        }
+        if (answer != null) answer.complete(EditorResults.failed(Code.CANCELLED));
     }
 
     // ---------------------------------------------------------------- SaveCoordinator.Target
@@ -383,20 +415,27 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
 
     @Override
     public CompletionStage<Void> onSaveOk(Receipt receipt, SaveAttempt attempt) {
-        lastReceipt = receipt;
-        for (Binding binding : receipt.versions()) {
-            if (draftId.equals(binding.local())) {
-                savedRef = binding.saved();
-            } else if (chapterDraftId.equals(binding.local())) {
-                savedChapterRef = binding.saved();
+        var bindings = NovelBindings.validate(receipt, attempt);
+        Binding root = bindings.root();
+        Binding chapter = bindings.chapters().get(chapterDraftId);
+        if (!live() || root == null || !draftId.equals(root.local()) || bindings.chapters().size() > 1
+                || chapter == null && (savedChapterRef == null || !bindings.chapters().isEmpty())) {
+            throw new EditorApplyException(EditorResults.problem(Code.PENDING, "原文或章节绑定不完整，请核对原操作", null));
+        }
+        savedRef = root.saved();
+        if (chapter != null) savedChapterRef = chapter.saved();
+        var rebind = sequence > attempt.snapshotSeq()
+                ? drafts.rebindAfterSave(attempt.submitted(), snapshot())
+                : CompletableFuture.completedFuture(DraftRebase.NONE);
+        return rebind.thenAccept(outcome -> {
+            if (!live() || outcome == DraftRebase.CONFLICT || outcome == DraftRebase.READ_FAILED) {
+                throw new EditorApplyException(drafts.lastProblem());
             }
-        }
-        if (savedRef == null && !receipt.versions().isEmpty()) {
-            savedRef = receipt.versions().getFirst().saved();
-        }
-        imported = true;
-        saveProblem = null;
-        return CompletableFuture.completedFuture(null);
+            lastReceipt = receipt;
+            imported = sequence <= attempt.snapshotSeq();
+            formEdited = !imported;
+            saveProblem = null;
+        });
     }
 
     @Override
@@ -424,15 +463,7 @@ public final class TxtImportController implements SaveCoordinator.Target, AutoCl
     public void close() {
         if (closed) return;
         closed = true;
-        readToken.invalidate();
-        if (readJob != null) {
-            try {
-                tasks.cancel(session, readJob.id());
-            } catch (RuntimeException ignored) {
-                // Already finished or unavailable.
-            }
-            readJob = null;
-        }
+        stopRead();
         saves.close();
         drafts.close();
     }

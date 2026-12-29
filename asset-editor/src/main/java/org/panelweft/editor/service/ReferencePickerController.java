@@ -187,14 +187,20 @@ public final class ReferencePickerController implements AutoCloseable {
     public CompletionStage<Result<Summary>> selectAsset(AssetId assetId) {
         if (!live() || !started) return EditorResults.completedFailure(Code.SESSION_INVALID);
         if (assetId == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少资产"));
+        clearSelection();
+        long token = versionsToken.current();
         var answer = new java.util.concurrent.CompletableFuture<Result<Summary>>();
         EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), assetId))
                 .whenComplete((summary, error) -> ui.run(() -> {
-                    if (!live()) {
+                    if (!live() || !versionsToken.accepts(token)) {
                         answer.complete(EditorResults.failed(Code.SESSION_INVALID, "选择器已关闭"));
                         return;
                     }
                     if (summary != null && summary.status() == Status.OK) {
+                        if (!assetId.equals(summary.value().id())) {
+                            answer.complete(EditorResults.failed(Code.STATE_CONFLICT));
+                            return;
+                        }
                         selectAsset(summary.value());
                     } else {
                         clearSelection();
@@ -323,7 +329,7 @@ public final class ReferencePickerController implements AutoCloseable {
                         return;
                     }
                     Detail value = detail.value();
-                    if (!allowedKinds.contains(value.kind())) {
+                    if (!version.ref().equals(value.info().ref()) || !allowedKinds.contains(value.kind())) {
                         verifying = false;
                         verified = false;
                         confirmProblem = EditorResults.problem(Code.INVALID_ARGUMENT, "所选版本类型不匹配", "version");

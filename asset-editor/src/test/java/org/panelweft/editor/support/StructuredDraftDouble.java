@@ -67,6 +67,11 @@ public final class StructuredDraftDouble implements DraftService {
             Code code = faults.poll();
             return done(EditorResults.failed(code, code.name()));
         }
+        // DraftService stores the image hold, never a session-scoped preparation.
+        if (edit instanceof AssetEdit asset && asset.kind() == Kind.FRAME && asset.preparation() != null) {
+            edit = new AssetEdit(asset.kind(), asset.base(), asset.baseLinkRevision(), asset.name(),
+                    asset.content(), asset.inputs(), null, asset.sourceNote(), asset.changeNote());
+        }
         long floor = through.getOrDefault(mark.draft(), -1L);
         if (mark.sequence() <= floor) return done(EditorResults.failed(Code.STATE_CONFLICT, "草稿序号已退休"));
         Draft existing = stored.get(mark.draft());

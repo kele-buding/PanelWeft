@@ -46,6 +46,7 @@ public final class HandEditPane extends VBox {
     private final Button rebase = Ui.button("重定基准后继续", Icon.REFRESH, this::rebase);
     private final Button cancelCheck;
     private final Button verify;
+    private final Button retryAck;
     private final Button cancel = Ui.button("取消并释放准备", Icon.CLOSE, this::cancelAndRelease);
     private final VBox referencesBox = new VBox(4);
     private boolean refreshing;
@@ -64,8 +65,8 @@ public final class HandEditPane extends VBox {
             controller.cancelCheck();
             refresh();
         });
-        this.verify = Ui.button("核对原操作", Icon.CHECK, () -> controller.verifyUnknown().whenComplete((lookup, error) ->
-                workbench.notifyUser("已核对原保存操作", Optional.empty())));
+        this.verify = Ui.button("核对原操作", Icon.CHECK, controller::verifyUnknown);
+        this.retryAck = Ui.button("重试确认交付", Icon.CHECK, controller.saves()::retryAcknowledge);
         setSpacing(8);
         nameField.setPromptText("名称（默认沿用基准版）");
         sourceNoteField.setPromptText("可选");
@@ -77,7 +78,7 @@ public final class HandEditPane extends VBox {
         nameField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onNameChanged(n); });
         sourceNoteField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onSourceNoteChanged(n); });
         changeNoteField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onChangeNoteChanged(n); });
-        var actions = Ui.toolbar(chooseFile, confirmFormat, save, confirmDuplicate, rebase, cancelCheck, verify, cancel);
+        var actions = Ui.toolbar(chooseFile, confirmFormat, save, confirmDuplicate, rebase, cancelCheck, verify, retryAck, cancel);
         getChildren().addAll(Ui.label("追加外部手修稿", "headline"), targetLabel, fileLabel,
                 Ui.row(8, Ui.label("名称*", "section"), nameField),
                 Ui.row(8, Ui.label("来源备注", "muted"), sourceNoteField),
@@ -103,6 +104,7 @@ public final class HandEditPane extends VBox {
         File file = chooser.showOpenDialog(getScene() == null ? null : getScene().getWindow());
         if (file == null) return;
         controller.chooseFile(file.toPath()).whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null || result == null || result.status() != Status.OK) {
                 String message = result == null || result.problem() == null ? "准备手修文件未完成"
                         : EditorText.describe(result.problem());
@@ -127,6 +129,7 @@ public final class HandEditPane extends VBox {
 
     private void run(CompletionStage<Result<Receipt>> stage, String pending) {
         stage.whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null) {
                 workbench.notifyUser("操作未完成，请保留输入", Optional.empty());
             } else if (result != null && result.status() != Status.OK) {
@@ -143,7 +146,8 @@ public final class HandEditPane extends VBox {
     }
 
     private void cancelAndRelease() {
-        controller.cancelAndRelease().whenComplete((result, error) -> {
+        (controller.releasePending() ? controller.retryRelease() : controller.cancelAndRelease()).whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null || result == null || result.status() != Status.OK) {
                 workbench.notifyUser(result == null || result.problem() == null ? "当前不能释放准备"
                         : EditorText.describe(result.problem()), result == null ? Optional.empty()
@@ -156,7 +160,7 @@ public final class HandEditPane extends VBox {
 
     /** Re-reads controller state into controls. */
     public void refresh() {
-        if (refreshing) return;
+        if (refreshing || controller.closed()) return;
         refreshing = true;
         try {
             HandEditState state = controller.state();
@@ -184,7 +188,7 @@ public final class HandEditPane extends VBox {
             if (!nameField.getText().equals(state.name())) nameField.setText(state.name());
             if (!sourceNoteField.getText().equals(state.sourceNote())) sourceNoteField.setText(state.sourceNote());
             if (!changeNoteField.getText().equals(state.changeNote())) changeNoteField.setText(state.changeNote());
-            boolean editable = state.baseLoaded() && !controller.saving();
+            boolean editable = state.baseLoaded();
             nameField.setEditable(editable);
             sourceNoteField.setEditable(editable);
             changeNoteField.setEditable(editable);
@@ -214,7 +218,10 @@ public final class HandEditPane extends VBox {
             }
             conflict.setText(conflictText);
             conflict.setVisible(!conflictText.isEmpty());
-            chooseFile.setDisable(!state.baseLoaded() || controller.saving() || controller.hasPendingUnknown());
+            chooseFile.setText(controller.needsOriginalFile() ? "重新选择原手修文件…" : "选择手修文件…");
+            chooseFile.setDisable(!state.baseLoaded() || controller.saving()
+                    || controller.hasPendingUnknown() && !controller.needsOriginalFile()
+                    || controller.preparing() || controller.cleaning() || controller.releasePending());
             boolean mismatchUnconfirmed = controller.needsFormatConfirmation();
             confirmFormat.setVisible(mismatchUnconfirmed);
             confirmFormat.setManaged(mismatchUnconfirmed);
@@ -229,7 +236,11 @@ public final class HandEditPane extends VBox {
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());
             verify.setManaged(verify.isVisible());
-            cancel.setDisable(controller.saving() || controller.hasPendingUnknown());
+            retryAck.setVisible(controller.saves().hasPendingAck());
+            retryAck.setManaged(retryAck.isVisible());
+            cancel.setText(controller.releasePending() ? "重试释放旧准备" : "取消并释放准备");
+            cancel.setDisable(controller.saving() || controller.preparing() || controller.cleaning()
+                    || controller.hasPendingUnknown() && !controller.releasePending());
         } finally {
             refreshing = false;
         }
@@ -237,6 +248,10 @@ public final class HandEditPane extends VBox {
 
     private String statusText(HandEditState state) {
         if (state.baseLoaded() == false) return "请先选择目标画格与基准版本";
+        if (controller.releasePending()) return "旧准备释放失败，请重试释放";
+        if (controller.preparing()) return "正在准备手修图…";
+        if (controller.saves().hasPendingAck()) return "交付确认失败，请重试确认交付";
+        if (controller.needsOriginalFile()) return "较新输入缺少图像保护，请重新选择同一原文件，再核对原操作";
         if (controller.hasPendingUnknown()) return "保存结果待核对：请点击「核对原操作」，不要重复提交";
         switch (state.saveStatus()) {
             case SAVING: return "保存中…";

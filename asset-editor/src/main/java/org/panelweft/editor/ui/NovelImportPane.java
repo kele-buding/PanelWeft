@@ -44,6 +44,7 @@ public final class NovelImportPane extends VBox {
     private final Button confirmDuplicate;
     private final Button verify;
     private final Button cancel;
+    private final Button retryAck;
     private boolean refreshing;
     private Ref notifiedRef;
 
@@ -70,15 +71,16 @@ public final class NovelImportPane extends VBox {
         confirm.getStyleClass().add("primary");
         confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK,
                 () -> run(controller.confirmDuplicate(), "确认结果待核对"));
-        verify = Ui.button("核对原操作", Icon.CHECK, () -> controller.verifyUnknown().whenComplete((lookup, error) ->
-                workbench.notifyUser("已核对原导入操作", Optional.empty())));
-        cancel = Ui.button("取消", Icon.CLOSE, () -> {
-            controller.cancel();
-            refresh();
-        });
+        verify = Ui.button("核对原操作", Icon.CHECK, controller::verifyUnknown);
+        retryAck = Ui.button("重试确认交付", Icon.CHECK, controller.saves()::retryAcknowledge);
+        cancel = Ui.button("放弃本次预览", Icon.CLOSE, () -> controller.cancel().thenAccept(result -> {
+            if (!controller.closed() && result.status() != Status.OK) {
+                workbench.notifyUser("未能放弃原文，已保留输入", Optional.of(result.problem()));
+            }
+        }));
         conflict.setWrapText(true);
         conflict.managedProperty().bind(conflict.visibleProperty());
-        var actions = Ui.toolbar(choose, cancelRead, confirm, confirmDuplicate, verify, cancel);
+        var actions = Ui.toolbar(choose, cancelRead, confirm, confirmDuplicate, verify, retryAck, cancel);
         var nameRow = Ui.row(8, Ui.label("原文名称*", "section"), nameField);
         var chapterRow = Ui.row(8, Ui.label("章节标题*", "section"), chapterTitleField);
         getChildren().addAll(Ui.label("导入小说原文（UTF-8 TXT）", "headline"), fileLabel, status,
@@ -98,8 +100,7 @@ public final class NovelImportPane extends VBox {
         File chosen = chooser.showOpenDialog(getScene() == null ? null : getScene().getWindow());
         if (chosen == null) return;
         controller.chooseFile(chosen.toPath());
-        controller.readSource().whenComplete((result, error) -> refresh());
-        refresh();
+        controller.readSource();
     }
 
     private void confirmImport() {
@@ -108,26 +109,20 @@ public final class NovelImportPane extends VBox {
 
     private void run(CompletionStage<Result<Receipt>> stage, String pending) {
         stage.whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null) {
                 workbench.notifyUser("操作未完成，请保留预览与输入", Optional.empty());
             } else if (result != null && result.status() != Status.OK) {
                 workbench.notifyUser(EditorText.describe(result.problem()), Optional.ofNullable(result.problem()));
             }
             refresh();
-            if (result != null && result.status() == Status.OK && controller.imported()) {
-                Ref ref = controller.savedRef();
-                if (ref != null && !ref.equals(notifiedRef)) {
-                    notifiedRef = ref;
-                    onImported.accept(ref);
-                }
-            }
         });
         refresh();
     }
 
     /** Re-reads controller state into controls. */
     public void refresh() {
-        if (refreshing) return;
+        if (refreshing || controller.closed()) return;
         refreshing = true;
         try {
             fileLabel.setText(controller.file() == null ? "尚未选择文件" : "文件：" + controller.file().getFileName()
@@ -139,7 +134,7 @@ public final class NovelImportPane extends VBox {
             if (!sourceNoteField.getText().equals(controller.sourceNote())) sourceNoteField.setText(controller.sourceNote());
             if (!changeNoteField.getText().equals(controller.changeNote())) changeNoteField.setText(controller.changeNote());
             preview.setText(controller.previewing() && controller.source() != null ? controller.source() : "");
-            boolean editable = !controller.imported() && !controller.saving();
+            boolean editable = controller.previewing() && !controller.imported();
             nameField.setEditable(editable);
             chapterTitleField.setEditable(editable);
             sourceNoteField.setEditable(editable);
@@ -159,7 +154,8 @@ public final class NovelImportPane extends VBox {
             }
             conflict.setText(conflictText);
             conflict.setVisible(!conflictText.isEmpty());
-            choose.setDisable(controller.reading() || controller.saving() || controller.imported());
+            choose.setDisable(!controller.canChooseFile());
+            confirm.setText(controller.savedRef() != null ? "保存较新修改" : "确认导入");
             cancelRead.setVisible(controller.reading());
             cancelRead.setManaged(controller.reading());
             confirm.setDisable(!controller.canConfirm());
@@ -169,7 +165,16 @@ public final class NovelImportPane extends VBox {
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             verify.setVisible(controller.hasPendingUnknown());
             verify.setManaged(verify.isVisible());
-            cancel.setDisable(controller.saving());
+            retryAck.setVisible(controller.saves().hasPendingAck());
+            retryAck.setManaged(retryAck.isVisible());
+            cancel.setDisable(!controller.dirty() || controller.saving() || controller.hasPendingUnknown()
+                    || controller.discarding() || controller.saves().hasPendingAck());
+            if (controller.imported() && controller.saveStatus() == SaveStatus.SAVED
+                    && !controller.saves().acknowledging() && !controller.saves().hasPendingAck()
+                    && !controller.savedRef().equals(notifiedRef)) {
+                notifiedRef = controller.savedRef();
+                onImported.accept(notifiedRef);
+            }
         } finally {
             refreshing = false;
         }
@@ -178,6 +183,7 @@ public final class NovelImportPane extends VBox {
     private String statusText() {
         if (controller.reading()) return "正在读取原文…";
         if (controller.readProblem() != null) return "读取失败：" + EditorText.describe(controller.readProblem());
+        if (controller.saves().hasPendingAck()) return "交付确认失败，请重试确认交付";
         if (controller.imported()) {
             Ref ref = controller.savedRef();
             return "导入成功" + (ref == null ? "" : "：原文 " + EditorText.shortId(ref.asset().value()));
@@ -187,6 +193,7 @@ public final class NovelImportPane extends VBox {
         if (s == SaveStatus.CHECK) return "需要核对（见下方说明）";
         if (s == SaveStatus.FAILED) return "导入失败：" + EditorText.describe(controller.saveProblem());
         if (s == SaveStatus.AWAITING_VERIFY) return "导入结果待核对：请点击「核对原操作」，不要重复提交";
+        if (controller.savedRef() != null && controller.dirty()) return "原文已导入，较新修改尚未保存";
         if (controller.previewing()) return "读取完成，请确认名称与章节标题后导入";
         return controller.file() == null ? "请选择 UTF-8 编码的 TXT 文件" : "等待读取";
     }

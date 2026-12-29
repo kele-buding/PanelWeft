@@ -94,7 +94,10 @@ public final class LibraryTab implements WorkspaceTab {
     private ImageImportPane imageImportPane;
     private HandEditController handEdit;
     private HandEditPane handEditPane;
-    private Node currentSubpage;
+    private Consent consent;
+    private boolean returning;
+
+    private record Consent(Object owner, long revision, boolean formatConfirmed) { }
 
     public LibraryTab(EditorServices services, Workbench workbench, UiScheduler ui, Location target) {
         this.session = target.session();
@@ -123,52 +126,99 @@ public final class LibraryTab implements WorkspaceTab {
         if (handEditPane != null) handEditPane.refresh();
     }
 
-    private void openNovelImport() {
-        if (closed) return;
+    private boolean hasSubpage() {
+        return txtImport != null || imageImport != null || handEdit != null;
+    }
+
+    TxtImportController beginNovelImport() {
+        if (closed || hasSubpage()) throw new IllegalStateException("资料库子页面不可替换");
         txtImport = new TxtImportController(session, services.commands(), services.structures(),
                 services.drafts(), services.projects(), services.tasks(), ui, () -> !closed,
                 this::onSubChanged, org.panelweft.editor.model.TextReadLimits.DEFAULT);
-        novelImportPane = new NovelImportPane(txtImport, workbench, ref -> {
-            closeSubpage();
-            if (ref != null) {
-                workbench.open(new Location(View.EDIT, session, ref.asset(), ref, null, null,
-                        null, null, null, null, null, null));
+        return txtImport;
+    }
+
+    private void openNovelImport() {
+        if (closed || hasSubpage()) return;
+        var owner = beginNovelImport();
+        novelImportPane = new NovelImportPane(owner, workbench, ref -> {
+            if (!closed && txtImport == owner && !dirty()) {
+                closeSubpage();
+                openEditor(ref.asset(), ref);
             }
         });
         showSubpage(novelImportPane);
     }
 
-    private void openImageImport() {
-        if (closed) return;
+    ImageImportController beginImageImport() {
+        if (closed || hasSubpage()) throw new IllegalStateException("资料库子页面不可替换");
         imageImport = new ImageImportController(session, services.resources(), services.commands(),
                 services.tasks(), services.projects(), ui, () -> !closed, this::onSubChanged);
-        imageImportPane = new ImageImportPane(imageImport, workbench);
+        return imageImport;
+    }
+
+    private void openImageImport() {
+        if (closed || hasSubpage()) return;
+        imageImportPane = new ImageImportPane(beginImageImport(), workbench);
         showSubpage(imageImportPane);
     }
 
-    private void openHandEdit() {
-        if (closed) return;
-        Detail detail = controller.detail().detail();
-        if (detail == null || detail.kind() != Kind.FRAME) {
-            workbench.notifyUser("请先在资料库选择画格资产，再追加手修稿", java.util.Optional.empty());
-            return;
-        }
-        Ref base = detail.info().ref();
+    HandEditController beginHandEdit() {
+        if (closed || hasSubpage()) throw new IllegalStateException("资料库子页面不可替换");
         handEdit = new HandEditController(session, services.resources(), services.commands(),
                 services.queries(), services.drafts(), services.projects(), ui, () -> !closed,
                 this::onSubChanged);
-        handEditPane = new HandEditPane(handEdit, workbench, base, saved -> onSubChanged());
+        return handEdit;
+    }
+
+    private void openHandEdit() {
+        if (closed || hasSubpage()) return;
+        Detail detail = controller.detail().detail();
+        if (detail == null || detail.kind() != Kind.FRAME) {
+            workbench.notifyUser("请先在资料库选择画格资产，再追加手修稿", Optional.empty());
+            return;
+        }
+        handEditPane = new HandEditPane(beginHandEdit(), workbench, detail.info().ref(), saved -> onSubChanged());
         showSubpage(handEditPane);
     }
 
     private void showSubpage(Node pane) {
-        if (!built) return;
-        currentSubpage = pane;
-        var back = Ui.toolbar(Ui.button("返回资料库", Icon.LEFT, this::closeSubpage));
+        var back = Ui.toolbar(Ui.button("返回资料库", Icon.LEFT, this::returnToLibrary));
         root.getChildren().setAll(back, pane);
     }
 
+    void returnToLibrary() {
+        if (closed || returning || !hasSubpage()) return;
+        returning = true;
+        var book = txtImport;
+        var images = imageImport;
+        var frame = handEdit;
+        requestLeave().thenCompose(answer -> {
+            if (answer.value() == Leave.CLEAN) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+            if (answer.value() != Leave.DISCARD) return EditorResults.<Unit>completedFailure(Code.CANCELLED);
+            Consent expected = consent;
+            return ui.deliver(() -> workbench.confirm("返回资料库", "放弃当前未保存的输入并返回资料库？"))
+                    .thenCompose(choice -> {
+                        if (closed || choice.status() != Status.OK || !choice.value() || expected != consent) {
+                            return EditorResults.completedFailure(Code.CANCELLED);
+                        }
+                        return discardConfirmed();
+                    });
+        }).whenComplete((result, error) -> ui.run(() -> {
+            returning = false;
+            if (closed || book != txtImport || images != imageImport || frame != handEdit) return;
+            consent = null;
+            if (error != null || result == null) {
+                workbench.notifyUser("返回失败，请保留输入并重试", Optional.empty());
+            } else if (result.status() == Status.OK && !dirty()) {
+                closeSubpage();
+            }
+        }));
+    }
+
     private void closeSubpage() {
+        if (dirty()) return;
+        consent = null;
         if (txtImport != null) txtImport.close();
         if (imageImport != null) imageImport.close();
         if (handEdit != null) handEdit.close();
@@ -178,10 +228,7 @@ public final class LibraryTab implements WorkspaceTab {
         imageImportPane = null;
         handEdit = null;
         handEditPane = null;
-        currentSubpage = null;
-        if (built && !closed && root != null && mainBox != null) {
-            root.getChildren().setAll(mainBox);
-        }
+        if (built && !closed) root.getChildren().setAll(mainBox);
     }
 
     private void onEvent(org.panelweft.api.Event event) {
@@ -368,12 +415,12 @@ public final class LibraryTab implements WorkspaceTab {
         if (info.changeNote() != null) detailBox.getChildren().add(Ui.label("变更说明：" + info.changeNote(), "muted"));
         if (info.ability().readable() && isEditableKind(detail.kind())) {
             boolean historical = state.shownRef() != null && !info.ref().equals(info.current());
-            if (historical && detail.kind() != Kind.NOVEL) {
+            if (historical) {
                 detailBox.getChildren().add(Ui.toolbar(Ui.button("查看此版本", Icon.EYE,
                         () -> openEditor(state.asset(), state.shownRef()))));
-            } else if (!historical) {
+            } else {
                 detailBox.getChildren().add(Ui.toolbar(Ui.button("打开编辑", Icon.EDIT,
-                        () -> openEditor(state.asset(), null))));
+                        () -> openEditor(state.asset(), detail.kind() == Kind.NOVEL ? info.ref() : null))));
             }
         }
         String body = switch (detail.content()) {
@@ -404,9 +451,8 @@ public final class LibraryTab implements WorkspaceTab {
     }
 
     /**
-     * Opens the selected asset in an editor tab through the workbench. Ordinary editing uses the
-     * asset identity (current version); historical viewing keeps the exact Ref. A failed open
-     * keeps the current selection and explains the reason.
+     * Match the resource tree's exact novel route. Settings may use an asset-only current route.
+     * Historical viewing always keeps the exact Ref. A failed open keeps the current selection.
      */
     public void openEditor(AssetId asset, Ref exact) {
         if (closed || asset == null) return;
@@ -480,13 +526,36 @@ public final class LibraryTab implements WorkspaceTab {
     }
 
     @Override public void deactivate() { }
-    @Override
-    public boolean dirty() {
-        if (txtImport != null && (txtImport.hasPendingUnknown() || txtImport.saving())) return true;
-        if (imageImport != null && (imageImport.dirty() || imageImport.hasPendingUnknown())) return true;
-        if (handEdit != null && (handEdit.hasPendingUnknown() || handEdit.saving() || handEdit.dirty())) return true;
-        return false;
+
+    private String leaveBlockReason() {
+        if (imageImport != null) return imageImport.leaveBlockReason();
+        if (txtImport != null && txtImport.reading()) return "正在读取原文，请取消读取或等待完成";
+        if (handEdit != null && handEdit.preparing()) return "正在准备手修图，请等待完成";
+        if (handEdit != null && handEdit.releasePending()) return "旧准备释放失败，请先重试释放";
+        if (handEdit != null && handEdit.cleaning() || txtImport != null && txtImport.discarding()) {
+            return "正在清理草稿或准备，请等待完成";
+        }
+        if (handEdit != null && handEdit.saving() || txtImport != null && txtImport.saving()) {
+            return "正在保存，请等待结果";
+        }
+        var saves = handEdit != null ? handEdit.saves() : txtImport != null ? txtImport.saves() : null;
+        if (saves == null) return null;
+        if (saves.hasPendingUnknown()) return "保存结果待核对，请先核对原操作";
+        if (saves.acknowledging()) return "正在确认交付，请等待完成";
+        if (saves.hasPendingAck()) return "交付确认失败，请先重试确认交付";
+        return null;
     }
+
+    private Consent unsaved() {
+        if (handEdit != null && handEdit.dirty()) {
+            return new Consent(handEdit, handEdit.sequence(), handEdit.state().formatConfirmed());
+        }
+        if (txtImport != null && txtImport.dirty()) return new Consent(txtImport, txtImport.editRevision(), false);
+        return null;
+    }
+
+    @Override public boolean dirty() { return leaveBlockReason() != null || unsaved() != null; }
+
     @Override public Set<TabAction> enabled() { return Set.of(); }
 
     @Override
@@ -496,31 +565,45 @@ public final class LibraryTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Leave>> requestLeave() {
-        if (txtImport != null && (txtImport.hasPendingUnknown() || txtImport.saving())) {
+        consent = null;
+        if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        String reason = leaveBlockReason();
+        if (reason != null) {
+            workbench.notifyUser(reason, Optional.empty());
             return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
         }
-        if (imageImport != null && imageImport.hasPendingUnknown()) {
-            return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
-        }
-        if (handEdit != null && (handEdit.hasPendingUnknown() || handEdit.saving())) {
-            return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
-        }
-        return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
+        consent = unsaved();
+        // The workbench gathers all choices before it confirms any discard.
+        return EditorResults.completed(EditorResults.ok(consent == null ? Leave.CLEAN : Leave.DISCARD));
     }
 
     @Override
     public CompletionStage<Result<Unit>> discardConfirmed() {
-        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "资料库没有可放弃的编辑"));
+        Consent expected = consent;
+        consent = null;
+        if (closed || expected == null || !expected.equals(unsaved()) || leaveBlockReason() != null) {
+            if (!closed) workbench.notifyUser("输入或任务状态已变化，请重新确认", Optional.empty());
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        var cleanup = handEdit != null ? handEdit.discardConfirmed(expected.revision()) : txtImport.cancel();
+        return cleanup.thenApply(result -> {
+            if (closed) return EditorResults.<Unit>failed(Code.SESSION_INVALID);
+            if (result.status() != Status.OK) {
+                workbench.notifyUser("未能完成草稿或准备清理，请检查后重试", Optional.of(result.problem()));
+            } else if (dirty()) {
+                workbench.notifyUser("有新输入或未决任务，已保留当前页面", Optional.empty());
+                return EditorResults.<Unit>failed(Code.STATE_CONFLICT);
+            }
+            return result;
+        });
     }
 
     @Override
     public void close() {
-        if (closed) return;
+        if (closed || dirty()) return;
         closed = true;
         router.close();
-        if (txtImport != null) txtImport.close();
-        if (imageImport != null) imageImport.close();
-        if (handEdit != null) handEdit.close();
+        closeSubpage();
         controller.close();
     }
 }

@@ -172,7 +172,14 @@ public final class PreviewLoader implements AutoCloseable {
             finish(request, PreviewState.failed(null, "预览加载失败", true, false));
             return new Finished();
         }
-        EditorResults.guard(stage).whenComplete((result, error) -> handleAcquire(request, result));
+        EditorResults.guard(stage).whenComplete((result, error) -> {
+            // An already completed acquire can run its continuation inline on the FX thread.
+            if (javafx.application.Platform.isFxApplicationThread()) {
+                java.util.concurrent.CompletableFuture.runAsync(() -> handleAcquire(request, result));
+            } else {
+                handleAcquire(request, result);
+            }
+        });
         return () -> cancel(request);
     }
 

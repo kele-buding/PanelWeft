@@ -19,7 +19,6 @@ import org.panelweft.api.Change;
 import org.panelweft.api.Code;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Draft;
-import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
@@ -29,6 +28,7 @@ import org.panelweft.api.Kind;
 import org.panelweft.api.Link;
 import org.panelweft.api.Lookup;
 import org.panelweft.api.PendingOperation;
+import org.panelweft.api.PreparationId;
 import org.panelweft.api.PreparedImage;
 import org.panelweft.api.Problem;
 import org.panelweft.api.ProjectService;
@@ -42,6 +42,7 @@ import org.panelweft.api.Summary;
 import org.panelweft.api.Status;
 import org.panelweft.api.Unit;
 import org.panelweft.api.Use;
+import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftState;
 import org.panelweft.editor.model.HandEditState;
 import org.panelweft.editor.model.PendingCheck;
@@ -78,6 +79,12 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     private SaveCoordinator saves;
     private boolean closed;
     private Problem loadProblem;
+    private boolean preparing;
+    private boolean staging;
+    private boolean cleaning;
+    private Path selectedFile;
+    private boolean needsOriginalFile;
+    private PreparationId pendingRelease;
 
     public HandEditController(Session session, ResourceService resources, AssetCommandService commands,
                               AssetQueryService queries, DraftService draftService, ProjectService projects,
@@ -126,7 +133,15 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     public SaveStatus saveStatus() { return saves.status(); }
     public PendingCheck pendingCheck() { return saves.pendingCheck(); }
     public boolean hasPendingUnknown() { return saves.hasPendingUnknown(); }
-    public boolean saving() { return saves.saving(); }
+    public boolean saving() { return staging || saves.saving(); }
+    public boolean preparing() { return preparing; }
+    public boolean cleaning() { return cleaning; }
+    public boolean needsOriginalFile() { return needsOriginalFile && hasPendingUnknown(); }
+    public boolean releasePending() { return pendingRelease != null; }
+
+    private boolean busy() {
+        return preparing || cleaning || saving() || hasPendingUnknown();
+    }
     public boolean closed() { return closed; }
     public Problem loadProblem() { return loadProblem; }
     public CompletionStage<Void> loading() { return loadDone; }
@@ -136,8 +151,8 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     public SaveCoordinator saves() { return saves; }
 
     public boolean canSave() {
-        return !closed && state.baseLoaded() && state.baseLinkRevision() != null && state.contentResource() != null
-                && !hasPendingUnknown() && pendingCheck() == null && !saving()
+        return live() && !busy() && !releasePending() && drafts.dirty() && pendingCheck() == null
+                && state.baseLoaded() && state.baseLinkRevision() != null && state.contentResource() != null
                 && state.name() != null && !state.name().strip().isEmpty()
                 && !(state.prepared() != null && state.prepared().extensionMismatch() && !state.formatConfirmed());
     }
@@ -163,7 +178,7 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     }
 
     private void resetDraft() {
-        releasePreparedQuietly();
+        selectedFile = null;
         saves.close();
         drafts.close();
         draftId = new DraftId(UUID.randomUUID());
@@ -189,19 +204,23 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     public CompletionStage<Result<Detail>> selectTarget(AssetId frameId) {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         if (frameId == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少目标画格"));
-        return EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), frameId))
-                .thenCompose(summary -> summary.status() == Status.OK
-                        ? selectTarget(frameId, summary.value().current())
-                        : CompletableFuture.completedFuture(new Result<Detail>(summary.status(), null, summary.problem())))
-                .thenCompose(this::unwrapSummaryFailure);
+        if (!canSelect()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        long token = baseToken.next();
+        return ui.deliver(() -> EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), frameId)))
+                .thenCompose(summary -> {
+                    if (!live() || !baseToken.accepts(token)) return EditorResults.completedFailure(Code.CANCELLED);
+                    return summary.status() == Status.OK ? selectTarget(frameId, summary.value().current())
+                            : EditorResults.completed(new Result<>(summary.status(), null, summary.problem()));
+                });
     }
 
-    private CompletionStage<Result<Detail>> unwrapSummaryFailure(Result<Detail> result) {
-        return CompletableFuture.completedFuture(result);
+    private boolean canSelect() {
+        return !busy() && !dirty() && !releasePending() && !saves.hasPendingAck() && !saves.acknowledging();
     }
 
     public CompletionStage<Result<Detail>> selectTarget(AssetId frameId, Ref baseRef) {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!canSelect()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         if (baseRef == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少基准版本"));
         if (frameId != null && !frameId.equals(baseRef.asset())) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "基准版本不属于目标画格"));
@@ -210,7 +229,7 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         var answer = new CompletableFuture<Result<Detail>>();
         EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), baseRef))
                 .whenComplete((detail, error) -> ui.run(() -> {
-                    if (!live() || !baseToken.accepts(token)) {
+                    if (!live() || !baseToken.accepts(token) || !canSelect()) {
                         answer.complete(EditorResults.failed(Code.SESSION_INVALID, "画格选择已失效"));
                         return;
                     }
@@ -224,7 +243,7 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
                         return;
                     }
                     Detail value = detail.value();
-                    if (value.kind() != Kind.FRAME || !(value.content() instanceof ImageContent image)) {
+                    if (!baseRef.equals(value.info().ref()) || value.kind() != Kind.FRAME || !(value.content() instanceof ImageContent image)) {
                         Result<Detail> failure = EditorResults.failed(Code.INVALID_ARGUMENT, "目标不是画格版本");
                         state.pendingProblem(failure.problem());
                         changed();
@@ -258,19 +277,23 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "请先选择目标画格与基准版本"));
         }
         if (file == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少手修文件", "file"));
-        if (saves.saving() || saves.hasPendingUnknown()) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果处理中，暂不能更换文件"));
+        boolean restoring = needsOriginalFile() && !saves.pendingUnknown(draftId).applying();
+        if (preparing || cleaning || saving() || releasePending() || hasPendingUnknown() && !restoring) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "请先完成当前准备、释放或保存核对"));
         }
         long token = prepareToken.next();
         var answer = new CompletableFuture<Result<PreparedImage>>();
-        EditorResults.guard(resources.prepare(session, file)).whenComplete((prepared, error) -> ui.run(() -> {
+        preparing = true;
+        changed();
+        prepare(file).whenComplete((prepared, error) -> ui.run(() -> {
+            if (live() && prepareToken.accepts(token)) preparing = false;
             if (!live()) {
-                if (prepared != null && prepared.status() == Status.OK) releaseQuietly(prepared.value().preparation());
+                if (prepared != null && prepared.status() == Status.OK) release(prepared.value().preparation());
                 answer.complete(EditorResults.failed(Code.SESSION_INVALID, "手修页已关闭"));
                 return;
             }
             if (!prepareToken.accepts(token)) {
-                if (prepared != null && prepared.status() == Status.OK) releaseQuietly(prepared.value().preparation());
+                if (prepared != null && prepared.status() == Status.OK) release(prepared.value().preparation());
                 answer.complete(EditorResults.failed(Code.STATE_CONFLICT, "文件选择已变化"));
                 return;
             }
@@ -284,10 +307,27 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
                 return;
             }
             PreparedImage next = prepared.value();
+            if (restoring) {
+                // A lost preparation may be replaced only for the exact same image, never a new edit.
+                if (!state.contentResource().equals(next.image().id())) {
+                    pendingRelease = next.preparation();
+                    retryRelease().thenAccept(released -> answer.complete(EditorResults.failed(
+                            Code.STATE_CONFLICT, "请选择原手修文件")));
+                } else {
+                    selectedFile = file;
+                    state.prepared(next);
+                    state.preparationReleased(false);
+                    needsOriginalFile = false;
+                    changed();
+                    answer.complete(prepared);
+                }
+                return;
+            }
             if (state.prepared() != null && !state.preparationReleased()
                     && !state.prepared().preparation().equals(next.preparation())) {
-                releaseQuietly(state.prepared().preparation());
+                pendingRelease = state.prepared().preparation();
             }
+            selectedFile = file;
             state.prepared(next);
             state.preparedInfo(next.image());
             state.contentResource(next.image().id());
@@ -296,13 +336,19 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
             state.pendingProblem(null);
             state.unchanged(false);
             markEdited();
-            answer.complete(prepared);
+            if (!releasePending()) {
+                answer.complete(prepared);
+            } else {
+                retryRelease().thenAccept(released -> answer.complete(released.status() == Status.OK
+                        ? prepared : new Result<>(released.status(), null, released.problem())));
+            }
         }));
         return answer;
     }
 
     public void confirmFormat() {
         if (!live() || state.prepared() == null || !state.prepared().extensionMismatch()) return;
+        if (state.formatConfirmed() || cleaning) return;
         state.formatConfirmed(true);
         changed();
     }
@@ -350,7 +396,8 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
 
     private AssetEdit draftSnapshot() {
         return new AssetEdit(Kind.FRAME, state.base(), state.baseLinkRevision(), state.name().strip(),
-                new ImageContent(state.contentResource()), List.copyOf(state.inputs()), null,
+                new ImageContent(state.contentResource()), List.copyOf(state.inputs()),
+                hasLivePreparation() ? state.prepared().preparation() : null,
                 blankToNull(state.sourceNote()), blankToNull(state.changeNote()));
     }
 
@@ -388,10 +435,11 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         if (use != Use.CHARACTER && use != Use.SCENE && use != Use.PROP && use != Use.MATERIAL) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "画格不支持此引用用途", "use"));
         }
+        DraftId owner = draftId;
         var answer = new CompletableFuture<Result<Link>>();
         EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), ref))
                 .whenComplete((detail, error) -> ui.run(() -> {
-                    if (!live()) {
+                    if (!live() || !owner.equals(draftId) || cleaning) {
                         answer.complete(EditorResults.failed(Code.SESSION_INVALID, "手修页已关闭"));
                         return;
                     }
@@ -463,9 +511,11 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         if (!state.baseLoaded() || state.base() == null || state.baseLinkRevision() == null) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "请先选择目标画格与基准版本"));
         }
+        if (staging || preparing || cleaning || releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         if (saves.saving() || saves.hasPendingUnknown() || saves.pendingCheck() != null) {
             return saves.save(this);
         }
+        if (!dirtyDraft()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         if (needsFormatConfirmation()) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "请先确认实际图片格式", "file"));
         }
@@ -483,7 +533,15 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少草稿保护，无法保存"));
         }
         DraftMark mark = new DraftMark(draftId, drafts.sequence());
+        staging = true;
+        changed();
         return drafts.putNow(mark, draftSnapshot()).thenCompose(put -> {
+            if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            staging = false;
+            changed();
+            if (!mark.draft().equals(draftId) || mark.sequence() != sequence()) {
+                return EditorResults.completedFailure(Code.STATE_CONFLICT);
+            }
             if (put.status() != Status.OK) {
                 return EditorResults.completed(new Result<Receipt>(put.status(), null, put.problem()));
             }
@@ -492,6 +550,13 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     }
 
     @Override public Action action() { return Action.SAVE_ASSET; }
+
+    @Override public boolean ownsPending(PendingOperation operation) {
+        return SaveCoordinator.Target.super.ownsPending(operation)
+                && operation.submitted().sequence() <= sequence()
+                && state.targetFrame() != null && state.targetFrame().equals(operation.asset())
+                && (operation.resource() == null || operation.resource().equals(state.contentResource()));
+    }
 
     @Override
     public Result<Edit> encode(long frozenSequence) {
@@ -505,49 +570,107 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
 
     @Override
     public CompletionStage<Void> onSaveOk(Receipt receipt, SaveAttempt attempt) {
-        state.lastReceipt(receipt);
-        state.unchanged(!receipt.changed());
-        state.pendingProblem(null);
-        Binding binding = receipt.versions().stream()
-                .filter(item -> draftId.equals(item.local())).findFirst()
-                .orElse(receipt.versions().isEmpty() ? null : receipt.versions().getFirst());
-        Ref target = binding == null ? state.base() : binding.saved();
-        if (binding != null) {
-            state.savedRef(binding.saved());
-            state.versionNumber(binding.versionNumber());
-            state.base(binding.saved());
-            state.targetFrame(binding.saved().asset());
+        AssetEdit submitted = attempt.snapshot() instanceof AssetEdit edit ? edit : null;
+        Ref base = submitted == null ? state.base() : submitted.base();
+        Binding binding = receipt.versions().stream().filter(item -> draftId.equals(item.local()))
+                .findFirst().orElse(null);
+        // A no-op can retain the exact submitted version without allocating a new binding.
+        boolean unchanged = !receipt.changed() && receipt.versions().isEmpty();
+        if (!live() || base == null || !attempt.key().equals(receipt.key())
+                || !base.asset().equals(state.targetFrame()) || !attempt.submitted().draft().equals(draftId)
+                || !unchanged && (binding == null || receipt.versions().size() != 1
+                    || !base.asset().equals(binding.saved().asset())
+                    || receipt.changed() == base.equals(binding.saved()))) {
+            throw applyFailure("手修稿回执与目标不符");
         }
-        if (target == null) return CompletableFuture.completedFuture(null);
-        CompletionStage<Result<Detail>> detailStage =
-                EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), target));
-        CompletionStage<Result<Summary>> summaryStage =
-                EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), target.asset()));
-        var preparation = hasLivePreparation() ? state.prepared().preparation() : null;
-        CompletionStage<Result<Unit>> releaseStage = preparation == null
-                ? EditorResults.completed(EditorResults.ok(Unit.DONE))
-                : EditorResults.guard(resources.release(session, preparation));
-        return detailStage.thenCombine(summaryStage, (detail, summary) -> {
-            if (detail != null && detail.status() == Status.OK) {
-                Detail value = detail.value();
+        Ref target = unchanged ? base : binding.saved();
+        var detail = EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), target));
+        var summary = EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), target.asset()));
+        return ui.deliver(() -> detail.thenCombine(summary, SavedFrame::new)).thenCompose(read -> {
+            if (!live() || read.detail().status() != Status.OK) throw applyFailure("无法读取已保存的画格");
+            Detail value = read.detail().value();
+            if (value.kind() != Kind.FRAME || !target.equals(value.info().ref())
+                    || binding != null && value.info().versionNumber() != binding.versionNumber()
+                    || !(value.content() instanceof ImageContent image)
+                    || !state.contentResource().equals(image.resource())) {
+                throw applyFailure("画格详情与回执不符");
+            }
+            // A completed formal write consumes its own preparation. Never release a newer hold.
+            var prep = submitted == null ? null : submitted.preparation();
+            var cleanup = prep != null && hasLivePreparation() && prep.equals(state.prepared().preparation())
+                    ? release(prep) : EditorResults.completed(EditorResults.ok(Unit.DONE));
+            return cleanup.thenCompose(released -> {
+                if (!live() || released.status() != Status.OK) throw applyFailure("手修稿准备结清失败");
+                if (prep != null && state.prepared() != null && prep.equals(state.prepared().preparation())) {
+                    state.preparationReleased(true);
+                }
+                state.base(target);
                 state.baseLinkRevision(value.linkRevision());
-                state.baseChanged(!value.info().ref().equals(value.info().current()));
+                state.baseChanged(!target.equals(value.info().current()));
                 state.versionNumber(value.info().versionNumber());
                 state.currentVersionNumber(value.info().currentVersionNumber());
+                if (read.summary().status() == Status.OK && target.asset().equals(read.summary().value().id())) {
+                    state.versionCount(read.summary().value().versionCount());
+                    state.currentVersionNumber(read.summary().value().currentVersionNumber());
+                }
+                return rebindNewer(attempt);
+            });
+        }).thenAccept(ignored -> {
+            if (!live()) throw applyFailure("手修页已关闭");
+            state.savedRef(target);
+            state.unchanged(!receipt.changed());
+            state.lastReceipt(receipt);
+            state.pendingProblem(null);
+        });
+    }
+
+    private record SavedFrame(Result<Detail> detail, Result<Summary> summary) { }
+
+    private static EditorApplyException applyFailure(String reason) {
+        return new EditorApplyException(EditorResults.problem(Code.PENDING, reason + "，请核对原操作", null));
+    }
+
+    private CompletionStage<Void> rebindNewer(SaveAttempt attempt) {
+        if (sequence() <= attempt.snapshotSeq()) return CompletableFuture.completedFuture(null);
+        // Core clears holds through the submitted mark. A later, memory-only edit needs a
+        // fresh hold for the very same file. Never substitute bytes if the file changed.
+        if (!hasLivePreparation() && drafts.lastAckedSequence() <= attempt.snapshotSeq()) {
+            if (selectedFile == null) {
+                needsOriginalFile = true;
+                throw applyFailure("请重新选择原手修文件");
             }
-            if (summary != null && summary.status() == Status.OK) {
-                state.versionCount(summary.value().versionCount());
-                state.currentVersionNumber(summary.value().currentVersionNumber());
+            return ui.deliver(() -> live() ? prepare(selectedFile)
+                    : EditorResults.<PreparedImage>completedFailure(Code.SESSION_INVALID)).thenCompose(result -> {
+                if (!live()) {
+                    if (result.status() == Status.OK) release(result.value().preparation());
+                    throw applyFailure("手修页已关闭");
+                }
+                if (result.status() != Status.OK) {
+                    needsOriginalFile = true;
+                    throw applyFailure("无法重新准备原手修文件");
+                }
+                PreparedImage prepared = result.value();
+                if (!state.contentResource().equals(prepared.image().id())) {
+                    needsOriginalFile = true;
+                    return release(prepared.preparation()).thenCompose(released -> {
+                        if (live() && released.status() != Status.OK) pendingRelease = prepared.preparation();
+                        throw applyFailure("原手修文件已变化，请恢复原文件");
+                    });
+                }
+                needsOriginalFile = false;
+                state.prepared(prepared);
+                state.preparationReleased(false);
+                return stageNewer(attempt);
+            });
+        }
+        return stageNewer(attempt);
+    }
+
+    private CompletionStage<Void> stageNewer(SaveAttempt attempt) {
+        return drafts.rebindAfterSave(attempt.submitted(), draftSnapshot()).thenAccept(outcome -> {
+            if (!live() || outcome == DraftRebase.CONFLICT || outcome == DraftRebase.READ_FAILED) {
+                throw applyFailure("较新手修稿尚未暂存");
             }
-            return null;
-        }).thenCombine(releaseStage, (ignored, released) -> {
-            if (released != null && released.status() == Status.OK) {
-                state.preparationReleased(true);
-            }
-            if (drafts.sequence() > attempt.snapshotSeq()) {
-                drafts.replaceSnapshot(draftSnapshot());
-            }
-            return null;
         });
     }
 
@@ -586,12 +709,18 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         Change change = check.problem().differences().isEmpty() ? null : check.problem().differences().getFirst();
         Ref current = change == null ? null : change.current();
         if (current == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少当前版本"));
-        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current))
+        if (busy() || releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        long token = baseToken.next();
+        long revision = sequence();
+        return ui.deliver(() -> EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current)))
                 .thenCompose(detail -> {
+                    if (!live() || !baseToken.accepts(token) || revision != sequence() || pendingCheck() != check
+                            || busy() || releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
                     if (detail.status() != Status.OK) {
                         return EditorResults.completed(new Result<Receipt>(detail.status(), null, detail.problem()));
                     }
-                    if (detail.value().kind() != Kind.FRAME) {
+                    if (detail.value().kind() != Kind.FRAME || !current.equals(detail.value().info().ref())
+                            || !current.asset().equals(state.targetFrame())) {
                         return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "当前版本不是画格"));
                     }
                     return saves.saveRebased(check, this, current, detail.value().linkRevision());
@@ -602,6 +731,7 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         PendingCheck check = saves.pendingCheck();
         if (check == null) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待确认的同名结果"));
+        if (busy() || releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         return saves.confirmCheck(check, this);
     }
 
@@ -614,50 +744,89 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     }
 
     public CompletionStage<Result<Lookup>> verifyUnknown() {
+        if (releasePending() || cleaning || preparing) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         return saves.verifyUnknown(this);
     }
 
     public CompletionStage<Result<Lookup>> recover(PendingOperation operation) {
+        if (releasePending() || cleaning || preparing) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         return saves.recover(operation, this);
     }
 
-    /** Cancels only when no submit is in flight and no result awaits verification. */
-    public CompletionStage<Result<Unit>> cancelAndRelease() {
-        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (saves.saving()) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存正在进行"));
-        if (saves.hasPendingUnknown()) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对，准备暂不能释放"));
+    private CompletionStage<Result<PreparedImage>> prepare(Path path) {
+        try {
+            return EditorResults.guard(resources.prepare(session, path));
+        } catch (RuntimeException failure) {
+            return EditorResults.completedFailure(Code.PERSISTENCE_ERROR);
         }
-        CompletionStage<Result<Unit>> releaseStage;
-        if (hasLivePreparation()) {
-            releaseStage = EditorResults.guard(resources.release(session, state.prepared().preparation()));
-        } else {
-            releaseStage = EditorResults.completed(EditorResults.ok(Unit.DONE));
-        }
-        return releaseStage.thenCompose(released -> {
-            if (released.status() != Status.OK) return EditorResults.completed(released);
-            if (hasLivePreparation()) {
-                state.preparationReleased(true);
-                changed();
-            }
-            return EditorResults.completed(EditorResults.ok(Unit.DONE));
+    }
+
+    private CompletionStage<Result<Unit>> release(PreparationId id) {
+        return ui.deliver(() -> EditorResults.guard(resources.release(session, id)))
+                .exceptionally(error -> EditorResults.failed(Code.PERSISTENCE_ERROR, "准备释放失败，请重试"));
+    }
+
+    public CompletionStage<Result<Unit>> retryRelease() {
+        if (!live() || cleaning || !releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        cleaning = true;
+        changed();
+        return release(pendingRelease).thenApply(result -> {
+            if (!live()) return EditorResults.<Unit>failed(Code.SESSION_INVALID);
+            if (result.status() == Status.OK) pendingRelease = null;
+            cleaning = false;
+            changed();
+            return result;
         });
     }
 
-    private void releasePreparedQuietly() {
-        if (state.prepared() != null && !state.preparationReleased()) {
-            releaseQuietly(state.prepared().preparation());
-            state.preparationReleased(true);
-        }
+    /** Transfer protection to this draft before giving up the last live preparation. */
+    public CompletionStage<Result<Unit>> cancelAndRelease() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (busy() || releasePending()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        if (!hasLivePreparation()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        long revision = sequence();
+        cleaning = true;
+        changed();
+        return drafts.putNow(new DraftMark(draftId, revision), draftSnapshot()).thenCompose(put -> {
+            if (!live() || revision != sequence()) return EditorResults.<Unit>completedFailure(Code.STATE_CONFLICT);
+            if (put.status() != Status.OK) return EditorResults.completed(new Result<Unit>(put.status(), null, put.problem()));
+            return releaseCurrent();
+        }).thenApply(this::finishCleanup);
     }
 
-    private void releaseQuietly(org.panelweft.api.PreparationId preparation) {
-        if (preparation == null) return;
-        try {
-            EditorResults.guard(resources.release(session, preparation));
-        } catch (RuntimeException ignored) {
-            // Best-effort cleanup; Core reclaims leftovers on session close.
+    public CompletionStage<Result<Unit>> discardConfirmed(long revision) {
+        if (!live() || busy() || releasePending() || saves.acknowledging() || saves.hasPendingAck()
+                || revision != sequence() || !dirty()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
         }
+        cleaning = true;
+        changed();
+        return drafts.discard(new DraftMark(draftId, revision)).thenCompose(result -> {
+            if (!live() || revision != sequence()) return EditorResults.<Unit>completedFailure(Code.STATE_CONFLICT);
+            if (result.status() != Status.OK) return EditorResults.completed(result);
+            saves.cancelCheck();
+            return releaseCurrent();
+        }).thenApply(this::finishCleanup);
+    }
+
+    private CompletionStage<Result<Unit>> releaseCurrent() {
+        if (!hasLivePreparation()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        return release(state.prepared().preparation()).thenApply(result -> {
+            if (!live()) return EditorResults.<Unit>failed(Code.SESSION_INVALID);
+            if (result.status() == Status.OK) {
+                state.preparationReleased(true);
+                if (drafts.dirty()) drafts.replaceSnapshot(draftSnapshot());
+            }
+            return result;
+        });
+    }
+
+    private Result<Unit> finishCleanup(Result<Unit> result) {
+        if (!live()) return EditorResults.failed(Code.SESSION_INVALID);
+        cleaning = false;
+        if (result.status() != Status.OK) state.pendingProblem(result.problem());
+        changed();
+        return result;
     }
 
     // ---------------------------------------------------------------- draft restore
@@ -709,7 +878,8 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
             state.prepared(null);
             state.preparedInfo(null);
             state.preparationReleased(true);
-            state.formatConfirmed(true);
+            if (state.formatConfirmed() || cleaning) return;
+        state.formatConfirmed(true);
             state.baseLoaded(true);
             state.sequence(draft.head().sequence());
             drafts.adoptRestored(draft);
@@ -722,7 +892,8 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
             // Refresh display metadata and whether the base has moved.
             EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), edit.base()))
                     .whenComplete((detail, failure) -> ui.run(() -> {
-                        if (!live() || detail == null || detail.status() != Status.OK) return;
+                        if (!live() || !baseToken.accepts(token) || !edit.base().equals(state.base())
+                                || detail == null || detail.status() != Status.OK) return;
                         state.versionNumber(detail.value().info().versionNumber());
                         state.currentVersionNumber(detail.value().info().currentVersionNumber());
                         state.baseChanged(!edit.base().equals(detail.value().info().current()));
@@ -737,9 +908,8 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
         closed = true;
         baseToken.invalidate();
         prepareToken.invalidate();
-        if (!saves.saving() && !saves.hasPendingUnknown()) {
-            releasePreparedQuietly();
-        }
+        if (!busy() && hasLivePreparation()) release(state.prepared().preparation());
+        if (releasePending() && !cleaning) release(pendingRelease);
         saves.close();
         drafts.close();
     }
