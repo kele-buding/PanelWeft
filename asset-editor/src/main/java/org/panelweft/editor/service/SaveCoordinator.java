@@ -96,7 +96,8 @@ public final class SaveCoordinator implements AutoCloseable {
     private SaveAttempt inFlight;
     private final Map<DraftId, SaveAttempt> pendingUnknown = new LinkedHashMap<>();
     private final Map<OpKey, PendingAck> pendingAcks = new LinkedHashMap<>();
-    private final Map<OpKey, CompletionStage<Result<Lookup>>> verifications = new LinkedHashMap<>();
+    private final Set<OpKey> acknowledging = new LinkedHashSet<>();
+    private final Map<OpKey, CompletableFuture<Result<Lookup>>> verifications = new LinkedHashMap<>();
     private final Set<OpKey> completed = new LinkedHashSet<>();
     private PendingCheck pendingCheck;
     private SaveStatus status = SaveStatus.CLEAN;
@@ -135,6 +136,7 @@ public final class SaveCoordinator implements AutoCloseable {
     public boolean hasPendingUnknown() { return !pendingUnknown.isEmpty(); }
     public SaveAttempt pendingUnknown(DraftId draftId) { return pendingUnknown.get(draftId); }
     public Problem acknowledgementProblem() { return ackProblem; }
+    public boolean acknowledging() { return !acknowledging.isEmpty(); }
     public boolean hasPendingAck() { return !pendingAcks.isEmpty(); }
     public Set<OpKey> pendingAcknowledgements() { return Set.copyOf(pendingAcks.keySet()); }
     public boolean closed() { return closed; }
@@ -342,10 +344,15 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private void onResult(Target target, SaveAttempt attempt, Result<Receipt> result, boolean fromLookup) {
         if (!live() || attempt.terminalApplied()) return;
-        if (!owns(attempt) && !fromLookup) return;
+        if (!owns(attempt)) return;
+        if (result.status() == Status.OK && !attempt.key().equals(result.value().key())) {
+            onResult(target, attempt, writeUnknown(), false);
+            return;
+        }
         switch (result.status()) {
             case OK -> {
                 if (!attempt.beginApply()) return;
+                if (fromLookup) drafts.saveStarted();
                 attempt.phase(SavePhase.OK);
                 attempt.receipt(result.value());
                 CompletionStage<Void> applied;
@@ -354,11 +361,15 @@ public final class SaveCoordinator implements AutoCloseable {
                 } catch (RuntimeException failure) {
                     applied = CompletableFuture.failedFuture(failure);
                 }
-                if (applied == null) applied = CompletableFuture.completedFuture(null);
+                if (applied == null) applied = CompletableFuture.failedFuture(new EditorApplyException(null));
                 applied.whenComplete((ignored, error) -> ui.run(() -> {
-                    if (!live()) return;
+                    if (!live()) {
+                        completeLookup(attempt, EditorResults.failed(Code.SESSION_INVALID));
+                        return;
+                    }
                     if (error != null) {
-                        Problem problem = error instanceof EditorApplyException apply
+                        Throwable cause = error instanceof java.util.concurrent.CompletionException ? error.getCause() : error;
+                        Problem problem = cause instanceof EditorApplyException apply
                                 ? apply.problem()
                                 : EditorResults.problem(Code.PENDING,
                                 "保存结果应用待核对，请重试核对原操作", null);
@@ -366,6 +377,7 @@ public final class SaveCoordinator implements AutoCloseable {
                     } else {
                         finishOk(attempt, result, fromLookup);
                     }
+                    if (fromLookup) completeLookup(attempt, attempt.lastLookup());
                 }));
             }
             case CHECK -> {
@@ -459,6 +471,7 @@ public final class SaveCoordinator implements AutoCloseable {
 
     private void acknowledge(SaveAttempt attempt, Status seen, boolean fromLookup) {
         OpKey key = attempt.key();
+        acknowledging.add(key);
         if (seen == Status.FAILED && !fromLookup) {
             if (commands == null) {
                 ackFailed(key, seen, attempt.problem());
@@ -495,7 +508,8 @@ public final class SaveCoordinator implements AutoCloseable {
     }
 
     private void ackFailed(OpKey key, Status seen, Problem problem) {
-        if (closed) return;
+        if (!live()) return;
+        acknowledging.remove(key);
         Result<Receipt> displayed = seen == Status.FAILED && problem != null
                 ? new Result<>(Status.FAILED, null, problem) : null;
         pendingAcks.put(key, new PendingAck(key, seen, displayed));
@@ -504,7 +518,8 @@ public final class SaveCoordinator implements AutoCloseable {
     }
 
     private void ackSucceeded(OpKey key) {
-        if (closed) return;
+        if (!live()) return;
+        acknowledging.remove(key);
         if (pendingAcks.remove(key) != null && pendingAcks.isEmpty()) ackProblem = null;
         changed();
     }
@@ -516,26 +531,27 @@ public final class SaveCoordinator implements AutoCloseable {
     public CompletionStage<Result<Unit>> retryAcknowledge() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         return ui.deliver(() -> {
+            if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (pendingAcks.isEmpty()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
             var entries = new ArrayList<>(pendingAcks.values());
             CompletionStage<Result<Unit>> chain = EditorResults.completed(EditorResults.ok(Unit.DONE));
             for (PendingAck entry : entries) {
-                final PendingAck ack = entry;
-                chain = chain.thenCompose(ignored -> retryOne(ack));
+                chain = chain.thenCompose(result -> result.status() == Status.OK
+                        ? retryOne(entry) : EditorResults.completed(result));
             }
             return chain;
         });
     }
 
     private CompletionStage<Result<Unit>> retryOne(PendingAck ack) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!acknowledging.add(ack.key())) return EditorResults.completedFailure(Code.RESOURCE_BUSY);
         CompletionStage<Boolean> stage;
         try {
             if (ack.status() == Status.FAILED) {
-                if (commands == null) {
-                    return EditorResults.completed(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
-                }
-                stage = ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session),
-                        ack.key(), ack.displayed());
+                stage = commands == null ? CompletableFuture.completedFuture(false)
+                        : ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session),
+                                ack.key(), ack.displayed());
             } else {
                 stage = projects.acknowledge(Optional.of(session), ack.key(), ack.status())
                         .thenApply(reply -> reply != null && reply.status() == Status.OK);
@@ -543,16 +559,25 @@ public final class SaveCoordinator implements AutoCloseable {
         } catch (RuntimeException failure) {
             stage = CompletableFuture.completedFuture(false);
         }
-        final CompletionStage<Boolean> finalStage = stage;
-        return ui.deliver(() -> finalStage).thenCompose(ok -> ui.deliver(() -> {
-            if (Boolean.TRUE.equals(ok)) {
-                pendingAcks.remove(ack.key());
-                if (pendingAcks.isEmpty()) ackProblem = null;
+        var answer = new CompletableFuture<Result<Unit>>();
+        stage.whenComplete((ok, error) -> ui.run(() -> {
+            if (!live()) {
+                answer.complete(EditorResults.failed(Code.SESSION_INVALID));
+            } else if (error == null && Boolean.TRUE.equals(ok)) {
+                ackSucceeded(ack.key());
+                answer.complete(EditorResults.ok(Unit.DONE));
+            } else {
+                acknowledging.remove(ack.key());
                 changed();
-                return EditorResults.completed(EditorResults.ok(Unit.DONE));
+                answer.complete(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
             }
-            return EditorResults.completed(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
         }));
+        return answer;
+    }
+
+    private void completeLookup(SaveAttempt attempt, Result<Lookup> result) {
+        var pending = verifications.remove(attempt.key());
+        if (pending != null) pending.complete(result);
     }
 
     private CompletionStage<Result<Lookup>> lookupAndApply(Target target, SaveAttempt attempt) {
@@ -568,21 +593,22 @@ public final class SaveCoordinator implements AutoCloseable {
         var future = new CompletableFuture<Result<Lookup>>();
         verifications.put(attempt.key(), future);
         raw.whenComplete((lookup, error) -> ui.run(() -> {
-            verifications.remove(attempt.key(), future);
-            if (!live()) {
-                future.complete(EditorResults.failed(Code.SESSION_INVALID));
+            if (!live() || !owns(attempt)) {
+                completeLookup(attempt, EditorResults.failed(Code.SESSION_INVALID));
                 return;
             }
-            if (lookup == null) {
-                future.complete(EditorResults.failed(Code.PERSISTENCE_ERROR));
+            if (lookup == null || lookup.status() == Status.OK && !attempt.key().equals(lookup.value().key())) {
+                completeLookup(attempt, EditorResults.failed(Code.OPERATION_MISMATCH));
                 return;
             }
             if (lookup.status() == Status.OK) {
                 attempt.lastLookup(lookup);
                 Result<Receipt> inner = lookup.value().outcome();
                 if (inner.status() != Status.UNKNOWN) onResult(target, attempt, inner, true);
+                // The first verification includes asynchronous application on the UI thread.
+                if (inner.status() == Status.OK) return;
             }
-            future.complete(lookup);
+            completeLookup(attempt, lookup);
         }));
         return future;
     }
@@ -616,6 +642,7 @@ public final class SaveCoordinator implements AutoCloseable {
                 || !session.project().equals(operation.key().project())) {
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "未决操作与当前编辑不匹配"));
         }
+        if (inFlight != null) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         if (completed.contains(operation.key())) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "原操作已核对完成"));
         }
@@ -647,5 +674,9 @@ public final class SaveCoordinator implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        for (var future : new ArrayList<>(verifications.values())) {
+            future.complete(EditorResults.failed(Code.SESSION_INVALID));
+        }
+        verifications.clear();
     }
 }

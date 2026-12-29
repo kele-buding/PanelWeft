@@ -146,6 +146,7 @@ public final class SettingsEditorPane extends VBox {
 
     private void run(CompletionStage<Result<Receipt>> stage, String pendingText) {
         stage.whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null) {
                 workbench.notifyUser("操作未完成，请保留输入", Optional.empty());
             } else if (result != null && result.status() != Status.OK) {
@@ -158,6 +159,7 @@ public final class SettingsEditorPane extends VBox {
 
     private void verifyUnknown() {
         controller.verifyUnknown().whenComplete((lookup, error) -> {
+            if (controller.closed()) return;
             workbench.notifyUser(verifyMessage(lookup, error, controller),
                     lookup != null && lookup.status() == Status.OK
                             && lookup.value().outcome().status() == Status.FAILED
@@ -184,6 +186,7 @@ public final class SettingsEditorPane extends VBox {
 
     private void loadRebasePreview() {
         controller.loadRebasePreview().whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null || result == null || result.status() != Status.OK) {
                 workbench.notifyUser(result == null ? "无法读取当前正式稿"
                                 : "无法读取当前正式稿：" + EditorText.describe(result.problem()),
@@ -195,6 +198,7 @@ public final class SettingsEditorPane extends VBox {
 
     private void retryAck() {
         controller.retryAcknowledge().whenComplete((result, error) -> {
+            if (controller.closed()) return;
             if (error != null || result == null || result.status() != Status.OK) {
                 workbench.notifyUser("交付确认仍未成功，请稍后重试", Optional.empty());
             } else {
@@ -208,18 +212,23 @@ public final class SettingsEditorPane extends VBox {
         PendingCheck check = controller.pendingCheck();
         Ref current = currentRef(check);
         if (current == null) return;
-        workbench.confirm("重新加载", "放弃本地修改并重新加载当前版本？").thenCompose(answer -> {
-            if (answer.status() != Status.OK || !Boolean.TRUE.equals(answer.value())) {
+        long revision = controller.sequence();
+        controller.scheduler().deliver(() -> workbench.confirm("重新加载", "放弃本地修改并重新加载当前版本？"))
+                .thenCompose(answer -> {
+            if (controller.closed() || revision != controller.sequence() || check != controller.pendingCheck()
+                    || answer.status() != Status.OK || !Boolean.TRUE.equals(answer.value())) {
                 return java.util.concurrent.CompletableFuture.completedFuture(null);
             }
             return controller.reloadFrom(current).thenApply(result -> {
-                if (result.status() != Status.OK) {
+                if (!controller.closed() && result.status() != Status.OK) {
                     workbench.notifyUser("重载未完成：" + EditorText.describe(result.problem()),
                             Optional.ofNullable(result.problem()));
                 }
                 return result;
             });
-        }).whenComplete((result, error) -> refresh());
+        }).whenComplete((result, error) -> {
+            if (!controller.closed()) refresh();
+        });
     }
 
     private static Ref currentRef(PendingCheck check) {
@@ -274,7 +283,7 @@ public final class SettingsEditorPane extends VBox {
             retryAck.setVisible(controller.hasPendingAck());
             retryAck.setManaged(retryAck.isVisible());
             boolean draftRetry = controller.draftProblem() != null && controller.dirty()
-                    && !controller.drafts().putInFlight();
+                    && !controller.drafts().savePaused() && !controller.drafts().putInFlight();
             retryDraft.setVisible(draftRetry);
             retryDraft.setManaged(draftRetry);
             reload.setVisible(versionConflict && currentRef(check) != null);
@@ -316,7 +325,8 @@ public final class SettingsEditorPane extends VBox {
         if (controller.draftConflict()) {
             lines.add("草稿次序冲突：已保留本地输入，请核对后再保存。");
         } else if (controller.draftProblem() != null && controller.dirty()) {
-            lines.add("草稿暂存失败：" + EditorText.describe(controller.draftProblem()) + "，可点击「重试暂存」。");
+            lines.add("草稿暂存失败：" + EditorText.describe(controller.draftProblem())
+                    + (controller.drafts().savePaused() ? "，请核对原操作。" : "，可点击「重试暂存」。"));
         }
         if (check != null && (check.problem().code() == Code.VERSION_CONFLICT
                 || check.problem().code() == Code.STRUCTURE_CONFLICT)) {

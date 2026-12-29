@@ -570,17 +570,17 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
         placeholderDraft = false;
         recoveryDisplay = false;
         invalidateRebase();
-        state.saveStatus(SaveStatus.SAVED);
+        state.saveStatus(noNewerInput ? SaveStatus.SAVED : SaveStatus.DIRTY);
         if (!noNewerInput) {
             // Rebind newer local input (e.g. sequence 9) and safely re-stage it before acknowledging.
             Edit rebound = encodeRaw();
             return drafts.rebindAfterSave(attempt.submitted(), rebound).thenCompose(outcome -> {
+                if (!live()) return failedApply(Code.SESSION_INVALID, "会话已失效");
                 if (outcome == org.panelweft.editor.model.DraftRebase.READ_FAILED) {
-                    return failedApply(Code.PENDING, "草稿状态待核对，请重试核对原操作");
+                    return failedApply(Code.PENDING, "草稿改绑或暂存未完成，请重试核对原操作");
                 }
                 if (outcome == org.panelweft.editor.model.DraftRebase.CONFLICT) {
-                    state.pendingProblem(EditorResults.problem(Code.STATE_CONFLICT,
-                            "草稿次序冲突，已保留本地输入，请核对后再保存", null));
+                    return failedApply(Code.PENDING, "草稿次序冲突，已保留本地输入，请核对原操作");
                 }
                 changed();
                 return CompletableFuture.completedFuture(null);
