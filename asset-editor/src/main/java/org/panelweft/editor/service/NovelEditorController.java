@@ -8,7 +8,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -48,6 +47,7 @@ import org.panelweft.api.Summary;
 import org.panelweft.api.TextContent;
 import org.panelweft.api.Unit;
 import org.panelweft.editor.model.ChapterDraft;
+import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftState;
 import org.panelweft.editor.model.NovelEditState;
 import org.panelweft.editor.model.PendingCheck;
@@ -63,13 +63,13 @@ import org.panelweft.editor.runtime.UiScheduler;
  * current version C is read independently and never silently replaces B or M.
  */
 public final class NovelEditorController implements SaveCoordinator.Target, AutoCloseable {
-    private enum LoadKind { OPEN, DRAFT }
-
     private record LoadedChapter(ChapterEntry entry, Detail detail, Ref currentC) { }
 
     private record LoadData(Summary novelSummary, Detail novelDetail, List<LoadedChapter> chapters) { }
 
     private record DraftBookData(Summary novelSummary, Detail novelDetail, Map<AssetId, Ref> currentByAsset) { }
+
+    private record SavedBook(Result<Detail> detail, Result<Summary> summary) { }
 
     private final Session session;
     private final AssetQueryService queries;
@@ -82,7 +82,8 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
     private final Runnable listener;
     private final NovelEditState state = new NovelEditState();
     private final RequestToken loadToken = new RequestToken();
-    private final CompletableFuture<Void> loadDone = new CompletableFuture<>();
+    private final RequestToken rebaseToken = new RequestToken();
+    private CompletableFuture<Void> loadDone = new CompletableFuture<>();
     private final DraftId draftId;
     private final DraftCoordinator drafts;
     private final SaveCoordinator saves;
@@ -116,9 +117,18 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                                              StructureService structures, AssetCommandService commands,
                                              DraftService draftService, ProjectService projects,
                                              UiScheduler ui, BooleanSupplier alive, Runnable listener) {
+        return open(session, novelRef, false, queries, structures, commands, draftService, projects, ui, alive, listener);
+    }
+
+    /** A historical route stays pinned even if the pointer changes during dispatch from EditTab. */
+    public static NovelEditorController open(Session session, Ref novelRef, boolean pinned, AssetQueryService queries,
+                                             StructureService structures, AssetCommandService commands,
+                                             DraftService draftService, ProjectService projects,
+                                             UiScheduler ui, BooleanSupplier alive, Runnable listener) {
         Objects.requireNonNull(novelRef, "novelRef");
         var controller = new NovelEditorController(session, queries, structures, commands, draftService,
                 projects, ui, alive, listener, new DraftId(UUID.randomUUID()));
+        controller.state.readOnly(pinned);
         controller.load(novelRef);
         return controller;
     }
@@ -146,6 +156,9 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
     public PendingCheck pendingCheck() { return saves.pendingCheck(); }
     public boolean hasPendingUnknown() { return saves.hasPendingUnknown(); }
     public boolean saving() { return saves.saving(); }
+    public boolean leaveBlocked() {
+        return saving() || hasPendingUnknown() || saves.acknowledging() || saves.hasPendingAck();
+    }
     public boolean closed() { return closed; }
     public boolean draftIdentity() { return draftIdentity; }
     public boolean readOnly() { return state.readOnly(); }
@@ -162,8 +175,14 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                 && !saves.hasPendingUnknown() && saves.pendingCheck() == null && !saves.saving();
     }
 
+    public void onUi(Runnable action) {
+        ui.run(() -> {
+            if (live()) action.run();
+        });
+    }
+
     private void changed() {
-        if (!closed) listener.run();
+        if (live()) listener.run();
     }
 
     private boolean live() {
@@ -187,8 +206,17 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
 
     // ---------------------------------------------------------------- load
 
+    /** A reload may refresh this exact book, never retarget an existing tab or overwrite an edit. */
     public CompletionStage<Void> load(Ref novelRef) {
+        if (!live() || draftIdentity || leaveBlocked() || dirty()
+                || state.baseN() != null && !state.baseN().equals(novelRef)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (loadToken.current() > 0 && !loadDone.isDone()) return loadDone;
+        var delivery = new CompletableFuture<Void>();
+        loadDone = delivery;
         long token = loadToken.next();
+        long inputSequence = sequence();
         CompletableFuture<Result<LoadData>> loadedData =
                 EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), novelRef.asset()))
                 .thenCompose(summary -> {
@@ -203,7 +231,8 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                                             new Result<LoadData>(detail.status(), null, detail.problem()));
                                 }
                                 Detail value = detail.value();
-                                if (value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
+                                if (!novelRef.equals(value.info().ref()) || !novelRef.asset().equals(summary.value().id())
+                                        || value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
                                     return CompletableFuture.<Result<LoadData>>completedFuture(
                                             EditorResults.failed(Code.INVALID_ARGUMENT, "目标不是原文资产"));
                                 }
@@ -216,16 +245,13 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                                         });
                             });
                 }).toCompletableFuture();
-        loadedData
-                .whenComplete((result, error) -> ui.run(() -> {
-                    if (!live() || !loadToken.accepts(token)) {
-                        loadDone.complete(null);
-                        return;
-                    }
-                    applyLoad(result);
-                    loadDone.complete(null);
-                }));
-        return loadDone;
+        loadedData.whenComplete((result, error) -> ui.run(() -> {
+            if (live() && loadToken.accepts(token) && sequence() == inputSequence && !dirty() && !leaveBlocked()) {
+                applyLoad(result);
+            }
+            delivery.complete(null);
+        }));
+        return delivery;
     }
 
     private CompletionStage<Result<List<LoadedChapter>>> loadEntries(List<ChapterEntry> entries, int index,
@@ -238,7 +264,8 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                         return CompletableFuture.completedFuture(new Result<List<LoadedChapter>>(detail.status(), null, detail.problem()));
                     }
                     Detail value = detail.value();
-                    if (value.kind() != Kind.CHAPTER || !(value.content() instanceof TextContent)) {
+                    if (!entry.chapter().equals(value.info().ref()) || value.kind() != Kind.CHAPTER
+                            || !(value.content() instanceof TextContent)) {
                         return CompletableFuture.completedFuture(EditorResults.failed(Code.INVALID_ARGUMENT, "章节内容类型无效"));
                     }
                     return EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), entry.chapter().asset()))
@@ -277,7 +304,8 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         state.versionNumber(detail.info().versionNumber());
         state.currentVersionNumber(detail.info().currentVersionNumber());
         state.versionCount(summary.versionCount());
-        state.readOnly(!requested.equals(summary.current()));
+        state.readOnly(state.readOnly() || !requested.equals(summary.current())
+                || !requested.equals(detail.info().current()));
         state.baseChanged(!requested.equals(summary.current()));
         var entries = new ArrayList<ChapterEntry>();
         var chapters = new ArrayList<ChapterDraft>();
@@ -297,7 +325,7 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         state.saveStatus(SaveStatus.CLEAN);
         state.savedRef(null);
         state.unchanged(false);
-        state.sequence(0);
+        state.sequence(sequence());
         loadProblem = null;
         orderCheckpoint = null;
         changed();
@@ -330,8 +358,9 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                 return;
             }
             Draft draft = stored.value().get();
-            if (!(draft.edit() instanceof NovelEdit edit)) {
-                loadProblem = EditorResults.problem(Code.INVALID_ARGUMENT, "该草稿不是整书草稿", null);
+            if (!draftId.equals(draft.head().id()) || draft.head().kind() != Kind.NOVEL
+                    || !(draft.edit() instanceof NovelEdit edit) || !Objects.equals(draft.head().base(), edit.base())) {
+                loadProblem = EditorResults.problem(Code.INVALID_ARGUMENT, "整书草稿身份或基准不符", null);
                 state.loaded(false);
                 state.pendingProblem(loadProblem);
                 state.saveStatus(SaveStatus.FAILED);
@@ -344,40 +373,44 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                 loadDone.complete(null);
                 return;
             }
-            loadDraftBook(draft, edit, token).whenComplete((applied, failure) ->
-                    ui.run(() -> loadDone.complete(null)));
+            loadDraftBook(edit.base()).whenComplete((book, failure) -> ui.run(() -> {
+                if (live() && loadToken.accepts(token)) {
+                    if (book == null || book.status() != Status.OK) {
+                        failDraft(book == null ? EditorResults.problem(Code.PERSISTENCE_ERROR, "草稿基准读取失败", null)
+                                : book.problem(), token);
+                    } else {
+                        DraftBookData data = book.value();
+                        var content = (NovelContent) data.novelDetail().content();
+                        applyBookDraft(draft, edit, data.novelSummary(), data.novelDetail(),
+                                content.chapters(), data.currentByAsset());
+                    }
+                }
+                loadDone.complete(null);
+            }));
         }));
     }
 
-    private CompletionStage<Void> loadDraftBook(Draft draft, NovelEdit edit, long token) {
-        Ref base = edit.base();
+    /** Assemble read results only. Both failures and successful restores are applied on the UI queue. */
+    private CompletionStage<Result<DraftBookData>> loadDraftBook(Ref base) {
         return EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), base.asset()))
                 .thenCompose(summary -> {
                     if (summary.status() != Status.OK) {
-                        failDraft(summary.problem(), token);
-                        return CompletableFuture.completedFuture(null);
+                        return EditorResults.completed(new Result<>(summary.status(), null, summary.problem()));
                     }
                     return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), base))
                             .thenCompose(detail -> {
                                 if (detail.status() != Status.OK) {
-                                    failDraft(detail.problem(), token);
-                                    return CompletableFuture.completedFuture(null);
+                                    return EditorResults.completed(new Result<>(detail.status(), null, detail.problem()));
                                 }
                                 Detail value = detail.value();
-                                if (value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
-                                    failDraft(EditorResults.problem(Code.INVALID_ARGUMENT, "草稿基准不是原文", null), token);
-                                    return CompletableFuture.completedFuture(null);
+                                if (!base.equals(value.info().ref()) || !base.asset().equals(summary.value().id())
+                                        || value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
+                                    return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "草稿基准不是原文"));
                                 }
-                                List<ChapterEntry> entries = content.chapters();
-                                return loadCurrentVersions(entries, 0, new LinkedHashMap<>()).thenApply(currents -> {
-                                    if (currents.status() != Status.OK) {
-                                        failDraft(currents.problem(), token);
-                                        return null;
-                                    }
-                                    if (!live() || !loadToken.accepts(token)) return null;
-                                    applyBookDraft(draft, edit, summary.value(), value, entries, currents.value());
-                                    return null;
-                                });
+                                return loadCurrentVersions(content.chapters(), 0, new LinkedHashMap<>())
+                                        .thenApply(currents -> currents.status() == Status.OK
+                                                ? EditorResults.ok(new DraftBookData(summary.value(), value, currents.value()))
+                                                : new Result<>(currents.status(), null, currents.problem()));
                             });
                 });
     }
@@ -666,17 +699,18 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         changed();
     }
 
-    /** Raw draft snapshot: blank titles are allowed so the user can clear and retype them. */
+    /** Keep the same normalization as save: Core compares the entire edit at an equal mark.
+     * Blank names and titles remain valid draft inputs while the user is typing. */
     private Result<NovelEdit> draftSnapshot() {
         var chapters = new ArrayList<ChapterEdit>();
         for (ChapterDraft chapter : state.chapters()) {
-            chapters.add(new ChapterEdit(chapter.local(), chapter.baseB(), chapter.title(), chapter.body(),
+            chapters.add(new ChapterEdit(chapter.local(), chapter.baseB(), chapter.title().strip(), chapter.body(),
                     state.firstImport() ? chapter.original() : null));
         }
         Set<AssetId> removed = state.firstImport() ? Set.of()
                 : missingFrom(state.lockedEntries(), state.chapters());
         return EditorResults.ok(new NovelEdit(state.firstImport() ? null : state.baseN(),
-                state.name() == null ? "" : state.name(),
+                state.name().strip(),
                 state.firstImport() ? state.source() : null, chapters, removed,
                 blankToNull(state.sourceNote()), blankToNull(state.changeNote())));
     }
@@ -691,7 +725,6 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         if (state.chapters().isEmpty()) {
             return EditorResults.failed(Code.INVALID_ARGUMENT, "至少保留一章", "chapters");
         }
-        var chapters = new ArrayList<ChapterEdit>();
         if (state.firstImport()) {
             String source = state.source();
             if (source == null || source.isEmpty()) {
@@ -707,13 +740,11 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                     return EditorResults.failed(Code.INVALID_ARGUMENT, "章节区间不连续", "chapters");
                 }
                 offset = span.end();
-                chapters.add(new ChapterEdit(chapter.local(), null, chapter.title().strip(), chapter.body(), span));
             }
             if (offset != source.length()) {
                 return EditorResults.failed(Code.INVALID_ARGUMENT, "章节区间未覆盖全文", "chapters");
             }
-            return EditorResults.ok(new NovelEdit(null, name, source, chapters, Set.of(),
-                    blankToNull(state.sourceNote()), blankToNull(state.changeNote())));
+            return draftSnapshot();
         }
         if (state.baseN() == null) return EditorResults.failed(Code.STATE_CONFLICT, "缺少原文基准", "base");
         Map<AssetId, ChapterEntry> locked = new HashMap<>();
@@ -726,7 +757,6 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                 if (chapter.baseB() != null) {
                     return EditorResults.failed(Code.STATE_CONFLICT, "新章节不能冒用旧基准", "chapter");
                 }
-                chapters.add(new ChapterEdit(chapter.local(), null, chapter.title().strip(), chapter.body(), null));
             } else {
                 if (!locked.containsKey(chapter.assetId())) {
                     return EditorResults.failed(Code.ILLEGAL_REFERENCE, "章节不属于原文组合", "chapter");
@@ -734,13 +764,9 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
                 if (chapter.baseB() == null) {
                     return EditorResults.failed(Code.STATE_CONFLICT, "章节缺少编辑基准", "chapter");
                 }
-                chapters.add(new ChapterEdit(chapter.local(), chapter.baseB(), chapter.title().strip(),
-                        chapter.body(), null));
             }
         }
-        Set<AssetId> removed = missingFrom(state.lockedEntries(), state.chapters());
-        return EditorResults.ok(new NovelEdit(state.baseN(), name, null, chapters, removed,
-                blankToNull(state.sourceNote()), blankToNull(state.changeNote())));
+        return draftSnapshot();
     }
 
     private static Set<AssetId> missingFrom(List<ChapterEntry> locked, List<ChapterDraft> chapters) {
@@ -760,14 +786,12 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
 
     @Override
     public boolean ownsPending(PendingOperation operation) {
-        if (operation == null || operation.submitted() == null) return false;
+        if (!live() || !state.loaded() || state.readOnly() || operation == null || operation.submitted() == null
+                || operation.submitted().sequence() > sequence()) return false;
         if (operation.key().action() != Action.SAVE_NOVEL) return false;
         if (!session.project().equals(operation.key().project())) return false;
         if (!draftId.equals(operation.submitted().draft())) return false;
-        if (operation.asset() != null && state.assetId() != null && !operation.asset().equals(state.assetId())) {
-            return false;
-        }
-        return true;
+        return operation.asset() == null || operation.asset().equals(state.assetId());
     }
 
     @Override
@@ -779,82 +803,99 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
 
     @Override
     public CompletionStage<Void> onSaveOk(Receipt receipt, SaveAttempt attempt) {
-        state.unchanged(!receipt.changed());
-        state.pendingProblem(null);
-        var bindings = new HashMap<DraftId, Binding>();
-        for (Binding binding : receipt.versions()) bindings.put(binding.local(), binding);
-        Binding root = bindings.get(draftId);
-        Ref savedN = root != null ? root.saved() : null;
-        if (savedN == null && !receipt.versions().isEmpty()) savedN = receipt.versions().getFirst().saved();
-        if (savedN != null) {
-            state.baseN(savedN);
-            state.currentNovel(savedN);
-            state.assetId(savedN.asset());
-            state.savedRef(savedN);
-            if (root != null) state.versionNumber(root.versionNumber());
+        if (!live() || !state.loaded() || state.readOnly() || !draftId.equals(attempt.submitted().draft())) {
+            throw NovelBindings.mismatch();
         }
-        NovelEdit submitted = attempt.snapshot() instanceof NovelEdit edit ? edit : null;
-        List<ChapterEntry> newLocked;
-        if (submitted != null) {
-            newLocked = new ArrayList<>();
-            for (ChapterEdit ce : submitted.chapters()) {
-                Binding binding = bindings.get(ce.local());
-                Ref exact = binding != null ? binding.saved() : ce.base();
-                if (exact != null) newLocked.add(new ChapterEntry(exact, ce.title().strip()));
+        NovelBindings bindings = NovelBindings.validate(receipt, attempt);
+        Ref saved = bindings.root().saved();
+        if (state.assetId() != null && !state.assetId().equals(saved.asset())) throw NovelBindings.mismatch();
+        var detail = EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), saved));
+        var summary = EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), saved.asset()));
+        return detail.thenCombine(summary, SavedBook::new).thenCompose(data -> ui.deliver(() ->
+                applySavedBook(receipt, attempt, bindings, data)));
+    }
+
+    private CompletionStage<Void> applySavedBook(Receipt receipt, SaveAttempt attempt, NovelBindings bindings,
+                                                  SavedBook data) {
+        if (!live()) throw new EditorApplyException(EditorResults.problem(Code.SESSION_INVALID, "编辑页已关闭", null));
+        if (data.detail().status() != Status.OK) {
+            throw new EditorApplyException(EditorResults.problem(Code.PENDING, "保存版本读取失败，请核对原操作", null));
+        }
+        Detail detail = data.detail().value();
+        Ref saved = bindings.root().saved();
+        if (detail.kind() != Kind.NOVEL || !(detail.content() instanceof NovelContent content)
+                || !saved.equals(detail.info().ref()) || detail.info().versionNumber() != bindings.root().versionNumber()) {
+            throw NovelBindings.mismatch();
+        }
+        // This is the committed combination, not the current form: chapters may already have
+        // been reordered, deleted or added while the receipt or the exact detail was in flight.
+        List<ChapterEntry> locked = content.chapters();
+        if (attempt.snapshot() instanceof NovelEdit submitted) {
+            if (submitted.chapters().size() != locked.size()) throw NovelBindings.mismatch();
+            for (int i = 0; i < locked.size(); i++) {
+                ChapterEdit chapter = submitted.chapters().get(i);
+                Binding binding = bindings.chapters().get(chapter.local());
+                Ref expected = binding == null ? chapter.base() : binding.saved();
+                if (!locked.get(i).chapter().equals(expected)) throw NovelBindings.mismatch();
             }
         } else {
-            newLocked = new ArrayList<>();
-            for (ChapterDraft chapter : state.chapters()) {
-                Binding binding = bindings.get(chapter.local());
-                Ref exact = binding != null ? binding.saved()
-                        : chapter.baseB() != null ? chapter.baseB() : chapter.baseM();
-                if (exact != null) newLocked.add(new ChapterEntry(exact, chapter.title().strip()));
+            // A reopened draft may already have removed a newly committed member.
+            var refs = new HashSet<Ref>();
+            for (var entry : locked) refs.add(entry.chapter());
+            for (var binding : bindings.chapters().values()) {
+                if (!refs.contains(binding.saved())) throw NovelBindings.mismatch();
             }
         }
         var rebound = new ArrayList<ChapterDraft>();
         for (ChapterDraft chapter : state.chapters()) {
-            Binding binding = bindings.get(chapter.local());
-            ChapterDraft next;
+            Binding binding = bindings.chapters().get(chapter.local());
             if (binding != null) {
-                next = chapter.withAsset(binding.saved().asset(), binding.saved(), binding.saved(), binding.saved());
+                Ref exact = binding.saved();
+                if (!chapter.isNew() && !exact.asset().equals(chapter.assetId())) throw NovelBindings.mismatch();
+                chapter = chapter.withAsset(exact.asset(), exact, exact, exact);
             } else if (!chapter.isNew()) {
-                Ref m = chapter.baseB() != null ? chapter.baseB() : chapter.baseM();
-                next = chapter.withBaseM(m);
-            } else {
-                next = chapter;
+                chapter = chapter.withBaseM(chapter.baseB());
             }
-            rebound.add(next.withoutOriginal());
+            rebound.add(chapter.withoutOriginal());
+        }
+        state.baseN(saved);
+        state.assetId(saved.asset());
+        state.versionNumber(bindings.root().versionNumber());
+        state.currentVersionNumber(detail.info().currentVersionNumber());
+        state.currentNovel(detail.info().current());
+        state.versionCount(Math.max(state.versionCount(), Math.max(state.versionNumber(), state.currentVersionNumber())));
+        if (data.summary().status() == Status.OK && saved.asset().equals(data.summary().value().id())) {
+            Summary summary = data.summary().value();
+            state.versionCount(summary.versionCount());
+            state.currentVersionNumber(summary.currentVersionNumber());
+            state.currentNovel(summary.current());
         }
         state.chapters(rebound);
         state.firstImport(false);
         state.source(null);
-        state.lockedEntries(newLocked);
-        state.removed(missingFrom(newLocked, rebound));
-        state.baseChanged(false);
-        orderCheckpoint = null;
-        draftIdentity = false;
-        if (state.indexOf(state.selectedLocal()) < 0) {
-            state.selectedLocal(rebound.isEmpty() ? null : rebound.getFirst().local());
-        }
-        if (drafts.sequence() > attempt.snapshotSeq()) {
-            Result<NovelEdit> snapshot = draftSnapshot();
-            if (snapshot.status() == Status.OK) drafts.replaceSnapshot(snapshot.value());
-        }
-        if (state.assetId() == null) {
-            changed();
+        state.lockedEntries(locked);
+        state.removed(missingFrom(locked, rebound));
+        state.baseChanged(!saved.equals(state.currentNovel()));
+        if (drafts.sequence() <= attempt.snapshotSeq()) {
+            orderCheckpoint = null;
+            finishSavedBook(receipt, saved);
             return CompletableFuture.completedFuture(null);
         }
-        return EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), state.assetId()))
-                .thenCompose(summary -> ui.deliver(() -> {
-                    if (!live()) return CompletableFuture.completedFuture(null);
-                    if (summary != null && summary.status() == Status.OK) {
-                        state.versionCount(summary.value().versionCount());
-                        state.currentVersionNumber(summary.value().currentVersionNumber());
-                        state.currentNovel(summary.value().current());
-                    }
-                    changed();
-                    return CompletableFuture.completedFuture(null);
-                }));
+        return drafts.rebindAfterSave(attempt.submitted(), draftSnapshot().value()).thenAccept(outcome -> {
+            if (!live() || outcome == DraftRebase.READ_FAILED || outcome == DraftRebase.CONFLICT) {
+                throw new EditorApplyException(EditorResults.problem(Code.PENDING,
+                        "整书新输入尚未完成改绑，请核对原操作", null));
+            }
+            finishSavedBook(receipt, saved);
+        });
+    }
+
+    private void finishSavedBook(Receipt receipt, Ref saved) {
+        state.savedRef(saved);
+        state.unchanged(!receipt.changed());
+        state.pendingProblem(null);
+        draftIdentity = false;
+        changed();
     }
 
     @Override public void onCheck(Problem problem, SaveAttempt attempt) {
@@ -926,21 +967,23 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         if (check == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有待重定的冲突"));
         }
+        if (!canRebase(check.problem().code()) || check.attempt().snapshotSeq() != sequence()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
         Change change = check.problem().differences().isEmpty() ? null : check.problem().differences().getFirst();
         Ref current = change == null ? null : change.current();
         if (current == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "缺少当前版本"));
         }
-        if (state.baseN() != null && (change.seen().equals(state.baseN())
-                || (state.assetId() != null && state.assetId().equals(current.asset())))) {
+        if (state.baseN() != null && change.seen().equals(state.baseN())
+                && state.baseN().asset().equals(current.asset())) {
             return rebaseBook(check, current);
         }
         int index = -1;
         for (int i = 0; i < state.chapters().size(); i++) {
             ChapterDraft chapter = state.chapters().get(i);
             if (chapter.assetId() != null && chapter.assetId().equals(current.asset())
-                    && (change.seen().equals(chapter.baseB()) || chapter.baseB() == null
-                    || !chapter.baseB().equals(current))) {
+                    && change.seen().equals(chapter.baseB())) {
                 index = i;
                 break;
             }
@@ -948,70 +991,70 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         if (index < 0) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "无法定位冲突章节"));
         }
-        ChapterDraft chapter = state.chapters().get(index);
-        state.chapters().set(index, chapter.withBaseB(current).withCurrentC(current));
-        state.pendingProblem(null);
-        changed();
         return saves.saveRebased(check, this, current, 0L);
     }
 
     private CompletionStage<Result<Receipt>> rebaseBook(PendingCheck check, Ref current) {
+        long token = rebaseToken.next();
+        long inputSequence = sequence();
+        Ref base = state.baseN();
         return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), current))
-                .thenCompose(detail -> {
-                    if (detail.status() != Status.OK) {
-                        return EditorResults.completed(new Result<Receipt>(detail.status(), null, detail.problem()));
+                .thenCompose(detail -> ui.deliver(() -> {
+                    if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+                    if (!rebaseToken.accepts(token) || saves.pendingCheck() != check || inputSequence != sequence()
+                            || !base.equals(state.baseN())) {
+                        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "稿件已变化，请重新核对"));
                     }
-                    Detail value = detail.value();
-                    if (value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
-                        return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "当前版本不是原文"));
-                    }
-                    List<ChapterEntry> entries = content.chapters();
-                    Set<AssetId> newAssets = new HashSet<>();
-                    Map<AssetId, ChapterEntry> byAsset = new HashMap<>();
-                    for (ChapterEntry entry : entries) {
-                        newAssets.add(entry.chapter().asset());
-                        byAsset.put(entry.chapter().asset(), entry);
-                    }
-                    Set<AssetId> localAssets = new HashSet<>();
-                    for (ChapterDraft chapter : state.chapters()) {
-                        if (chapter.assetId() != null) localAssets.add(chapter.assetId());
-                    }
-                    for (AssetId asset : localAssets) {
-                        if (!newAssets.contains(asset)) {
-                            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
-                                    "现行组合缺少本地章节，请重新载入对照"));
-                        }
-                    }
-                    for (AssetId asset : newAssets) {
-                        if (!localAssets.contains(asset) && !state.removed().contains(asset)) {
-                            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
-                                    "现行组合包含本地未列出的章节，请重新载入对照"));
-                        }
-                    }
-                    state.baseN(current);
-                    state.currentNovel(current);
-                    state.lockedEntries(entries);
-                    var updated = new ArrayList<ChapterDraft>();
-                    for (ChapterDraft chapter : state.chapters()) {
-                        if (chapter.assetId() == null) {
-                            updated.add(chapter);
-                            continue;
-                        }
-                        ChapterEntry entry = byAsset.get(chapter.assetId());
-                        Ref oldM = chapter.baseM();
-                        Ref newM = entry.chapter();
-                        Ref newB = chapter.baseB();
-                        if (newB != null && newB.equals(oldM)) newB = newM;
-                        updated.add(new ChapterDraft(chapter.local(), chapter.assetId(), newM, newB,
-                                chapter.currentC(), chapter.title(), chapter.body(), chapter.original()));
-                    }
-                    state.chapters(updated);
-                    state.removed(missingFrom(entries, updated));
-                    state.baseChanged(false);
-                    state.pendingProblem(null);
-                    changed();
-                    return saves.saveRebased(check, this, current, 0L);
-                });
+                    return applyBookRebase(check, current, detail);
+                }));
+    }
+
+    private CompletionStage<Result<Receipt>> applyBookRebase(PendingCheck check, Ref current, Result<Detail> detail) {
+        if (detail.status() != Status.OK) {
+            return EditorResults.completed(new Result<Receipt>(detail.status(), null, detail.problem()));
+        }
+        Detail value = detail.value();
+        if (!current.equals(value.info().ref()) || !current.equals(value.info().current())
+                || value.kind() != Kind.NOVEL || !(value.content() instanceof NovelContent content)) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前原文已变化，请重新核对"));
+        }
+        List<ChapterEntry> entries = content.chapters();
+        Map<AssetId, ChapterEntry> byAsset = new HashMap<>();
+        for (ChapterEntry entry : entries) byAsset.put(entry.chapter().asset(), entry);
+        Set<AssetId> localAssets = new HashSet<>();
+        for (ChapterDraft chapter : state.chapters()) {
+            if (chapter.assetId() != null) localAssets.add(chapter.assetId());
+        }
+        for (AssetId asset : localAssets) {
+            if (!byAsset.containsKey(asset)) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
+                        "现行组合缺少本地章节，请重新载入对照"));
+            }
+        }
+        for (AssetId asset : byAsset.keySet()) {
+            if (!localAssets.contains(asset) && !state.removed().contains(asset)) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
+                        "现行组合包含本地未列出的章节，请重新载入对照"));
+            }
+        }
+        state.lockedEntries(entries);
+        var updated = new ArrayList<ChapterDraft>();
+        for (ChapterDraft chapter : state.chapters()) {
+            if (chapter.assetId() == null) {
+                updated.add(chapter);
+                continue;
+            }
+            ChapterEntry entry = byAsset.get(chapter.assetId());
+            Ref oldM = chapter.baseM();
+            Ref newM = entry.chapter();
+            Ref newB = chapter.baseB();
+            if (newB != null && newB.equals(oldM)) newB = newM;
+            updated.add(new ChapterDraft(chapter.local(), chapter.assetId(), newM, newB,
+                    chapter.currentC(), chapter.title(), chapter.body(), chapter.original()));
+        }
+        state.chapters(updated);
+        state.removed(missingFrom(entries, updated));
+        return saves.saveRebased(check, this, current, 0L);
     }
 
     public CompletionStage<Result<Lookup>> verifyUnknown() {
@@ -1025,11 +1068,13 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
     /** Confirms discarding local input; only the confirmed draft sequence is removed. */
     public CompletionStage<Result<Unit>> discardConfirmed() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (saves.hasPendingUnknown() || saves.saving()) {
+        if (leaveBlocked()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
         }
         DraftMark mark = new DraftMark(draftId, drafts.sequence());
         return drafts.discard(mark).thenApply(result -> {
+            if (!live()) return EditorResults.failed(Code.SESSION_INVALID);
+            if (mark.sequence() != sequence() || leaveBlocked()) return EditorResults.failed(Code.STATE_CONFLICT);
             if (result.status() == Status.OK) {
                 state.saveStatus(SaveStatus.CLEAN);
                 state.pendingProblem(null);
@@ -1045,6 +1090,7 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         if (closed) return;
         closed = true;
         loadToken.invalidate();
+        rebaseToken.invalidate();
         saves.close();
         drafts.close();
     }

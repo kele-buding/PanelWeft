@@ -13,7 +13,6 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import org.panelweft.api.Change;
 import org.panelweft.api.Code;
-import org.panelweft.api.Receipt;
 import org.panelweft.api.Result;
 import org.panelweft.api.Status;
 import org.panelweft.editor.model.ChapterDraft;
@@ -49,6 +48,7 @@ public final class NovelEditorPane extends VBox {
     private final Button rebase;
     private final Button cancelCheck;
     private final Button verify;
+    private final Button retryAck;
     private boolean refreshing;
 
     public NovelEditorPane(NovelEditorController controller, Workbench workbench) {
@@ -59,16 +59,15 @@ public final class NovelEditorPane extends VBox {
         moveDown = Ui.button("下移", Icon.DOWN, () -> move(1));
         cancelReorder = Ui.button("取消调序", Icon.UNDO, this::cancelReorder);
         removeChapter = Ui.button("移除", Icon.TRASH, this::removeChapter);
-        save = Ui.button("保存", Icon.SAVE, () -> run(controller.save(), "保存结果待核对"));
-        confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK,
-                () -> run(controller.confirmDuplicate(), "确认结果待核对"));
-        rebase = Ui.button("重定基准后继续", Icon.REFRESH, () -> run(controller.rebaseAndSave(), "重定基准结果待核对"));
+        save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
+        confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK, () -> run(controller.confirmDuplicate()));
+        rebase = Ui.button("重定基准后继续", Icon.REFRESH, () -> run(controller.rebaseAndSave()));
         cancelCheck = Ui.button("取消核对", Icon.CLOSE, () -> {
             controller.cancelCheck();
             refresh();
         });
-        verify = Ui.button("核对原操作", Icon.CHECK, () -> controller.verifyUnknown().whenComplete((lookup, error) ->
-                workbench.notifyUser("已核对原保存操作", Optional.empty())));
+        verify = Ui.button("核对原操作", Icon.CHECK, () -> run(controller.verifyUnknown()));
+        retryAck = Ui.button("重试确认交付", Icon.CHECK, () -> run(controller.saves().retryAcknowledge()));
         setSpacing(8);
         nameField.setPromptText("原文名称");
         chapterTitleField.setPromptText("章节标题");
@@ -117,7 +116,7 @@ public final class NovelEditorPane extends VBox {
             }
         });
         var actions = Ui.toolbar(addChapter, moveUp, moveDown, cancelReorder, removeChapter);
-        var saveActions = Ui.toolbar(save, confirmDuplicate, rebase, cancelCheck, verify);
+        var saveActions = Ui.toolbar(save, confirmDuplicate, rebase, cancelCheck, verify, retryAck);
         var nameRow = Ui.row(8, Ui.label("原文名称*", "section"), nameField);
         var notes = new VBox(4, Ui.row(8, Ui.label("来源备注", "muted"), sourceNoteField),
                 Ui.row(8, Ui.label("变更说明", "muted"), changeNoteField));
@@ -161,27 +160,34 @@ public final class NovelEditorPane extends VBox {
         int index = controller.state().indexOf(controller.state().selectedLocal());
         if (index < 0) return;
         ChapterDraft chapter = controller.state().chapters().get(index);
+        long sequence = controller.sequence();
         workbench.confirm("移除章节", "从当前编排移除「" + (chapter.title().isBlank() ? "空标题" : chapter.title())
-                + "」？章资产、当前指针和历史保留，旧引用不受影响。").thenCompose(answer -> {
-            if (answer.status() != Status.OK || !Boolean.TRUE.equals(answer.value())) {
-                return java.util.concurrent.CompletableFuture.completedFuture(null);
-            }
-            var result = controller.removeChapter(index);
-            if (result.status() != Status.OK) notify(result.problem());
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
-        }).whenComplete((ignored, error) -> refresh());
-        refresh();
+                + "」？章资产、当前指针和历史保留，旧引用不受影响。")
+                .whenComplete((answer, error) -> controller.onUi(() -> {
+                    if (error != null || answer == null || answer.status() != Status.OK) {
+                        workbench.notifyUser("确认失败，已保留章节", Optional.empty());
+                        return;
+                    }
+                    if (!Boolean.TRUE.equals(answer.value())) return;
+                    if (sequence != controller.sequence() || !chapter.local().equals(controller.state().selectedLocal())) {
+                        workbench.notifyUser("章节或选择已变化，请重新确认", Optional.empty());
+                        return;
+                    }
+                    var result = controller.removeChapter(chapter.local());
+                    if (result.status() != Status.OK) notify(result.problem());
+                    refresh();
+                }));
     }
 
-    private void run(CompletionStage<Result<Receipt>> stage, String pending) {
-        stage.whenComplete((result, error) -> {
-            if (error != null) {
+    private void run(CompletionStage<? extends Result<?>> stage) {
+        stage.whenComplete((result, error) -> controller.onUi(() -> {
+            if (error != null || result == null) {
                 workbench.notifyUser("操作未完成，请保留输入", Optional.empty());
-            } else if (result != null && result.status() != Status.OK) {
+            } else if (result.status() != Status.OK) {
                 notify(result.problem());
             }
             refresh();
-        });
+        }));
         refresh();
     }
 
@@ -201,7 +207,7 @@ public final class NovelEditorPane extends VBox {
             if (!nameField.getText().equals(state.name())) nameField.setText(state.name());
             if (!sourceNoteField.getText().equals(state.sourceNote())) sourceNoteField.setText(state.sourceNote());
             if (!changeNoteField.getText().equals(state.changeNote())) changeNoteField.setText(state.changeNote());
-            boolean editable = !state.readOnly() && state.loaded() && !controller.saving();
+            boolean editable = !state.readOnly() && state.loaded();
             nameField.setEditable(editable);
             sourceNoteField.setEditable(editable);
             changeNoteField.setEditable(editable);
@@ -243,6 +249,9 @@ public final class NovelEditorPane extends VBox {
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());
             verify.setManaged(verify.isVisible());
+            retryAck.setVisible(controller.saves().hasPendingAck());
+            retryAck.setManaged(retryAck.isVisible());
+            retryAck.setDisable(controller.saves().acknowledging());
             message.setText(messageText(state));
         } finally {
             refreshing = false;
@@ -269,6 +278,7 @@ public final class NovelEditorPane extends VBox {
     }
 
     private String messageText(NovelEditState state) {
+        if (controller.saves().hasPendingAck()) return "结果已应用，确认交付失败，请重试确认。";
         if (state.baseChanged()) return "整书基准已落后于现行组合：保存前请对照当前版本并明确重定基准，不自动跟随。";
         if (state.unchanged()) return "与原稿一致，未新增版本。";
         return "";

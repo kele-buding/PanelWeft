@@ -131,7 +131,14 @@ public final class EditTab implements WorkspaceTab {
                     if (closed || !dispatchToken.accepts(token)) return;
                     Edit edit = stored != null && stored.status() == Status.OK && stored.value().isPresent()
                             ? stored.value().get().edit() : null;
-                    if (edit instanceof NovelEdit) {
+                    if (edit instanceof NovelEdit book) {
+                        if (initial.asset() != null && (book.base() == null || !initial.asset().equals(book.base().asset()))
+                                || initial.exact() != null && !initial.exact().equals(book.base())) {
+                            workbench.notifyUser("整书草稿与定位资产不符，请核对草稿", java.util.Optional.empty());
+                            loaded = true;
+                            render();
+                            return;
+                        }
                         openNovelDraft(draftId);
                         return;
                     }
@@ -157,9 +164,10 @@ public final class EditTab implements WorkspaceTab {
             if (closed || controller != active) return;
             if (controller.loadProblem() == null && controller.kind() == Kind.NOVEL && controller.base() != null) {
                 Ref novelRef = controller.base();
+                boolean pinned = controller.readOnly();
                 controller.close();
                 controller = null;
-                openNovel(novelRef);
+                openNovel(novelRef, pinned);
                 return;
             }
             loaded = true;
@@ -168,9 +176,9 @@ public final class EditTab implements WorkspaceTab {
         }));
     }
 
-    private void openNovel(Ref novelRef) {
+    private void openNovel(Ref novelRef, boolean pinned) {
         if (closed) return;
-        novel = NovelEditorController.open(session, novelRef, services.queries(), services.structures(),
+        novel = NovelEditorController.open(session, novelRef, pinned, services.queries(), services.structures(),
                 services.commands(), services.drafts(), services.projects(), ui, () -> !closed,
                 this::onControllerChanged);
         novel.loading().whenComplete((ignored, error) -> ui.run(() -> {
@@ -307,10 +315,17 @@ public final class EditTab implements WorkspaceTab {
     public Location location() {
         if (planBlocked) return initial;
         if (novel != null) {
-            AssetId asset = novel.assetId();
-            DraftId draft = novel.draftIdentity() ? novel.draftId() : null;
-            if (draft != null) asset = null;
-            return new Location(View.EDIT, session, asset, null, null, draft, null, null,
+            if (novel.draftIdentity()) {
+                return new Location(View.EDIT, session, null, null, null, novel.draftId(), null, null,
+                        null, null, null, null);
+            }
+            if (!novel.loaded()) return initial;
+            // ResourcesTree and the library both open the current novel by exact ref. An asset-only
+            // route remains asset-only. A pinned historical tab never follows the current pointer.
+            Ref exact = null;
+            if (novel.readOnly() || initial.exact() != null || initial.draft() != null) exact = novel.baseN();
+            return new Location(View.EDIT, session, novel.assetId(), exact, null, null,
+                    exact == null ? null : initial.position(), exact == null ? null : initial.linkPosition(),
                     null, null, null, null);
         }
         if (controller == null) {
@@ -352,6 +367,7 @@ public final class EditTab implements WorkspaceTab {
     public void activate(Location target) {
         if (closed || planBlocked) return;
         if (target != null) {
+            if (target.view() != View.EDIT || !session.equals(target.session())) return;
             if (controller != null) {
                 if (target.draft() != null && !target.draft().equals(controller.draftId())) {
                     workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", java.util.Optional.empty());
@@ -368,8 +384,12 @@ public final class EditTab implements WorkspaceTab {
                     workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", java.util.Optional.empty());
                     return;
                 }
-                if (target.asset() != null && novel.assetId() != null && !target.asset().equals(novel.assetId())) {
-                    workbench.notifyUser("当前标签正在编辑另一项资产", java.util.Optional.empty());
+                Location current = location();
+                if (target.exact() != null && !target.exact().equals(current.exact())
+                        || novel.readOnly() && target.exact() == null
+                        || current.draft() != null && target.draft() == null
+                        || target.asset() != null && novel.assetId() != null && !target.asset().equals(novel.assetId())) {
+                    workbench.notifyUser("目标与当前原文版本不同，请另开对应版本", java.util.Optional.empty());
                     return;
                 }
             }
@@ -382,7 +402,7 @@ public final class EditTab implements WorkspaceTab {
 
     @Override
     public boolean dirty() {
-        if (novel != null) return novel.dirty() || novel.hasPendingUnknown();
+        if (novel != null) return novel.dirty() || novel.leaveBlocked();
         return controller != null && (controller.dirty() || controller.hasPendingUnknown());
     }
 
@@ -409,7 +429,8 @@ public final class EditTab implements WorkspaceTab {
     public CompletionStage<Result<Leave>> requestLeave() {
         if (closed) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
         if (novel != null) {
-            if (novel.hasPendingUnknown() || novel.saving()) {
+            if (novel.leaveBlocked()) {
+                workbench.notifyUser("请等待保存完成，或先核对原操作并确认交付", java.util.Optional.empty());
                 return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
             }
             if (!novel.dirty()) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
@@ -428,12 +449,13 @@ public final class EditTab implements WorkspaceTab {
     @Override
     public CompletionStage<Result<Unit>> discardConfirmed() {
         if (novel != null) {
-            if (novel.hasPendingUnknown() || novel.saving()) {
+            if (novel.leaveBlocked()) {
                 return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
             }
             if (consentSequence == null || consentSequence != novel.sequence()) {
                 return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "编辑已变化，拒绝旧放弃"));
             }
+            consentSequence = null;
             return novel.discardConfirmed();
         }
         if (controller == null) {
