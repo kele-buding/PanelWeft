@@ -1,0 +1,70 @@
+# B-S2-02 版式与页稿保存（后台增量）
+
+2026-12-29 · 张赵翔（角色 B） · 分支 `feature/B-S2-02` · 基线 `feature/B-S2-01`
+
+## 代码框架与工程知识点
+
+- **依赖方向**：新增的 `generation.page` 只依赖 `core-api` 与 `ui-common` 的冻结类型；
+  不依赖 `core`、`asset-editor` 或 `app` 实现，不访问 Core 表。
+- **唯一权威**：页面、页序和草稿仍由 Core 持有。B 只维护内存编辑表单、生成
+  `PageEdit`/`Write`，通过 `AssetQueryService`、`StructureService`、
+  `AssetCommandService.savePage`、`DraftService` 四个冻结端口交互，不建立第二套草稿库。
+- **不可变值与纯函数**：`PageLayoutModel` 不修改输入 `PageLayout`；切换槽位、布局转换
+  都返回新值。`PageLayout` 槽位数量、顺序和位置只接受冻结的 `SINGLE(FULL)`、
+  `STACKED(TOP,BOTTOM)`。
+- **单调序列与迟到应答**：`PageDraftCoordinator` 一次递增一个 `sequence`；每次暂存成功
+  只推进已保存下界，较低序号的迟到应答不能覆盖更新的草稿头；正式保存成功只推进
+  `formalSequence`，保存期间发生的更高序号输入仍保持 `dirty`。
+- **先校验再写正式数据**：页名非空、槽位完整、每个槽位的画格版本可读且为
+  `Kind.FRAME`，检查通过后才调用 `savePage`；回执 `OK` 还必须核对
+  `SAVE_PAGE`、项目、操作号和草稿下界，避免把不匹配的应答当成成功。
+
+## 已实现
+
+- `generation/page/PageLayoutModel`：`single`、`stacked`、`selectFrame`、草稿结构校验、
+  正式完整性校验和布局切换。按 B-S2-02 任务卡，**暂禁有图缩格**：`STACKED` 任一侧
+  仍有画格时拒绝改 `SINGLE`；保留位置必须显式给出 `TOP` 或 `BOTTOM`。
+- `generation/page/PageDraftCoordinator`：稳定 `DraftId`、单调 `sequence`、本地/草稿/正式
+  三层下界、暂存应答乱序过滤、恢复已存草稿后继续递增、正式保存期间新输入保持脏。
+- `generation/page/PageEditService`：
+  - 新页读取 `StructureService.order(PAGES)` 得到页序修订，建立空单格草稿；
+  - 已有页读取 `AssetQueryService.detail`，核对 `Kind.PAGE`、可读性、`PageLayout` 和
+    `linkRevision`；也支持只提供资产号时用 `summary.current` 定位当前版；
+  - 提供草稿号时调用 `DraftService.read`，恢复同一 `DraftId`、原编辑和 `sequence`；
+  - 正式保存构造 `PageEdit`（新页带 `orderRevision`，已有页带 `base/linkRevision`），
+    使用 `Write.submitted = coordinator.submitMark()` 调用 `savePage`；
+  - 仅在回执键为本项目 `SAVE_PAGE` 本次操作时调用 `formalSaveSucceeded`；`CHECK`、
+    `FAILED`、调用异常或未知结果不清稿，不推进正式下界。
+- `PageEditing`、`PageSaveOutcome`、`PageResults`：编辑表单、保存结果和统一结果工厂。
+
+## 本地测试证据
+
+```text
+.\mvnw.cmd -o -B -ntp -pl generation -am test
+.\mvnw.cmd -B -ntp clean verify
+```
+
+`PageLayoutModelTest` 4 项：单/双格结构、草稿空槽、正式完整性、槽位选择、显式
+`keepFrom`、单→双、暂禁有图缩格、空双格缩单。
+
+`PageDraftCoordinatorTest` 4 项：新稿从 0 开始、仅成功推进已保存下界、迟到低序号
+不覆盖高序号、失败/UNKNOWN 不推进、恢复 seq7 后续写 seq8/9、正式保存成功时保留
+保存期间的新输入。
+
+`PageEditServiceTest` 7 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
+身份与序列、新页保存使用 `Write.submitted` 与 `orderRevision` 且成功后才清 dirty、
+已有页保存使用 base/linkRevision、CHECK 不清稿、页名为空/缺槽/画格不可读时不调用
+`savePage`。
+
+结果：`generation` 56 项、根工程 clean verify 157 项通过，失败/错误/跳过均为 0。
+测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
+
+## 尚未完成（B-S2-02 仍未验收）
+
+- 页稿 JavaFX 界面/`PageTab` 未实现，尚无真实窗口截图或操作录屏。
+- 等比单格/双格预览、画格选取控件和实际图像读取/缓存未接入。
+- 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
+  或组长提供的页面写替身）。
+- 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
+- 尚未实现保存后 `Receipt` 的页绑定回写、UNKNOWN 原键查询交付、草稿 `list` 恢复入口
+  和离开时 `discardConfirmed` 的页面交互；这些属于 B-S2-02 验收完整体及后续 T16。
