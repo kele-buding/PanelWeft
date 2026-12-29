@@ -20,8 +20,7 @@
     -fx-alignment: center-left; -fx-font-size: 14px; -fx-min-height: 37;
     -fx-graphic-text-gap: 10; -fx-padding: 6 12;
 }
-.welcome .launcher-action.flat { -fx-padding: 4 12; }
-.welcome .sample-hint { -fx-font-size: 12px; -fx-padding: 0 4 4 13; -fx-text-fill: -pw-muted; }
+.welcome .sample-hint { -fx-font-size: 12px; -fx-padding: 0 4 4 4; -fx-text-fill: -pw-muted; }
 .welcome .launcher .separator { -fx-padding: 4 0; }
 .welcome .welcome-projects { -fx-padding: 32 30 22 30; }
 .welcome.narrow .welcome-projects { -fx-padding: 22 16 12 16; }
@@ -47,7 +46,19 @@
 .welcome .recent-projects .list-cell:selected .muted { -fx-text-fill: -pw-muted; }
 .welcome .recent-projects .list-cell .label.warning { -fx-text-fill: -pw-warning; }
 .welcome .recent-projects .list-cell .button.flat { -fx-padding: 1 6; -fx-text-fill: -pw-accent; }
-.welcome .welcome-notice { -fx-text-fill: -pw-ink; -fx-padding: 4 0; }
+.welcome .welcome-notice { -fx-text-fill: -pw-ink; -fx-padding: 1 0; }
+.welcome .recent-projects .recent-hint {
+    -fx-background-color: -pw-panel; -fx-background-radius: 3; -fx-padding: 1 5;
+    -fx-text-fill: -pw-muted; -fx-font-size: 12px;
+}
+.welcome .recent-projects .recent-path { -fx-font-size: 12px; }
+.welcome .recent-projects .recent-problem { -fx-font-size: 12px; -fx-graphic-text-gap: 6; }
+.welcome .recent-projects .recent-remove { -fx-font-size: 12px; }
+.welcome .recent-projects .button.flat:hover { -fx-background-color: -pw-hover; }
+.recent-menu .menu-item { -fx-padding: 6 12; }
+.recent-menu .menu-item > .graphic-container { -fx-padding: 0 8 0 0; }
+.recent-menu .menu-item > .label { -fx-padding: 0; }
+.recent-menu .separator { -fx-padding: 3 6; }
 
 .create-dialog, .create-dialog .create-form { -fx-background-color: -pw-paper; }
 .create-dialog .create-form { -fx-padding: 18 22 8 22; }

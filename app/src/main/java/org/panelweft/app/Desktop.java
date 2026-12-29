@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 import javafx.application.Platform;
 import javafx.beans.property.*;
 import javafx.beans.value.ChangeListener;
@@ -31,7 +32,6 @@ final class Desktop implements AutoCloseable {
     private final ProjectRuntime catalog;
     private final Stage launcher;
     private final WelcomeView welcome;
-    private final PendingPanel pending;
     private final ThemeManager themes;
     private final ObjectProperty<Theme> theme;
     private final BooleanProperty compact = new SimpleBooleanProperty();
@@ -44,6 +44,7 @@ final class Desktop implements AutoCloseable {
             Thread.ofPlatform().name("panelweft-desktop").daemon().factory());
     private WindowPlacement placement;
     private CreateDialog wizard;
+    private SampleDialog example;
     private boolean opening, quitting, stopped;
 
     Desktop(Stage primary, Path home, ProjectRuntime catalog, Properties options) {
@@ -59,9 +60,8 @@ final class Desktop implements AutoCloseable {
                 || Boolean.parseBoolean(options.getProperty("reduced")));
         placement = WindowPlacement.read(options);
         welcome = new WelcomeView(this, catalog);
-        pending = new PendingPanel(catalog, ignored -> false);
         var root = new BorderPane(welcome.root());
-        root.setBottom(pending);
+        launcher.setOnHidden(e -> welcome.hidden());
         themes = new ThemeManager(root, theme.get());
         theme.addListener((p, old, next) -> {
             themes.set(next);
@@ -78,7 +78,7 @@ final class Desktop implements AutoCloseable {
         WindowPlacement.initial(true).apply(launcher);
         launcher.setOnCloseRequest(event -> {
             event.consume();
-            if (opening || wizard != null) return;
+            if (opening || focusDialog()) return;
             if (projects.isEmpty()) quit();
             else launcher.hide();
         });
@@ -106,13 +106,22 @@ final class Desktop implements AutoCloseable {
                 return;
             }
             var last = reply.value().stream().filter(row -> row.opened() != null).findFirst();
-            if (last.isEmpty()) welcome();
+            if (last.isEmpty() || last.get().problem() != null) welcome();
             else open(last.get().id(), last.get().directory());
         }, Platform::runLater);
     }
 
     private static void focus(Stage stage) {
-        if (stage.isIconified()) stage.setIconified(false);
+        if (stage.isIconified()) {
+            stage.setIconified(false);
+            // The native window manager may finish restoring after this pulse.
+            Platform.runLater(() -> {
+                if (stage.isShowing() && !stage.isIconified()) {
+                    stage.toFront();
+                    stage.requestFocus();
+                }
+            });
+        }
         stage.toFront();
         stage.requestFocus();
     }
@@ -121,7 +130,6 @@ final class Desktop implements AutoCloseable {
         if (quitting) return;
         welcome.message("");
         welcome.refresh();
-        pending.refresh();
         if (!launcher.isShowing()) {
             if (Double.isFinite(launcher.getWidth())) {
                 new WindowPlacement(launcher.getX(), launcher.getY(), launcher.getWidth(),
@@ -131,11 +139,20 @@ final class Desktop implements AutoCloseable {
             Motion.fade(welcome.root());
         }
         focus(launcher);
-        if (wizard != null) wizard.focus();
+        focusDialog();
     }
 
-    void checkPending() {
-        pending.refresh(ignored -> {}, () -> welcome.message("当前没有待核对的操作"));
+    private boolean focusDialog() {
+        if (wizard != null) wizard.focus();
+        else if (example != null) example.focus();
+        else return false;
+        return true;
+    }
+
+    boolean hasWindow(ProjectRuntime.Recent recent) {
+        var window = projects.get(recent.id());
+        return window != null && !closing.contains(window.id())
+                && window.context().project().directory().equals(recent.directory());
     }
 
     void settings() {
@@ -147,7 +164,7 @@ final class Desktop implements AutoCloseable {
             compact.set(false);
             projects.values().forEach(w -> w.host().resetLayout());
             remember(UiPreferences.DEFAULT);
-            welcome.message("已恢复默认布局");
+            welcome.flash("已恢复默认布局");
         });
         var pane = dialog.getDialogPane();
         pane.setContent(panel.content());
@@ -161,15 +178,12 @@ final class Desktop implements AutoCloseable {
 
     void create() {
         if (opening || quitting) return;
-        if (wizard != null) { wizard.focus(); return; }
+        if (focusDialog()) return;
         if (!launcher.isShowing()) welcome();
         wizard = new CreateDialog(launcher, this, catalog);
         wizard.onHidden(() -> {
             wizard = null;
-            if (launcher.isShowing()) {
-                welcome.refresh();
-                pending.refresh();
-            }
+            if (launcher.isShowing()) welcome.refresh();
         });
         wizard.show();
     }
@@ -179,42 +193,54 @@ final class Desktop implements AutoCloseable {
                 .findFirst().orElse(launcher);
     }
 
-    void open() { choose(false); }
-    void sample() { choose(true); }
-
-    private void choose(boolean sample) {
-        if (opening || quitting) return;
-        if (wizard != null) { wizard.focus(); return; }
+    void open() {
+        if (opening || quitting || focusDialog()) return;
         var picker = new DirectoryChooser();
-        picker.setTitle(sample ? "选择位置，在此新建《潮汐邮局》副本" : "打开 PanelWeft 项目目录");
+        picker.setTitle("打开 PanelWeft 项目文件夹");
         var selected = picker.showDialog(owner());
-        if (selected == null) return;
-        if (sample) sample(selected.toPath());
-        else open(null, selected.toPath());
+        if (selected != null) open(null, selected.toPath());
     }
 
+    void sample() {
+        if (opening || quitting || focusDialog()) return;
+        example = new SampleDialog(owner(), this, catalog);
+        example.onHidden(() -> {
+            example = null;
+            if (launcher.isShowing()) welcome.refresh();
+        });
+        example.show();
+    }
+
+    /** Offline probes use the same project service without showing the interactive form. */
     CompletionStage<Result<Unit>> sample(Path parent) {
-        var target = parent.resolve("潮汐邮局-" + UUID.randomUUID().toString().substring(0, 8));
-        return launch(null, target, true);
+        return launch(null, parent, Launch.NEW_SAMPLE);
+    }
+
+    CompletionStage<Result<Unit>> openSample(ProjectId expected, Path directory) {
+        return launch(Objects.requireNonNull(expected), directory, Launch.FILL_SAMPLE);
     }
 
     CompletionStage<Result<Unit>> open(ProjectId expected, Path directory) {
-        return launch(expected, directory, false);
+        return launch(expected, directory, Launch.OPEN);
     }
 
-    private CompletionStage<Result<Unit>> launch(ProjectId expected, Path directory, boolean sample) {
+    private enum Launch { OPEN, NEW_SAMPLE, FILL_SAMPLE }
+
+    private CompletionStage<Result<Unit>> launch(ProjectId expected, Path directory, Launch mode) {
         if (opening || quitting || stopped) return FxWorkbench.failure(Code.STATE_CONFLICT, "请等待当前项目打开");
         opening = true;
-        welcome.busy(true);
+        boolean sample = mode != Launch.OPEN;
+        welcome.begin(expected, directory, sample ? "正在创建示例副本…" : "正在打开…");
         var source = owner();
         String progress = sample ? "正在创建《潮汐邮局》副本…" : "正在打开项目…";
         var origin = projects.values().stream().filter(w -> w.stage() == source).findFirst();
         if (origin.isPresent()) origin.get().host().notifyUser(progress, Optional.empty());
-        else welcome.message(progress);
         // All filesystem, catalog and sample work runs off the FX thread.
         var existing = windows();
         boolean resume = restore.get();
-        return CompletableFuture.supplyAsync(() -> prepare(existing, expected, directory, sample, resume), io)
+        // A retry is no longer a first-time discovery. Pin the identity even if acquiring the lock fails.
+        var identity = new AtomicReference<>(expected);
+        return CompletableFuture.supplyAsync(() -> prepare(existing, identity, directory, mode, resume), io)
                 .thenComposeAsync(result -> {
                     if (result.status() != Status.OK) return completedFuture(Results.<Unit>fail(result.problem().code()));
                     var prepared = result.value();
@@ -230,49 +256,59 @@ final class Desktop implements AutoCloseable {
                     return present(prepared);
                 }, Platform::runLater).handleAsync((result, error) -> {
                     opening = false;
-                    welcome.busy(false);
+                    welcome.end();
                     if (error == null && result.status() == Status.OK) {
                         launcher.hide();
-                        pending.clear();
                         origin.filter(w -> projects.containsValue(w)).ifPresent(w ->
                                 w.host().notifyUser(sample ? "已创建并打开示例副本" : "已定位到项目窗口", Optional.empty()));
                         return result;
                     }
                     Code code = error != null ? Code.INTERNAL : result.problem().code();
-                    if (!launcher.isShowing() && projects.isEmpty()) welcome();
-                    if (launcher.isShowing()) { welcome.refresh(); pending.refresh(); }
+                    // The creation form owns its error and original operation. Never retry a seed from a banner.
+                    if (wizard != null || example != null) return Results.<Unit>fail(code);
+                    if (!launcher.isShowing() && (projects.isEmpty() || code == Code.RESOURCE_BUSY)) welcome();
+                    else if (launcher.isShowing()) welcome.refresh();
                     String reason = switch (code) {
-                        case RESOURCE_BUSY -> "项目已在其他窗口或进程中打开。请先关闭该项目，再重试。";
-                        case INVALID_ARGUMENT -> "项目身份不符，请重新定位原项目目录。";
+                        case RESOURCE_BUSY -> "项目正被其他进程占用，请在该进程关闭项目后重试。";
+                        case INVALID_ARGUMENT -> "所选文件夹属于另一个项目，请重新选择原项目文件夹。";
                         case STATE_CONFLICT -> "此项目已在其他位置打开或正在关闭，请核对后重试。";
                         case FORBIDDEN -> "没有项目读写权限，请检查目录权限后重试。";
                         case INTERNAL -> "工作台未能启动。请检查最近项目并重新打开。";
                         case PENDING -> "打开结果待核对，请先检查原操作。";
                         default -> sample ? "示例未能打开。请检查目标目录和可用空间，并核对最近项目。"
-                                : "目录不存在或项目不可读。请重新定位项目目录，或从最近列表移除。";
+                                : "无法读取项目，请检查所选文件夹和访问权限。";
                     };
-                    if (origin.isPresent() && projects.containsValue(origin.get())) {
+                    if (launcher.isShowing()) {
+                        var target = identity.get();
+                        welcome.failed(target, directory, reason, () -> open(target, directory));
+                    } else if (origin.isPresent() && projects.containsValue(origin.get())) {
                         origin.get().host().notifyUser(reason, Optional.empty());
-                    } else feedback(reason);
+                    }
                     return Results.<Unit>fail(code);
                 }, Platform::runLater);
     }
 
     private record Prepared(ProjectRuntime runtime, Context context, WorkspaceHistory history) {}
 
-    private Result<Prepared> prepare(List<ProjectWindow> open, ProjectId expected, Path directory,
-                                     boolean sample, boolean resume) {
+    private Result<Prepared> prepare(List<ProjectWindow> open, AtomicReference<ProjectId> identity, Path directory,
+                                     Launch mode, boolean resume) {
+        var expected = identity.get();
         ProjectRuntime runtime = null;
+        boolean filling = false;
         try {
-            Path path = sample ? directory.toAbsolutePath().getParent().toRealPath().resolve(directory.getFileName())
-                    : directory.toRealPath();
-            if (!sample) {
+            var path = directory.toRealPath();
+            if (mode == Launch.NEW_SAMPLE) path = SamplePaths.next(path);
+            else {
                 var info = ProjectRuntime.inspect(path);
                 if (expected != null && !info.id().equals(expected)) return Results.fail(Code.INVALID_ARGUMENT);
                 expected = info.id();
+                identity.set(expected);
                 for (var window : open) {
-                    boolean samePath = window.context().project().directory().equals(path);
+                    var original = window.context().project().directory();
+                    boolean samePath = original.equals(path)
+                            || window.id().equals(expected) && Files.isSameFile(original, path);
                     if (samePath && window.id().equals(expected)) {
+                        if (mode == Launch.FILL_SAMPLE) return Results.fail(Code.RESOURCE_BUSY);
                         return Results.ok(new Prepared(null, window.context(), null));
                     }
                     if (samePath || window.id().equals(expected)) return Results.fail(Code.STATE_CONFLICT);
@@ -280,7 +316,7 @@ final class Desktop implements AutoCloseable {
             }
             runtime = new ProjectRuntime(home, List.of());
             Context context;
-            if (sample) {
+            if (mode == Launch.NEW_SAMPLE) {
                 SampleProject.seed(runtime, path, true);
                 context = runtime.current().toCompletableFuture().join().value().orElseThrow();
             } else {
@@ -290,12 +326,17 @@ final class Desktop implements AutoCloseable {
                     return Results.fail(result.problem().code());
                 }
                 context = result.value();
+                if (mode == Launch.FILL_SAMPLE) {
+                    // After this point an interrupted sample may have committed some of its writes.
+                    filling = true;
+                    SampleProject.populate(runtime, context.session(), true);
+                }
             }
             var state = resume ? LocalState.read(WorkspaceHistory.file(home, context.project().id())) : new Properties();
             return Results.ok(new Prepared(runtime, context, WorkspaceHistory.decode(state, context.session())));
         } catch (IOException | RuntimeException error) {
             if (runtime != null) runtime.close();
-            return Results.storageFailure(error);
+            return filling ? Results.fail(Code.PENDING) : Results.storageFailure(error);
         }
     }
 
@@ -376,7 +417,7 @@ final class Desktop implements AutoCloseable {
 
     void quit() {
         if (opening || quitting || !closing.isEmpty()) return;
-        if (wizard != null) { wizard.focus(); return; }
+        if (focusDialog()) return;
         quitting = true;
         CompletionStage<Boolean> chain = completedFuture(true);
         for (var window : windows()) {
@@ -396,7 +437,10 @@ final class Desktop implements AutoCloseable {
                 var desktop = java.awt.Desktop.getDesktop();
                 if (desktop.isSupported(java.awt.Desktop.Action.BROWSE_FILE_DIR)) {
                     desktop.browseFileDirectory(directory.toFile());
-                } else desktop.open(directory.toFile());
+                } else {
+                    var parent = directory.getParent();
+                    desktop.open((parent == null ? directory : parent).toFile());
+                }
             }
             catch (IOException error) { throw new CompletionException(error); }
         }).whenCompleteAsync((ignored, error) -> {
@@ -407,7 +451,10 @@ final class Desktop implements AutoCloseable {
     void copyPath(Path path) {
         var content = new ClipboardContent();
         content.putString(path.toString());
-        feedback(Clipboard.getSystemClipboard().setContent(content) ? "已复制项目路径" : "无法复制项目路径");
+        if (Clipboard.getSystemClipboard().setContent(content)) {
+            if (launcher.isShowing()) welcome.flash("已复制项目路径");
+            else feedback("已复制项目路径");
+        } else feedback("无法复制项目路径，请重试。");
     }
 
     private void feedback(String text) {
@@ -448,7 +495,6 @@ final class Desktop implements AutoCloseable {
         if (stopped) return;
         stopped = true;
         Motion.reducedProperty().removeListener(motionListener);
-        pending.clear();
         welcome.close();
         themes.close();
         launcher.hide();
