@@ -19,20 +19,35 @@ import static java.util.UUID.randomUUID;
 
 /** Original offline sample. Only run on a worker, with an unused directory and a fresh runtime. */
 record SampleProject(Session session, Ref role, Ref frame, Ref page, UUID issue) {
+    static final String NAME = "潮汐邮局";
+
+    static CreateProject request(Path directory) {
+        return new CreateProject(new ProjectId(randomUUID()), new OperationId(randomUUID()), directory,
+                NAME, "林遥沿退潮后的海堤，送一封给未来的信。");
+    }
+
     static SampleProject seed(ProjectRuntime runtime, Path newDirectory, boolean forUpdate) {
         if (value(runtime.current()).isPresent()) throw new IllegalStateException("请先关闭当前项目");
         try {
             Path directory = Files.createDirectory(newDirectory.toAbsolutePath().normalize());
-            var request = new CreateProject(new ProjectId(randomUUID()), new OperationId(randomUUID()), directory,
-                    "潮汐邮局", "林遥沿退潮后的海堤，送一封给未来的信。");
+            var request = request(directory);
             value(runtime.create(request));
             var key = new OpKey(request.id(), Action.CREATE_PROJECT, request.operation());
             value(runtime.acknowledge(Optional.empty(), key, Status.OK));
             var opened = value(runtime.open(null, request.id(), directory));
-            return new Story(runtime, opened.session()).create(forUpdate);
+            return populate(runtime, opened.session(), forUpdate);
         } catch (IOException error) {
             throw new UncheckedIOException(error);
         }
+    }
+
+    /** Only invoked once for a newly created, exclusively opened project. */
+    static SampleProject populate(ProjectRuntime runtime, Session session, boolean forUpdate) throws IOException {
+        var story = new Story(runtime, session);
+        if (!value(runtime.overview().load(story.query())).counts().isEmpty()) {
+            throw new IllegalStateException("项目已有内容，已保留原文件");
+        }
+        return story.create(forUpdate);
     }
 
     private static <T> T value(CompletionStage<Result<T>> call) {
