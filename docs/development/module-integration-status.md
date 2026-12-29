@@ -1,6 +1,6 @@
 # 三方接入和联合验收条件
 
-2026-12-28 复核远端。INT-S3-04 完成组长侧独立开发，INT-S3-05、INT-S3-06 仍待三人同版复验。以[任务书](development-acceptance-plan.md#int-s3-04)、[冻结契约](../design/public-interface-contract-v1.0.md)和[已批首版范围](release-scope-review.md)为准。
+2026-12-29 更新。[UI-01 与 A-S1、A-S2 联合验收](ui-01-integration.md)已在 PR #19 的正式工作台执行。INT-S3-04 完成组长侧独立开发，INT-S3-05、INT-S3-06 仍待三人同版复验。以[任务书](development-acceptance-plan.md#int-s3-04)、[冻结契约](../design/public-interface-contract-v1.0.md)和[已批首版范围](release-scope-review.md)为准。
 
 ## 同步顺序
 
@@ -12,23 +12,23 @@
 
 [Desktop](../../app/src/main/java/org/panelweft/app/Desktop.java) 在同一 JVM 中管理独立欢迎窗口和一项目一工作台。每个工作台单独持有运行时、会话、作业、事件和缩略图服务。A、B 应按窗口构造控制器与订阅，将当前会话和对应窗口的 `Workbench` 传给业务页。不得把某个项目的服务或 JavaFX 节点放进跨窗口单例。
 
-[EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 的完整装配重载保留旧签名。装配时跳过旧项目导航，并从模块提供者声明中剔除 `PROJECTS`，保留其余视图。完整接入仍要求 15 个 `View` 齐备，键和视图归属唯一，每个工作台调用一次 `Workbench.register`。当前独立启动使用公共资源树、应用设置和 Core 的 `IMPACT`、`PLAN`、`HISTORY`、`COMPARE`、`TRACE`。C15 依赖图是 `TRACE` 的只读展示。AI 生成与排版入口在提供者缺席时禁用。
+[EvidenceViews.install](../../app/src/main/java/org/panelweft/app/EvidenceViews.java) 的完整装配重载保留旧签名。装配时跳过旧项目导航，并从模块提供者声明中剔除 `PROJECTS`，保留其余视图。完整接入仍要求 15 个 `View` 齐备，键和视图归属唯一，每个工作台调用一次 `Workbench.register`。当前独立启动使用公共资源树、应用设置、A 的 `LIBRARY`、`EDIT` 和 Core 的 `IMPACT`、`PLAN`、`HISTORY`、`COMPARE`、`TRACE`。C15 依赖图是 `TRACE` 的只读展示。AI 生成与排版入口在提供者缺席时禁用。
 
 - 无会话的 `PROJECTS` 请求唤起欢迎窗口。带当前会话且没有其他定位参数的 `PROJECTS` 打开本项目概览，复用已有标签。项目创建、打开和关闭由应用协调。模块内需要用户选项目时可请求欢迎窗口。
 - 启用恢复时，应用为新会话逐页重验支持的定位信息。编辑、生成、采纳和导出不随布局自动执行。交接草稿或任务仍须先核对原操作、再由用户继续。
 - [Location 校验](../../app/src/main/java/org/panelweft/app/RouteChecks.java)按会话、版本、位置、草稿、计划与步骤定位。后发请求优先，失效目标不抢焦点。进入 TASK 时调用 GenerationPort.status，候选归属及可用状态仍由 B 校验。带计划的生成入口仅允许未绑定任务、输入有效的 READY 步骤，分镜必须与 SOURCE 实际版本相同。检查已绑定任务会核对尝试、分镜及返回时的计划修订。进入编辑器仍需 A 核对脏稿与编辑基准。
 - [PR #17 合并前复验](d5-d6-core.md#pr-17-合并前复验)覆盖错误路由保留焦点、逐因图谱返回和预检晚到。影响清单只显示当前会话的数据及页序修订所对应的检查结果。B 必须在正式输出时重新冻结、核验并释放，不能消费界面成功提示或复用旧租约。
-- [UI-01B 面板接入](../design/ui-guidelines.md)保留原注册签名。项目级面板通过 `SidePanelProvider` 传入原工具列表，按项目缓存至关闭。旧工具若支持导航目的地则随面板挂载，仅适用业务标签的工具在右侧属性区随标签切换释放。A 可沿用库工具及编辑页，避免重复注册 `LIBRARY` 主面板。B 对接 `TASK`、`PAGE` 导航与真实面板，点击活动栏不触发业务命令。
+- [UI-01B 面板接入](../design/ui-guidelines.md)保留原注册签名。项目级面板通过 `SidePanelProvider` 传入原工具列表，按项目缓存至关闭。旧工具若支持导航目的地则随面板挂载，仅适用业务标签的工具在右侧属性区随标签切换释放。A 已沿用资产工具及编辑页，避免重复注册 `LIBRARY` 主面板。B 对接 `TASK`、`PAGE` 导航与真实面板，点击活动栏不触发业务命令。
 - 后台工作走 TaskManager，通知走项目 EventBus。标签页负责 requestLeave、保存和 discardConfirmed，保留较新输入。工作台核对未交付的 UNKNOWN 并停稳作业。关闭项目或交接会话前请求 GenerationPort.quiesce，若 B 报状态冲突，用户同意保留未决后才可再次请求停稳，实际停稳仍由 B 判断。未通过则保留原项目。resume 失败不开放生成操作，离线服务可用。
 - 正式接入前需实测编辑中前往生成、原编辑未保存、放弃确认被取消、目标打开失败、候选已就绪未采纳、旧回调晚到、ACK 失败重试、原任务核对。控制器测试和缺模块提示都不能替代这一项。
 
 ## A · 资产编辑
 
-在原设计分支 `design/asset-editor-detailed@c281506` 之后，[PR #18](https://github.com/kele-buding/PanelWeft/pull/18) 的 `feature/module-a@2c74f5b` 已提交项目入口、资产库和设定编辑等实现。UI-01 对该提交只读核对，未合入成员代码。以下是下一次联合装配的交接点。
+[PR #18](https://github.com/kele-buding/PanelWeft/pull/18) 已合入 main 的 `0d520b8`。[PR #19](https://github.com/kele-buding/PanelWeft/pull/19) 以 `0e1ad06` 合并该基线，项目窗口各自通过 `EditorServices`、`AssetEditorModule.contributions()` 接入 A。以下状态仅适用于该集成分支。
 
-- 对照 `ProjectEntryController` 的创建、打开及原键核对逻辑，与应用层统一调用路径。保留创建后直接打开、辨别已创建但未打开、按项目身份激活已有窗口的行为。`ProjectsTab` 和 `ProjectNavigation` 不再作为常驻工作台入口。
-- 由 `EditorContributions` 提供 `LibraryNavigation`、资产工具和 `LIBRARY`、`EDIT`。核对资产库和公共资源树的适用范围，避免重复面板。空概览的原文、设定、素材入口需对应真实编辑或导入服务后再启用。
-- 继续交付手动章版、分镜编排、图片手修、筛选和编辑器。交 A-S3-03、05～08 对应代码和真实界面。
+- 欢迎窗口管理项目，工作台顶部项目名进入概览。旧项目导航、项目工具和常驻页不重复注册。A 的工具随资源树显示，新建设定与导入直达实际流程。每个窗口保留一个资产管理页。
+- 设定、草稿、正式版、历史只读、TXT、章节编辑和调序、整书保存、图片和画格导入、参考图、手修稿追加、原键核对已接通。纯资产编号与精确版复用前重新核对当前指针和编辑基准。详见[实窗路径 A～G](ui-01-integration.md)。
+- A 继续负责 A-S3 的分章、剧本、分镜、手改计划步骤交接等。B 提供真实生成、候选与页面流程后，组长再验三方同版、平台和发布包。下表保留完整联合验收目标。
 
 | 交接点 | 组长已提供 | A 的验收样例 |
 | --- | --- | --- |

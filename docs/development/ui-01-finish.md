@@ -1,5 +1,7 @@
 # UI-01A 与 UI-01B · 欢迎窗口和依赖关系复测
 
+> 2026-12-29 更新 · [正式工作台接入 A-S1、A-S2 的实测结果和未验范围](ui-01-integration.md)。以下保留原阶段记录，三方整体验收仍待签收。
+
 2026-12-29 · 在 `5c9eb44` 的独立窗口和 IDE 工作台上修订，代码与测试到 `c4a8bce`。本页 W01～W08 对应本轮任务。[UI-01](ui-01-workspace-lifecycle.md) 和 [UI-01B](ui-01b-workbench.md) 保留各自的历史记录与截图。另见[全局交互规范](../design/ui-guidelines.md)及[本轮探针输出](ui-01-finish/probes.txt)。
 
 ## 从示例进入依赖分析
