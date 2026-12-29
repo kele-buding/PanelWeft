@@ -1,5 +1,7 @@
 # PanelWeft 分阶段开发与验收任务书
 
+> 2026-12-29 更新 · [正式工作台接入 A-S1、A-S2 的实测结果和未验范围](ui-01-integration.md)。以下保留原阶段记录，三方整体验收仍待签收。
+
 [每日分工](#daily) · [D1～D2](#s1) · [D3～D4](#s2) · [D5～D7](#s3) · [D8～D11](#s4) · [交接顺序](#order) · [工时与决策](#hours) · [PR 规则](#pr) · [需求与用例索引](#trace)
 
 > **v1.1 · 2026-12-25 · PR #10 合并后执行**　[首版范围对照表](release-scope-review.md) · [设计与测试变更](design-test-revisions.md) · [扩展任务池](release-scope-review.md#pool) · [外部条件](release-scope-review.md#review)

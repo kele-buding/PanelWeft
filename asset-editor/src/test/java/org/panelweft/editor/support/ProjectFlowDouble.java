@@ -48,6 +48,8 @@ public final class ProjectFlowDouble implements ProjectService {
     public boolean holdNextOpen;
     public CompletableFuture<Result<ProjectInfo>> heldCreate;
     public CompletableFuture<Result<Context>> heldOpen;
+    public CompletableFuture<Result<Unit>> heldAck;
+    public CompletableFuture<Result<List<PendingOperation>>> heldPending;
     public java.util.function.Function<CreateProject, Result<ProjectInfo>> createHandler;
     public boolean failNextCreateWithException;
 
@@ -100,6 +102,7 @@ public final class ProjectFlowDouble implements ProjectService {
     @Override
     public CompletionStage<Result<List<PendingOperation>>> pending(Optional<Session> scope) {
         pendingScopes.add(scope);
+        if (heldPending != null) return heldPending;
         return CompletableFuture.completedFuture(pendingResult);
     }
 
@@ -113,6 +116,7 @@ public final class ProjectFlowDouble implements ProjectService {
     @Override
     public CompletionStage<Result<Unit>> acknowledge(Optional<Session> scope, OpKey key, Status seen) {
         acknowledgements.add(new Ack(scope, key, seen));
+        if (heldAck != null) return heldAck;
         Result<Unit> result = ackResults.isEmpty() ? ok(Unit.DONE) : ackResults.poll();
         return CompletableFuture.completedFuture(result);
     }

@@ -116,7 +116,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }, worker);
     }
 
-    private static Path userDirectory() {
+    static Path userDirectory() {
         String os = System.getProperty("os.name");
         String user = System.getProperty("user.home");
         if (os.startsWith("Mac")) return Path.of(user, "Library", "Application Support", "PanelWeft");
@@ -132,9 +132,15 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         this.refresh = refresh;
     }
 
+    org.panelweft.editor.app.EditorServices editorServices(TaskManager tasks) {
+        return new org.panelweft.editor.app.EditorServices(projects(), queries(), commands(), structures(),
+                drafts(), resources(), dependencies(), plans(), tasks, events());
+    }
+
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
     org.panelweft.core.GraphQuery graph() { return new org.panelweft.core.GraphQuery(writes); }
+    org.panelweft.core.OverviewQuery overview() { return new org.panelweft.core.OverviewQuery(writes); }
     AssetOperations display() { return assets; }
     AssetQueryService queries() { return assets; }
     ResourceService resources() { return resources; }
@@ -189,9 +195,38 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }
     }
 
-    private static ProjectInfo inspect(Path directory) {
+    static ProjectInfo inspect(Path directory) {
         return SqliteProjectStorage.inspect(directory, () -> CoreSchema.info(directory,
                 Files.isWritable(directory) && Files.isWritable(directory.resolve("panelweft.sqlite"))));
+    }
+
+    record Recent(ProjectId id, Path directory, String name, java.time.Instant opened, String problem) {
+        static final String MISSING = "未找到项目文件夹";
+        static final String READ_ONLY = "项目只读，请检查目录权限";
+        boolean relocate() { return problem != null && !READ_ONLY.equals(problem); }
+    }
+
+    CompletionStage<Result<List<Recent>>> recentEntries() {
+        return background(() -> ok(catalog.recent().stream().map(item -> {
+            Path directory = item.directory();
+            String name = Objects.requireNonNullElse(item.name(), String.valueOf(directory.getFileName()));
+            String problem = null;
+            try {
+                var info = inspect(directory);
+                if (!info.id().equals(item.id())) problem = "目录已指向其他项目";
+                else {
+                    name = info.name();
+                    if (!info.writable()) problem = Recent.READ_ONLY;
+                }
+            } catch (RuntimeException unavailable) {
+                problem = Files.notExists(directory) ? Recent.MISSING : "项目不可读，请检查目录或权限";
+            }
+            return new Recent(item.id(), directory, name, item.opened(), problem);
+        }).toList()));
+    }
+
+    CompletionStage<Result<Unit>> forget(ProjectId id, Path directory) {
+        return background(() -> catalog.forget(id, directory) ? ok(Unit.DONE) : fail(Code.STALE_QUERY));
     }
 
     @Override public CompletionStage<Result<List<ProjectInfo>>> recent() {
@@ -306,7 +341,11 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
                 storage.bind(id, next.id().value());
                 var suspects = new ArrayList<Ref>();
                 ProjectInfo verified = verifyAndRecover(next, path, suspects);
-                catalog.remember(verified.id(), path);
+                // A project ID alone cannot establish that this is the copy with the original receipt.
+                var receipt = catalog.movedCreation(verified).filter(entry ->
+                        storage.read(id, next.id().value(), () -> CoreSchema.creation(entry.key(), entry.digest()))
+                                .toCompletableFuture().join().status() == Status.OK);
+                catalog.opened(verified, receipt);
                 if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);

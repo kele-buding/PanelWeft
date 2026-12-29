@@ -7,7 +7,6 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
-import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import org.panelweft.api.AssetEdit;
@@ -16,6 +15,7 @@ import org.panelweft.api.Code;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Lookup;
 import org.panelweft.api.Problem;
+import org.panelweft.api.Query;
 import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
@@ -25,6 +25,7 @@ import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.ReferenceSlot;
 import org.panelweft.editor.model.SaveStatus;
 import org.panelweft.editor.runtime.PreviewLoader;
+import org.panelweft.editor.service.EditorResults;
 import org.panelweft.editor.service.ReferencePickerController;
 import org.panelweft.editor.service.SettingsEditorController;
 import org.panelweft.ui.Icon;
@@ -54,7 +55,8 @@ public final class SettingsEditorPane extends VBox {
     private final Button reload;
     private final PreviewLoader previews;
     private final VBox referenceHost = new VBox(6);
-    private final Label referencesLabel = Ui.label("无参考图", "muted");
+    private final Button addReference = Ui.button("添加参考图…", Icon.PLUS, this::openReferencePicker);
+    private final java.util.Map<ReferenceSlot, Label> referenceNames = new java.util.HashMap<>();
     private ReferencePickerController picker;
     private ReferencePickerPane pickerPane;
     private boolean refreshing;
@@ -71,9 +73,10 @@ public final class SettingsEditorPane extends VBox {
         conflict.setWrapText(true);
         conflict.managedProperty().bind(conflict.visibleProperty());
         message.setWrapText(true);
-        description.setPrefRowCount(6);
+        description.setPrefRowCount(8);
+        description.setAccessibleText("设定描述");
         description.setWrapText(true);
-        HBox.setHgrow(name, Priority.ALWAYS);
+        VBox.setVgrow(description, Priority.ALWAYS);
         name.textProperty().addListener((property, previous, next) -> {
             if (!refreshing) controller.onNameChanged(next);
         });
@@ -102,16 +105,17 @@ public final class SettingsEditorPane extends VBox {
             refresh();
         });
         reload = Ui.button("重载当前版本…", Icon.REFRESH, this::reloadCurrent);
-        var actions = Ui.toolbar(save, confirmDuplicate, previewRebase, rebase, cancelCheck, verify,
+        var header = Ui.row(8, title, Ui.spacer(), save);
+        var actions = EditorLayout.actions(confirmDuplicate, previewRebase, rebase, cancelCheck, verify,
                 retryAck, retryDraft, reload);
-        var nameRow = Ui.row(8, Ui.label("名称*", "section"), name);
-        var addReference = Ui.button("添加参考图…", Icon.PLUS, this::openReferencePicker);
-        var referenceActions = Ui.toolbar(addReference);
-        referencesLabel.setWrapText(true);
-        getChildren().addAll(title, status, nameRow, Ui.label("描述", "section"), description,
-                Ui.label("参考图", "section"), referencesLabel, referenceActions, referenceHost,
-                Ui.label("来源备注（可选）", "muted"), sourceNote, Ui.label("变更说明（可选）", "muted"), changeNote,
-                actions, conflict, message);
+        actions.visibleProperty().bind(confirmDuplicate.visibleProperty().or(previewRebase.visibleProperty())
+                .or(cancelCheck.visibleProperty()).or(verify.visibleProperty()).or(retryAck.visibleProperty())
+                .or(retryDraft.visibleProperty()).or(reload.visibleProperty()));
+        actions.managedProperty().bind(actions.visibleProperty());
+        var referenceActions = Ui.row(8, Ui.label("参考图", "section"), Ui.spacer(), addReference);
+        getChildren().addAll(header, EditorLayout.wrap(status), conflict, EditorLayout.wrap(message), actions,
+                EditorLayout.field("名称", name), Ui.label("描述", "section"), description,
+                referenceActions, referenceHost, EditorLayout.notes(sourceNote, changeNote));
         refresh();
     }
 
@@ -127,11 +131,23 @@ public final class SettingsEditorPane extends VBox {
         pickerPane = new ReferencePickerPane(picker, workbench, ref -> {
             String display = picker.selectedSummary() == null ? "" : picker.selectedSummary().name();
             long number = picker.selectedVersion() == null ? 0 : picker.selectedVersion().versionNumber();
-            controller.addReference(ref, display, number);
+            if (!controller.addReference(ref, display, number)) {
+                workbench.notifyUser("尚未添加，请检查是否已选过这张参考图", Optional.empty());
+                return;
+            }
             closeReferencePicker();
         }, this::closeReferencePicker);
         referenceHost.getChildren().setAll(pickerPane);
         refresh();
+        controller.scheduler().run(() -> {
+            if (pickerPane == null || controller.closed()) return;
+            for (var parent = getParent(); parent != null; parent = parent.getParent()) {
+                if (parent instanceof javafx.scene.control.ScrollPane scroll) {
+                    scroll.setVvalue(scroll.getVmax());
+                    break;
+                }
+            }
+        });
     }
 
     private void closeReferencePicker() {
@@ -244,9 +260,8 @@ public final class SettingsEditorPane extends VBox {
         try {
             var state = controller.state();
             String kindName = state.kind() == null ? "设定" : EditorText.kind(state.kind());
-            String idPart = state.assetId() == null ? "新建" : EditorText.shortId(state.assetId().value());
-            title.setText(kindName + "设定 · " + idPart
-                    + (state.versionNumber() > 0 ? " · v" + state.versionNumber() : ""));
+            title.setText((state.assetId() == null ? "新建" : "") + kindName + "设定"
+                    + (state.versionNumber() > 0 ? " · V" + state.versionNumber() : ""));
             if (!name.getText().equals(state.name())) name.setText(state.name());
             if (!description.getText().equals(state.description())) description.setText(state.description());
             if (!sourceNote.getText().equals(state.sourceNote())) sourceNote.setText(state.sourceNote());
@@ -266,6 +281,10 @@ public final class SettingsEditorPane extends VBox {
             conflict.setText(conflictText);
             conflict.setVisible(!conflictText.isEmpty());
             save.setDisable(!controller.canSave());
+            save.setManaged(editable);
+            save.setVisible(editable);
+            addReference.setManaged(editable && pickerPane == null);
+            addReference.setVisible(addReference.isManaged());
             confirmDuplicate.setVisible(check != null && check.problem().code() == Code.DUPLICATE_NAME);
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             boolean versionConflict = check != null && (check.problem().code() == Code.VERSION_CONFLICT
@@ -293,28 +312,44 @@ public final class SettingsEditorPane extends VBox {
                 pickerPane.refresh();
             } else {
                 referenceHost.getChildren().clear();
-                boolean any = false;
-                StringBuilder summary = new StringBuilder();
+                referenceNames.keySet().retainAll(state.references());
+                if (state.references().isEmpty()) referenceHost.getChildren().add(Ui.label("无参考图", "muted"));
                 for (ReferenceSlot slot : state.references()) {
-                    any = true;
-                    String name = slot.displayName().isBlank()
-                            ? EditorText.shortId(slot.ref().asset().value()) : slot.displayName();
-                    String version = slot.versionNumber() > 0 ? "v" + slot.versionNumber()
-                            : EditorText.shortId(slot.ref().version().value());
-                    summary.append(name).append(" ").append(version)
-                            .append(slot.removalPending() ? "（待解除）" : "").append("  ");
-                    var toggle = Ui.button(slot.removalPending() ? "撤销解除" : "解除", Icon.CLOSE, () -> {
-                        controller.toggleReferenceRemoval(slot);
-                    });
-                    toggle.setDisable(controller.readOnly());
-                    referenceHost.getChildren().add(Ui.row(6,
-                            Ui.label(name + " · " + version + " · " + slot.position(), "muted"), toggle));
+                    Label caption = referenceNames.computeIfAbsent(slot, this::referenceName);
+                    var row = Ui.row(6, caption, Ui.spacer());
+                    if (slot.removalPending()) row.getChildren().add(Ui.badge("待解除", "warning"));
+                    if (editable) {
+                        row.getChildren().add(Ui.button(slot.removalPending() ? "撤销解除" : "解除",
+                                slot.removalPending() ? Icon.UNDO : Icon.CLOSE, () -> controller.toggleReferenceRemoval(slot)));
+                    }
+                    referenceHost.getChildren().add(row);
                 }
-                referencesLabel.setText(any ? summary.toString().strip() : "无参考图");
             }
         } finally {
             refreshing = false;
         }
+    }
+
+    private Label referenceName(ReferenceSlot slot) {
+        if (!slot.displayName().isBlank()) {
+            return EditorLayout.wrap(Ui.label(slot.displayName() + " · V" + slot.versionNumber(), "muted"));
+        }
+        Label caption = EditorLayout.wrap(Ui.label("正在读取参考图…", "muted"));
+        EditorResults.guard(controller.queries().detail(new Query(controller.session(), java.util.UUID.randomUUID()), slot.ref()))
+                .thenAccept(result -> controller.scheduler().run(() -> {
+                    if (controller.closed() || !controller.state().references().contains(slot)) return;
+                    if (result.status() == Status.OK && result.value().info().ref().equals(slot.ref())) {
+                        caption.setText(result.value().name() + " · V" + result.value().info().versionNumber());
+                    } else {
+                        caption.setText("参考图暂不可读");
+                    }
+                }));
+        return caption;
+    }
+
+    void dispose() {
+        if (picker != null) picker.close();
+        referenceNames.clear();
     }
 
     private String advisoryText(PendingCheck check) {
@@ -327,15 +362,6 @@ public final class SettingsEditorPane extends VBox {
         } else if (controller.draftProblem() != null && controller.dirty()) {
             lines.add("草稿暂存失败：" + EditorText.describe(controller.draftProblem())
                     + (controller.drafts().savePaused() ? "，请核对原操作。" : "，可点击「重试暂存」。"));
-        }
-        if (check != null && (check.problem().code() == Code.VERSION_CONFLICT
-                || check.problem().code() == Code.STRUCTURE_CONFLICT)) {
-            if (controller.rebaseReady()) {
-                String comparison = controller.rebaseComparisonText();
-                if (!comparison.isBlank()) lines.add(comparison);
-            } else {
-                lines.add("请先「查看当前稿并对照」，确认后再重定基准。");
-            }
         }
         return String.join("\n", lines);
     }
@@ -350,20 +376,18 @@ public final class SettingsEditorPane extends VBox {
 
     private String statusText() {
         SaveStatus saveStatus = controller.saveStatus();
-        if (saveStatus == SaveStatus.AWAITING_VERIFY) return "保存结果待核对：请点击「核对原操作」，不要重复提交";
-        if (saveStatus == SaveStatus.SAVING) return "保存中…（仍可继续编辑，稍后按新基准暂存）";
+        if (controller.readOnly()) return "历史版本 · 只读 · 当前 V" + controller.state().currentVersionNumber();
+        if (saveStatus == SaveStatus.AWAITING_VERIFY) return "保存结果待核对，请保留输入";
+        if (saveStatus == SaveStatus.SAVING) return "保存中… 可继续编辑";
         if (saveStatus == SaveStatus.CHECK) return "需要核对（见下方说明）";
         if (saveStatus == SaveStatus.FAILED) return "保存失败：" + EditorText.describe(controller.state().pendingProblem());
         StringBuilder text = new StringBuilder();
-        if (controller.dirty()) text.append("未保存（编辑序号 ").append(controller.sequence()).append("）");
+        if (controller.dirty()) text.append(EditorLayout.draftStatus(controller.drafts()));
         else if (controller.state().versionNumber() > 0) {
-            text.append("已保存 v").append(controller.state().versionNumber()).append("（当前 v")
-                    .append(controller.state().currentVersionNumber()).append(" / 共 ")
-                    .append(controller.state().versionCount()).append(" 版）");
-        } else {
-            text.append(controller.readOnly() ? "只读版本" : "新建设定");
-        }
-        if (controller.hasPendingAck()) text.append("；交付确认失败，请重试确认交付");
+            text.append("已保存");
+            if (controller.state().versionCount() > 0) text.append(" · 共 ").append(controller.state().versionCount()).append(" 版");
+        } else text.append("尚未保存");
+        if (controller.hasPendingAck()) text.append(" · 结果确认失败，请重试");
         return text.toString();
     }
 
@@ -383,11 +407,7 @@ public final class SettingsEditorPane extends VBox {
         if (check == null) return "";
         Problem problem = check.problem();
         if (problem.code() == Code.DUPLICATE_NAME) {
-            StringBuilder text = new StringBuilder("同名资产：");
-            for (Ref match : problem.matches()) {
-                text.append(EditorText.shortId(match.asset().value())).append(" @ v")
-                        .append(EditorText.shortId(match.version().value())).append("  ");
-            }
+            StringBuilder text = new StringBuilder("已有 ").append(problem.matches().size()).append(" 份同名资产。");
             boolean existing = check.attempt().snapshot() instanceof AssetEdit edit && edit.base() != null;
             if (existing) {
                 AssetEdit edit = (AssetEdit) check.attempt().snapshot();
@@ -402,9 +422,7 @@ public final class SettingsEditorPane extends VBox {
             StringBuilder text = new StringBuilder("起始版本或引用修订已变：");
             for (Change change : problem.differences()) {
                 boolean same = change.seen().equals(change.current());
-                text.append(same ? "引用修订变化 " : "")
-                        .append(EditorText.shortId(change.seen().version().value())).append(" → ")
-                        .append(EditorText.shortId(change.current().version().value())).append("  ");
+                text.append(same ? "引用修订变化" : "当前版本已更新");
             }
             text.append("\n本地输入已保留。请先「查看当前稿并对照」，确认后再重定基准；或取消/重载当前版本。");
             return text.toString();

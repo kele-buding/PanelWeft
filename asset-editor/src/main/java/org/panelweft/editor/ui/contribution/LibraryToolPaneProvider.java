@@ -3,7 +3,10 @@ package org.panelweft.editor.ui.contribution;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javafx.scene.Node;
-import javafx.scene.layout.VBox;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Session;
 import org.panelweft.editor.app.EditorServices;
@@ -28,13 +31,20 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
     private final NewDraftIntentCache intents;
     private final Workbench workbench;
     private final UiScheduler ui;
+    private final EditorTabProvider tabs;
 
     public LibraryToolPaneProvider(EditorServices services, NewDraftIntentCache intents,
                                    Workbench workbench, UiScheduler ui) {
+        this(services, intents, workbench, ui, null);
+    }
+
+    public LibraryToolPaneProvider(EditorServices services, NewDraftIntentCache intents,
+                                   Workbench workbench, UiScheduler ui, EditorTabProvider tabs) {
         this.services = services;
         this.intents = intents;
         this.workbench = workbench;
         this.ui = ui;
+        this.tabs = tabs;
     }
 
     @Override public String key() { return KEY; }
@@ -48,34 +58,57 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
     public PaneHandle create(Location target) {
         var alive = new AtomicBoolean(true);
         var opener = new NewDraftOpener(services.drafts(), workbench, intents, ui, alive::get);
-        var panel = new VBox(8);
-        panel.getStyleClass().add("tool-panel");
-        panel.getChildren().add(Ui.label("新建设定", "tool-title"));
         Session session = target.session();
-        var entries = new Object[][]{
-                {"新建角色", Kind.CHARACTER, Icon.CHARACTER},
-                {"新建场景", Kind.SCENE, Icon.SCENE},
-                {"新建道具", Kind.PROP, Icon.PROP}};
-        for (var entry : entries) {
-            var button = Ui.button((String) entry[0], (Icon) entry[2],
-                    () -> openNew(opener, alive, session, (Kind) entry[1]));
-            button.setMaxWidth(Double.MAX_VALUE);
-            button.setDisable(session == null);
-            panel.getChildren().add(button);
+        var create = new MenuButton("新建", Icon.PLUS.node());
+        create.setId("library-new");
+        for (Kind kind : java.util.List.of(Kind.CHARACTER, Kind.SCENE, Kind.PROP)) {
+            var item = new MenuItem("新建" + org.panelweft.editor.ui.EditorText.kind(kind), Icon.kind(kind).node());
+            item.setOnAction(e -> openNew(opener, alive, session, kind));
+            create.getItems().add(item);
         }
-        panel.getChildren().addAll(
-                Ui.label("后续阶段", "tool-title"),
-                ProjectToolPaneProvider.tip("脚本、分镜编辑与计划内手工步骤在后续开发日接入。"));
+        var panel = Ui.row(6, create);
+        panel.setPadding(new javafx.geometry.Insets(6, 8, 8, 8));
+        panel.setDisable(session == null);
+        if (tabs != null) {
+            var files = new MenuButton("导入", Icon.FOLDER.node());
+            var book = new MenuItem("导入原文…", Icon.BOOK.node());
+            var images = new MenuItem("导入图片…", Icon.IMAGE.node());
+            book.setOnAction(e -> startImport(session, alive, false));
+            images.setOnAction(e -> startImport(session, alive, true));
+            files.getItems().addAll(book, images);
+            panel.getChildren().add(files);
+        }
+        for (var child : panel.getChildren()) {
+            var menu = (MenuButton) child;
+            HBox.setHgrow(menu, Priority.ALWAYS);
+            menu.setMaxWidth(Double.MAX_VALUE);
+            menu.graphicProperty().bind(javafx.beans.binding.Bindings.when(panel.widthProperty().lessThan(214))
+                    .then((Node) null).otherwise(menu.getGraphic()));
+        }
         return new Pane(panel, alive);
+    }
+
+    private void startImport(Session session, AtomicBoolean alive, boolean images) {
+        if (session == null || !alive.get()) return;
+        Location location = new LibraryNavigation().destination(Optional.of(session));
+        workbench.open(location).whenComplete((result, error) -> ui.run(() -> {
+            if (!alive.get()) return;
+            if (error != null || result == null || result.status() != org.panelweft.api.Status.OK) {
+                workbench.notifyUser("无法打开资产管理，请重试",
+                        result == null ? Optional.empty() : Optional.ofNullable(result.problem()));
+                return;
+            }
+            tabs.startImport(location, images);
+        }));
     }
 
     private void openNew(NewDraftOpener opener, AtomicBoolean alive, Session session, Kind kind) {
         if (session == null || !alive.get()) return;
         opener.openSettings(session, kind).whenComplete((result, error) -> {
             ui.run(() -> {
-                if (!alive.get() || error != null || result == null
-                        || result.status() == org.panelweft.api.Status.OK) return;
-                workbench.notifyUser("未能打开新建设定", Optional.ofNullable(result.problem()));
+                if (!alive.get() || result != null && result.status() == org.panelweft.api.Status.OK) return;
+                workbench.notifyUser("未能打开新建设定",
+                        result == null ? Optional.empty() : Optional.ofNullable(result.problem()));
             });
         });
     }

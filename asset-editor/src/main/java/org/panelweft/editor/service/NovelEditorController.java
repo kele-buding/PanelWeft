@@ -93,6 +93,7 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
     private boolean closed;
     /** True while a restored whole-book draft should be addressed by its draft id. */
     private boolean draftIdentity;
+    private final RequestToken pointerToken = new RequestToken();
 
     private NovelEditorController(Session session, AssetQueryService queries, StructureService structures,
                                   AssetCommandService commands, DraftService draftService, ProjectService projects,
@@ -202,6 +203,25 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
         state.saveStatus(saves.status());
         if (saves.lastProblem() != null) state.pendingProblem(saves.lastProblem());
         changed();
+    }
+
+    /** Recheck a new official version without reloading the user's chapter selection or local text. */
+    public void refreshPointer() {
+        if (!live() || !loaded() || state.baseN() == null || leaveBlocked()) return;
+        Ref base = state.baseN();
+        long token = pointerToken.next();
+        EditorResults.guard(queries.summary(new Query(session, UUID.randomUUID()), base.asset()))
+                .thenAccept(result -> ui.run(() -> {
+                    if (!live() || !pointerToken.accepts(token) || !base.equals(state.baseN()) || leaveBlocked()
+                            || result.status() != Status.OK || !base.asset().equals(result.value().id())) return;
+                    Summary summary = result.value();
+                    state.currentNovel(summary.current());
+                    state.currentVersionNumber(summary.currentVersionNumber());
+                    state.versionCount(summary.versionCount());
+                    state.baseChanged(!base.equals(summary.current()));
+                    if (state.baseChanged() && !dirty()) state.readOnly(true);
+                    changed();
+                }));
     }
 
     // ---------------------------------------------------------------- load

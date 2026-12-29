@@ -23,7 +23,7 @@ abstract class VersionTab extends EvidenceTab {
         heading.setMinWidth(0);
         notices = runtime.events().subscribe(Optional.of(session), Set.of(Topic.VERSION_CREATED,
                 Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED, Topic.LINKS_CHANGED, Topic.ISSUES_CHANGED), event -> {
-            if (event.version().asset().equals(asset)) Platform.runLater(() -> {
+            if (event.version() != null && event.version().asset().equals(asset)) Platform.runLater(() -> {
                 if (showing && alive() && !deliveryBusy()) refresh();
             });
         });
@@ -34,7 +34,7 @@ abstract class VersionTab extends EvidenceTab {
     static String caption(Map<Ref, Caption> captions, Ref ref) {
         var value = captions.get(ref);
         if (value == null) return "版本缺失 · " + ref.version().value();
-        return value.name() + " V" + value.number() + (value.active() ? "" : "（停用）");
+        return value.name() + " V" + value.number() + (value.active() ? "" : "（已停用）");
     }
 
     static String origin(VersionInfo row) {

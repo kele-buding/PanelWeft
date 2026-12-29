@@ -223,6 +223,24 @@ class AssetOperationsTest {
     }
 
     @Test
+    void dependencyAndLibrarySearchIgnoreSpacingBeforePaginationWithoutChangingNamesOrDuplicateChecks() {
+        var spaced = save(edit(Kind.CHARACTER, null, "乙 · 岸与桥", "1"));
+        save(edit(Kind.SCENE, null, "乙 · 岸与桥", "2"));
+        for (String fragment : List.of("乙·岸与桥", "乙 · 岸与桥", "乙 ·岸与桥", "乙　·岸与桥")) {
+            var rows = success(assets.search(first(), new Filter(Kind.CHARACTER, fragment, Purpose.TRACE, true)));
+            assertEquals(List.of(summary(spaced)), rows.items());
+            assertEquals("乙 · 岸与桥", rows.items().getFirst().name());
+        }
+        var compact = save(edit(Kind.CHARACTER, null, "乙·岸与桥", "3"));
+        var filter = new Filter(Kind.CHARACTER, "乙 · 岸与桥", Purpose.MANAGE, true);
+        var first = success(assets.search(new Window(query(), 0, 1, null), filter));
+        var second = success(assets.search(new Window(first.query(), first.nextOffset(), 1, first.revision()), filter));
+        assertEquals(List.of(summary(spaced)), first.items());
+        assertEquals(List.of(summary(compact)), second.items());
+        assertNull(second.nextOffset());
+    }
+
+    @Test
     void switchingFiveToFourKeepsFiveVersionsAndRestoringThreeCreatesSix() {
         var refs = new ArrayList<Ref>();
         for (int i = 1; i <= 5; i++) {

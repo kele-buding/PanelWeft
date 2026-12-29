@@ -53,7 +53,7 @@ public final class EvidenceProbe {
         return result.value();
     }
 
-    TabPane tabs() { return (TabPane) host.root().lookup(".tab-pane"); }
+    TabPane tabs() { return host.tabs(); }
 
     EvidenceTab active() { return (EvidenceTab) tabs().getSelectionModel().getSelectedItem().getUserData(); }
 

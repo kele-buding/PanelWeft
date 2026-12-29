@@ -39,6 +39,8 @@ public final class ReferencePickerPane extends VBox {
     private final Button confirm = Ui.button("选定", Icon.CHECK, this::confirm);
     private final Button retryPreview;
     private final Button refreshButton;
+    private final Button moreAssets;
+    private final Button moreVersions;
     private final Button cancel = Ui.button("取消", Icon.CLOSE, this::cancel);
     private boolean refreshing;
 
@@ -52,31 +54,34 @@ public final class ReferencePickerPane extends VBox {
             controller.retryPreview();
             refresh();
         });
-        this.refreshButton = Ui.button("刷新", Icon.REFRESH, () -> {
-            controller.reload();
+        moreAssets = Ui.button("更多图片", Icon.DOWN, controller::loadMoreAssets);
+        moreVersions = Ui.button("更多版本", Icon.DOWN, controller::loadMoreVersions);
+        this.refreshButton = Ui.icon(Icon.REFRESH, "刷新", () -> {
+            controller.search(searchField.getText());
             refresh();
         });
         setSpacing(8);
         searchField.setPromptText("按资产名称查找");
         searchField.setOnAction(event -> controller.search(searchField.getText()));
         HBox.setHgrow(searchField, Priority.ALWAYS);
-        var searchRow = Ui.toolbar(Icon.SEARCH.node(), searchField,
-                Ui.button("查找", Icon.SEARCH, () -> controller.search(searchField.getText())),
-                Ui.button("清空", Icon.CLOSE, () -> {
+        var searchRow = Ui.row(6, searchField,
+                Ui.icon(Icon.SEARCH, "查找", () -> controller.search(searchField.getText())),
+                Ui.icon(Icon.CLOSE, "清空", () -> {
                     searchField.clear();
                     controller.search(null);
                 }), refreshButton);
         searchRow.getStyleClass().add("search-field");
         assetList.setPlaceholder(Ui.label("无匹配资产", "muted"));
         assetList.setPrefHeight(130);
+        assetList.setMinWidth(104);
+        assetList.setAccessibleText("选择图片");
         assetList.setCellFactory(ignored -> new ListCell<>() {
             @Override protected void updateItem(Summary item, boolean empty) {
                 super.updateItem(item, empty);
                 if (empty || item == null) { setText(null); setGraphic(null); return; }
                 setGraphic(Ui.row(6, Icon.kind(item.kind()).node(),
                         Ui.label(item.name(), "project-name"),
-                        Ui.label(EditorText.kind(item.kind()) + " · v" + item.currentVersionNumber()
-                                + "/" + item.versionCount() + " · " + EditorText.shortId(item.id().value()), "muted")));
+                        Ui.label("V" + item.currentVersionNumber() + " / 共 " + item.versionCount() + " 版", "muted")));
                 setText(null);
             }
         });
@@ -88,15 +93,16 @@ public final class ReferencePickerPane extends VBox {
         });
         versionList.setPlaceholder(Ui.label("请选择资产查看版本", "muted"));
         versionList.setPrefHeight(130);
+        versionList.setMinWidth(104);
+        versionList.setAccessibleText("选择图片版本");
         versionList.setCellFactory(ignored -> new ListCell<>() {
             @Override protected void updateItem(VersionInfo item, boolean empty) {
                 super.updateItem(item, empty);
                 if (empty || item == null) { setText(null); setGraphic(null); return; }
                 boolean current = item.ref().equals(item.current());
-                setGraphic(Ui.row(6, Ui.badge("v" + item.versionNumber() + (current ? " 当前" : " 历史"),
+                setGraphic(Ui.row(6, Ui.badge("V" + item.versionNumber() + (current ? " 当前" : " 历史"),
                                 current ? "accent" : "warning"),
-                        Ui.label(item.content() + (item.inUse() ? " · 在用" : "")
-                                + (item.ability().selectable() ? " · 可选" : " · 不可选"), "muted")));
+                        Ui.label(item.ability().selectable() ? "可选" : "不可选 · " + EditorText.access(item.content()), "muted")));
                 setText(null);
             }
         });
@@ -109,13 +115,14 @@ public final class ReferencePickerPane extends VBox {
         previewView.setFitWidth(240);
         previewView.setFitHeight(150);
         previewView.setPreserveRatio(true);
-        var previewBox = new VBox(4, Ui.label("所选版本预览", "section"), previewView, previewLabel);
-        var lists = new HBox(12, new VBox(4, Ui.label("资产", "section"), assetList),
-                new VBox(4, Ui.label("版本（具体版本）", "section"), versionList));
+        var previewBox = new VBox(4, previewView, EditorLayout.wrap(previewLabel));
+        var lists = new HBox(12, new VBox(4, Ui.label("图片", "section"), assetList, moreAssets),
+                new VBox(4, Ui.label("版本", "section"), versionList, moreVersions));
         HBox.setHgrow(lists.getChildren().get(0), Priority.ALWAYS);
         HBox.setHgrow(lists.getChildren().get(1), Priority.ALWAYS);
-        var actions = Ui.toolbar(retryPreview, confirm, cancel, status);
-        getChildren().addAll(Ui.label("选择具体版本", "headline"), searchRow, lists, previewBox, actions);
+        confirm.getStyleClass().add("primary");
+        var actions = EditorLayout.actions(confirm, cancel, retryPreview);
+        getChildren().addAll(searchRow, lists, previewBox, EditorLayout.wrap(status), actions);
         refresh();
     }
 
@@ -143,20 +150,20 @@ public final class ReferencePickerPane extends VBox {
         if (refreshing) return;
         refreshing = true;
         try {
-            if (!searchField.getText().isEmpty()
-                    && (controller.searchModel().filter() == null
-                    || controller.searchModel().filter().fragment() == null)
-                    && controller.searchPhase() != org.panelweft.editor.model.LoadPhase.IDLE) {
-                // Keep user input unless the model was explicitly cleared.
-            }
-            assetList.getItems().setAll(controller.assets());
+            moreAssets.setManaged(controller.nextAssetOffset() != null);
+            moreAssets.setVisible(moreAssets.isManaged());
+            moreAssets.setDisable(controller.loadingMoreAssets());
+            moreVersions.setManaged(controller.nextVersionOffset() != null);
+            moreVersions.setVisible(moreVersions.isManaged());
+            moreVersions.setDisable(controller.loadingMoreVersions());
+            if (!assetList.getItems().equals(controller.assets())) assetList.getItems().setAll(controller.assets());
             if (controller.selectedSummary() != null) {
                 assetList.getSelectionModel().select(controller.selectedSummary());
-            }
-            versionList.getItems().setAll(controller.versions());
+            } else assetList.getSelectionModel().clearSelection();
+            if (!versionList.getItems().equals(controller.versions())) versionList.getItems().setAll(controller.versions());
             if (controller.selectedVersion() != null) {
                 versionList.getSelectionModel().select(controller.selectedVersion());
-            }
+            } else versionList.getSelectionModel().clearSelection();
             PreviewState preview = controller.previewState();
             if (preview != null && preview.image() instanceof javafx.scene.image.Image image) {
                 previewView.setImage(image);

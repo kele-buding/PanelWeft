@@ -88,8 +88,12 @@ final class LocalTaskManager implements TaskManager, AutoCloseable {
         return FxWorkbench.success(view);
     }
 
+    synchronized boolean idle() {
+        return entries.values().stream().allMatch(e -> e.result.isDone());
+    }
+
     synchronized boolean pauseIfIdle() {
-        if (entries.values().stream().anyMatch(e -> !e.result.isDone())) return false;
+        if (!idle()) return false;
         paused = true;
         return true;
     }

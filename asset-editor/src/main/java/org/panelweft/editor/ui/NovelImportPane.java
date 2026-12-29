@@ -8,7 +8,6 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
-import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
@@ -57,10 +56,10 @@ public final class NovelImportPane extends VBox {
         chapterTitleField.setPromptText("章节标题（默认：第一章）");
         sourceNoteField.setPromptText("可选");
         changeNoteField.setPromptText("可选");
-        HBox.setHgrow(nameField, Priority.ALWAYS);
+        VBox.setVgrow(preview, Priority.ALWAYS);
         preview.setEditable(false);
         preview.setWrapText(true);
-        preview.setPrefRowCount(14);
+        preview.setPrefRowCount(9);
         nameField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onNameChanged(n); });
         chapterTitleField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onChapterTitleChanged(n); });
         sourceNoteField.textProperty().addListener((p, o, n) -> { if (!refreshing) controller.onSourceNoteChanged(n); });
@@ -80,14 +79,11 @@ public final class NovelImportPane extends VBox {
         }));
         conflict.setWrapText(true);
         conflict.managedProperty().bind(conflict.visibleProperty());
-        var actions = Ui.toolbar(choose, cancelRead, confirm, confirmDuplicate, verify, retryAck, cancel);
-        var nameRow = Ui.row(8, Ui.label("原文名称*", "section"), nameField);
-        var chapterRow = Ui.row(8, Ui.label("章节标题*", "section"), chapterTitleField);
-        getChildren().addAll(Ui.label("导入小说原文（UTF-8 TXT）", "headline"), fileLabel, status,
-                nameRow, chapterRow,
-                Ui.row(8, Ui.label("来源备注（可选）", "muted"), sourceNoteField),
-                Ui.row(8, Ui.label("变更说明（可选）", "muted"), changeNoteField),
-                actions, conflict, preview);
+        var actions = EditorLayout.actions(choose, cancelRead, confirm, confirmDuplicate, verify, retryAck, cancel);
+        getChildren().addAll(Ui.label("导入原文", "headline"), actions, EditorLayout.wrap(fileLabel),
+                EditorLayout.wrap(status), conflict, EditorLayout.field("原文名称", nameField),
+                EditorLayout.field("章节标题", chapterTitleField), preview,
+                EditorLayout.notes(sourceNoteField, changeNoteField));
         refresh();
     }
 
@@ -125,7 +121,7 @@ public final class NovelImportPane extends VBox {
         if (refreshing || controller.closed()) return;
         refreshing = true;
         try {
-            fileLabel.setText(controller.file() == null ? "尚未选择文件" : "文件：" + controller.file().getFileName()
+            fileLabel.setText(controller.file() == null ? "" : "文件 · " + controller.file().getFileName()
                     + (controller.previewing() ? " · 已读取 " + controller.source().length() + " 字符" : ""));
             if (!nameField.getText().equals(controller.name())) nameField.setText(controller.name());
             if (!chapterTitleField.getText().equals(controller.chapterTitle())) {
@@ -133,7 +129,8 @@ public final class NovelImportPane extends VBox {
             }
             if (!sourceNoteField.getText().equals(controller.sourceNote())) sourceNoteField.setText(controller.sourceNote());
             if (!changeNoteField.getText().equals(controller.changeNote())) changeNoteField.setText(controller.changeNote());
-            preview.setText(controller.previewing() && controller.source() != null ? controller.source() : "");
+            String source = controller.previewing() && controller.source() != null ? controller.source() : "";
+            if (!source.equals(preview.getText())) preview.setText(source);
             boolean editable = controller.previewing() && !controller.imported();
             nameField.setEditable(editable);
             chapterTitleField.setEditable(editable);
@@ -167,6 +164,8 @@ public final class NovelImportPane extends VBox {
             verify.setManaged(verify.isVisible());
             retryAck.setVisible(controller.saves().hasPendingAck());
             retryAck.setManaged(retryAck.isVisible());
+            cancel.setManaged(controller.previewing() && !controller.imported());
+            cancel.setVisible(cancel.isManaged());
             cancel.setDisable(!controller.dirty() || controller.saving() || controller.hasPendingUnknown()
                     || controller.discarding() || controller.saves().hasPendingAck());
             if (controller.imported() && controller.saveStatus() == SaveStatus.SAVED
@@ -185,8 +184,7 @@ public final class NovelImportPane extends VBox {
         if (controller.readProblem() != null) return "读取失败：" + EditorText.describe(controller.readProblem());
         if (controller.saves().hasPendingAck()) return "交付确认失败，请重试确认交付";
         if (controller.imported()) {
-            Ref ref = controller.savedRef();
-            return "导入成功" + (ref == null ? "" : "：原文 " + EditorText.shortId(ref.asset().value()));
+            return "原文已导入";
         }
         SaveStatus s = controller.saveStatus();
         if (s == SaveStatus.SAVING) return "保存中…";
