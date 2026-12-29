@@ -71,6 +71,10 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
 
     private record SavedBook(Result<Detail> detail, Result<Summary> summary) { }
 
+    /** Read-only comparison of a chapter's locked M, edit base B, current C and local text. */
+    public record ChapterComparison(DraftId local, Ref m, Ref b, Ref c, Detail mDetail, Detail cDetail,
+                                    String localTitle, String localBody) { }
+
     private final Session session;
     private final AssetQueryService queries;
     private final StructureService structures;
@@ -992,6 +996,124 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "无法定位冲突章节"));
         }
         return saves.saveRebased(check, this, current, 0L);
+    }
+
+    /** Reads M and C details for the conflict dialog without changing any local input. */
+    public CompletionStage<Result<ChapterComparison>> compareChapter(DraftId local) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        ChapterDraft chapter = state.chapter(local);
+        if (chapter == null || chapter.isNew() || chapter.baseM() == null) {
+            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "章节不存在或为新建章节"));
+        }
+        long token = rebaseToken.next();
+        CompletionStage<Result<Detail>> mStage =
+                EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), chapter.baseM()));
+        Ref targetC = conflictCurrentFor(chapter);
+        if (targetC == null) targetC = chapter.currentC();
+        final Ref comparedC = targetC;
+        CompletionStage<Result<Detail>> cStage = comparedC == null
+                ? CompletableFuture.completedFuture(EditorResults.ok(null))
+                : EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), comparedC));
+        return mStage.thenCombine(cStage, (m, c) -> {
+            if (!live() || !rebaseToken.accepts(token)) {
+                return EditorResults.<ChapterComparison>failed(Code.SESSION_INVALID, "会话已失效");
+            }
+            if (m.status() != Status.OK) return new Result<>(m.status(), null, m.problem());
+            Detail mDetail = m.value();
+            Detail cDetail = c.status() == Status.OK ? c.value() : null;
+            return EditorResults.ok(new ChapterComparison(local, chapter.baseM(), chapter.baseB(),
+                    comparedC, mDetail, cDetail, chapter.title(), chapter.body()));
+        });
+    }
+
+    /** The authoritative current chapter version named by a pending Change(B,C), if any. */
+    private Ref conflictCurrentFor(ChapterDraft chapter) {
+        PendingCheck check = saves.pendingCheck();
+        if (check == null || chapter.assetId() == null) return null;
+        for (Change change : check.problem().differences()) {
+            if (change.current() != null && change.current().asset().equals(chapter.assetId())
+                    && (change.seen().equals(chapter.baseB()) || change.seen().equals(chapter.baseM()))) {
+                return change.current();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * User chooses "keep M": restores the chapter's title/body to the locked combination
+     * version and sets B=M. Other local edits and chapter order stay; old check is dropped.
+     */
+    public CompletionStage<Result<Unit>> keepCombinationVersion(DraftId local) {
+        if (!editable()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        ChapterDraft chapter = state.chapter(local);
+        if (chapter == null || chapter.isNew() || chapter.baseM() == null) {
+            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "章节不存在或为新建章节"));
+        }
+        long token = rebaseToken.next();
+        long sequence = sequence();
+        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), chapter.baseM()))
+                .thenCompose(detail -> ui.<Result<Unit>>deliver(() -> {
+                    if (!live() || !rebaseToken.accepts(token)) {
+                        return EditorResults.completed(new Result<Unit>(Status.FAILED, null,
+                                EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null)));
+                    }
+                    if (detail.status() != Status.OK) {
+                        return EditorResults.completed(new Result<Unit>(detail.status(), null, detail.problem()));
+                    }
+                    if (sequence != sequence() || state.chapter(local) == null) {
+                        return EditorResults.completed(new Result<Unit>(Status.FAILED, null,
+                                EditorResults.problem(Code.STATE_CONFLICT, "稿件已变化，请重新核对", null)));
+                    }
+                    Detail value = detail.value();
+                    String body = value.content() instanceof TextContent text ? text.text() : "";
+                    ChapterDraft current = state.chapter(local);
+                    state.replaceChapter(new ChapterDraft(current.local(), current.assetId(), current.baseM(),
+                            current.baseM(), current.currentC(), value.name(), body, current.original()));
+                    markEdited();
+                    return EditorResults.completed(EditorResults.ok(Unit.DONE));
+                }));
+    }
+
+    /**
+     * User chooses "adopt C": replaces local title/body with the chapter's independent current
+     * version C and sets B=C, so a subsequent save reuses C without creating a new chapter version.
+     */
+    public CompletionStage<Result<Unit>> adoptCurrentVersion(DraftId local) {
+        if (!editable()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        ChapterDraft chapter = state.chapter(local);
+        Ref conflictC = chapter == null ? null : conflictCurrentFor(chapter);
+        Ref chosenC = conflictC != null ? conflictC : chapter == null ? null : chapter.currentC();
+        if (chapter == null || chapter.isNew() || chosenC == null) {
+            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "章节没有可采用的当前版本"));
+        }
+        Ref currentC = chosenC;
+        long token = rebaseToken.next();
+        long sequence = sequence();
+        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), currentC))
+                .thenCompose(detail -> ui.<Result<Unit>>deliver(() -> {
+                    if (!live() || !rebaseToken.accepts(token)) {
+                        return EditorResults.completed(new Result<Unit>(Status.FAILED, null,
+                                EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null)));
+                    }
+                    if (detail.status() != Status.OK) {
+                        return EditorResults.completed(new Result<Unit>(detail.status(), null, detail.problem()));
+                    }
+                    if (sequence != sequence() || state.chapter(local) == null) {
+                        return EditorResults.completed(new Result<Unit>(Status.FAILED, null,
+                                EditorResults.problem(Code.STATE_CONFLICT, "稿件已变化，请重新核对", null)));
+                    }
+                    Detail value = detail.value();
+                    if (!currentC.equals(value.info().ref())) {
+                        return EditorResults.completed(new Result<Unit>(Status.FAILED, null,
+                                EditorResults.problem(Code.STATE_CONFLICT, "章当前版本已变化，请重新核对", null)));
+                    }
+                    String body = value.content() instanceof TextContent text ? text.text() : "";
+                    ChapterDraft current = state.chapter(local);
+                    state.replaceChapter(new ChapterDraft(current.local(), current.assetId(), current.baseM(),
+                            currentC, currentC, value.name(), body, current.original()));
+                    markEdited();
+                    return EditorResults.completed(EditorResults.ok(Unit.DONE));
+                }));
     }
 
     private CompletionStage<Result<Receipt>> rebaseBook(PendingCheck check, Ref current) {

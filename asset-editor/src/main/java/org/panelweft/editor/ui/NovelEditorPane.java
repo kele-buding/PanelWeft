@@ -46,6 +46,8 @@ public final class NovelEditorPane extends VBox {
     private final Button save;
     private final Button confirmDuplicate;
     private final Button rebase;
+    private final Button keepM;
+    private final Button adoptC;
     private final Button cancelCheck;
     private final Button verify;
     private final Button retryAck;
@@ -62,6 +64,8 @@ public final class NovelEditorPane extends VBox {
         save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
         confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK, () -> run(controller.confirmDuplicate()));
         rebase = Ui.button("重定基准后继续", Icon.REFRESH, () -> run(controller.rebaseAndSave()));
+        keepM = Ui.button("保留组合版 M", Icon.UNDO, this::keepCombinationVersion);
+        adoptC = Ui.button("采用章当前版 C", Icon.CHECK, this::adoptCurrentVersion);
         cancelCheck = Ui.button("取消核对", Icon.CLOSE, () -> {
             controller.cancelCheck();
             refresh();
@@ -116,7 +120,7 @@ public final class NovelEditorPane extends VBox {
             }
         });
         var actions = Ui.toolbar(addChapter, moveUp, moveDown, cancelReorder, removeChapter);
-        var saveActions = Ui.toolbar(save, confirmDuplicate, rebase, cancelCheck, verify, retryAck);
+        var saveActions = Ui.toolbar(save, confirmDuplicate, rebase, keepM, adoptC, cancelCheck, verify, retryAck);
         var nameRow = Ui.row(8, Ui.label("原文名称*", "section"), nameField);
         var notes = new VBox(4, Ui.row(8, Ui.label("来源备注", "muted"), sourceNoteField),
                 Ui.row(8, Ui.label("变更说明", "muted"), changeNoteField));
@@ -191,6 +195,24 @@ public final class NovelEditorPane extends VBox {
         refresh();
     }
 
+    private void keepCombinationVersion() {
+        ChapterDraft selected = selectedChapter();
+        if (selected == null || selected.isNew()) {
+            workbench.notifyUser("请先选择需要保留组合版 M 的已有章节", Optional.empty());
+            return;
+        }
+        run(controller.keepCombinationVersion(selected.local()));
+    }
+
+    private void adoptCurrentVersion() {
+        ChapterDraft selected = selectedChapter();
+        if (selected == null || selected.isNew()) {
+            workbench.notifyUser("请先选择需要采用当前版 C 的已有章节", Optional.empty());
+            return;
+        }
+        run(controller.adoptCurrentVersion(selected.local()));
+    }
+
     private void notify(org.panelweft.api.Problem problem) {
         if (problem == null) return;
         workbench.notifyUser(EditorText.describe(problem), Optional.of(problem));
@@ -245,6 +267,10 @@ public final class NovelEditorPane extends VBox {
                     || check.problem().code() == Code.STRUCTURE_CONFLICT);
             rebase.setVisible(versionConflict);
             rebase.setManaged(versionConflict);
+            keepM.setVisible(versionConflict);
+            keepM.setManaged(versionConflict);
+            adoptC.setVisible(versionConflict);
+            adoptC.setManaged(versionConflict);
             cancelCheck.setVisible(check != null);
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());

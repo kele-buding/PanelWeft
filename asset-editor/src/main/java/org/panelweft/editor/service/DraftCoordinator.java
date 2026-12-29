@@ -36,7 +36,7 @@ import org.panelweft.editor.runtime.UiScheduler;
  * protection and restore/discard. It never interprets business content and never
  * issues formal writes; a formal save pauses new put starts until its terminal result.
  */
-public final class DraftCoordinator implements AutoCloseable {
+public final class DraftCoordinator implements DraftSink, AutoCloseable {
     public static final long DEFAULT_DEBOUNCE_MS = 800;
     public static final long DEFAULT_MAX_INTERVAL_MS = 5_000;
 

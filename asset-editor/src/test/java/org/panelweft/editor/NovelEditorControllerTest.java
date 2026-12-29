@@ -6,6 +6,7 @@ import org.panelweft.api.Change;
 import org.panelweft.api.ChapterEdit;
 import org.panelweft.api.ChapterEntry;
 import org.panelweft.api.Code;
+import org.panelweft.api.DraftId;
 import org.panelweft.api.NovelEdit;
 import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
@@ -354,5 +355,206 @@ class NovelEditorControllerTest {
         assertEquals(draftId, restored.location().draft(), "恢复整书草稿以草稿身份定位，避免与同资产正式稿复用");
         assertNull(restored.location().asset());
         restored.close();
+    }
+
+    @Test
+    void switchToOldBookReorderOnlyAddsBookVersionAndChapterCurrentStays() {
+        var w = wiring();
+        Ref chUp1 = w.entries().get(0).chapter();
+        Ref chDown1 = w.entries().get(1).chapter();
+        Ref chDown2 = w.structures().reviseChapter(chDown1, "第二章 旧站", "下章新版");
+        Ref book2 = w.structures().advanceNovel(w.novelV1(), "长夜将明", null,
+                List.of(w.entries().get(0), new ChapterEntry(chDown2, "第二章 旧站")));
+        assertEquals(book2, w.structures().currentNovel(w.novelV1()));
+        // Independently switch the current pointer back to book 1: switching never adds a version.
+        w.structures().switchNovelCurrent(w.novelV1());
+        assertEquals(2, w.structures().novelVersionCount(w.novelV1()));
+        var controller = open(w);
+        assertEquals(w.novelV1(), controller.baseN());
+        var b = controller.state().chapters().get(1);
+        assertEquals(chDown1, b.baseM());
+        assertEquals(chDown2, b.currentC(), "章独立当前版 C 另查，与组合锁定 M 分离");
+        assertEquals(Status.OK, controller.moveChapterDown(0).status());
+        var saved = controller.save().toCompletableFuture().join();
+        assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
+        assertEquals(1, saved.value().versions().size(), "纯调序只增书版");
+        assertEquals(3, w.structures().novelVersionCount(w.novelV1()));
+        Ref book3 = w.structures().currentNovel(w.novelV1());
+        assertEquals(List.of(chDown1, chUp1),
+                w.structures().entriesOf(book3).stream().map(ChapterEntry::chapter).toList());
+        assertEquals(chDown2, w.structures().current(w.structures().detailOf(chDown1).info().ref().asset()),
+                "独立切章只移指针，下章当前仍为 2");
+        assertEquals(1, w.structures().chapterVersionCount(chUp1));
+        assertEquals(2, w.structures().chapterVersionCount(chDown1));
+
+        // Independently switching a chapter later leaves book 3's combination untouched.
+        Ref chUp2 = w.structures().reviseChapter(chUp1, "第一章 初雪", "上章新版");
+        assertEquals(List.of(chDown1, chUp1),
+                w.structures().entriesOf(book3).stream().map(ChapterEntry::chapter).toList(),
+                "独立切章不改组合");
+        assertEquals(chUp2, w.structures().current(chUp1.asset()));
+        controller.close();
+    }
+
+    @Test
+    void historicalBookIsReadOnlyUntilCoreSwitchesOrRestores() {
+        var w = wiring();
+        Ref chDown2 = w.structures().reviseChapter(w.entries().get(1).chapter(), "第二章 旧站", "下章新版");
+        w.structures().advanceNovel(w.novelV1(), "长夜将明", null,
+                List.of(w.entries().get(0), new ChapterEntry(chDown2, "第二章 旧站")));
+        var controller = NovelEditorController.open(w.session(), w.novelV1(), w.structures(), w.structures(),
+                w.fixture().commands(), w.drafts(), w.fixture().projects(), w.ui(), () -> true, null);
+        controller.loading().toCompletableFuture().join();
+        assertTrue(controller.readOnly(), "历史整书只读，不能直接当现行组合提交");
+        assertTrue(controller.state().baseChanged());
+        controller.onNameChanged("禁止改名");
+        assertEquals("长夜将明", controller.state().name());
+        assertEquals(Status.FAILED, controller.save().toCompletableFuture().join().status());
+        assertTrue(w.structures().writes.isEmpty());
+        controller.close();
+    }
+
+    @Test
+    void chapterConflictCanKeepMOrAdoptCWithoutSilentlyFollowingC() {
+        var w = wiring();
+        var controller = open(w);
+        ChapterDraft down = controller.state().chapters().get(1);
+        Ref chDown1 = down.baseM();
+        assertEquals(Status.OK, controller.editBody(down.local(), "本地修改").status());
+        Ref chDown2 = w.structures().reviseChapter(chDown1, "第二章 旧站", "下章新版");
+        var check = controller.save().toCompletableFuture().join();
+        assertEquals(Status.CHECK, check.status());
+        assertEquals(Code.VERSION_CONFLICT, check.problem().code());
+        Change change = check.problem().differences().getFirst();
+        assertEquals(chDown1, change.seen());
+        assertEquals(chDown2, change.current());
+        assertEquals("本地修改", controller.state().chapter(down.local()).body(), "冲突不静默跟随 C");
+
+        var comparison = controller.compareChapter(down.local()).toCompletableFuture().join();
+        assertEquals(Status.OK, comparison.status());
+        assertEquals("下章正文", ((org.panelweft.api.TextContent) comparison.value().mDetail().content()).text());
+        assertEquals("下章新版", ((org.panelweft.api.TextContent) comparison.value().cDetail().content()).text());
+        assertEquals("本地修改", comparison.value().localBody());
+
+        // Keep M: restores M text/base, drops the check, and a no-op save creates no new version.
+        var kept = controller.keepCombinationVersion(down.local()).toCompletableFuture().join();
+        assertEquals(Status.OK, kept.status(), String.valueOf(kept.problem()));
+        ChapterDraft afterKeep = controller.state().chapter(down.local());
+        assertEquals("下章正文", afterKeep.body());
+        assertEquals(chDown1, afterKeep.baseB());
+        assertNull(controller.pendingCheck());
+        var noop = controller.save().toCompletableFuture().join();
+        assertEquals(Status.OK, noop.status(), String.valueOf(noop.problem()));
+        assertFalse(noop.value().changed());
+        assertEquals(1, w.structures().novelVersionCount(w.novelV1()));
+        assertEquals(2, w.structures().chapterVersionCount(chDown1));
+
+        // Edit again -> new CHECK -> adopt C: local becomes C with B=C; save reuses C.
+        assertEquals(Status.OK, controller.editBody(down.local(), "又改").status());
+        var check2 = controller.save().toCompletableFuture().join();
+        assertEquals(Status.CHECK, check2.status());
+        assertEquals(Code.VERSION_CONFLICT, check2.problem().code());
+        var adopted = controller.adoptCurrentVersion(down.local()).toCompletableFuture().join();
+        assertEquals(Status.OK, adopted.status(), String.valueOf(adopted.problem()));
+        ChapterDraft afterAdopt = controller.state().chapter(down.local());
+        assertEquals("下章新版", afterAdopt.body());
+        assertEquals(chDown2, afterAdopt.baseB());
+        assertEquals(chDown2, afterAdopt.currentC());
+        assertNull(controller.pendingCheck());
+        var saved = controller.save().toCompletableFuture().join();
+        assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
+        assertEquals(2, w.structures().chapterVersionCount(chDown1), "采用 C 复用章版，不新建章版");
+        assertEquals(2, w.structures().novelVersionCount(w.novelV1()), "仅组合指针随采用而增书版");
+        assertEquals(List.of(w.entries().get(0).chapter(), chDown2),
+                w.structures().entriesOf(w.structures().currentNovel(w.novelV1())).stream()
+                        .map(ChapterEntry::chapter).toList());
+        controller.close();
+    }
+
+    @Test
+    void combinedChangeAddRemoveAfterRebaseRollsBackOnFailureAndKeepsRemovedAsset() {
+        var w = wiring();
+        Ref chUp1 = w.entries().get(0).chapter();
+        Ref chDown1 = w.entries().get(1).chapter();
+        Ref chDown2 = w.structures().reviseChapter(chDown1, "第二章 旧站", "下章新版");
+        w.structures().advanceNovel(w.novelV1(), "长夜将明", null,
+                List.of(new ChapterEntry(chUp1, "第一章 初雪"), new ChapterEntry(chDown2, "第二章 旧站")));
+        w.structures().switchNovelCurrent(w.novelV1());
+        var setup = open(w);
+        assertEquals(Status.OK, setup.moveChapterDown(0).status());
+        assertEquals(Status.OK, setup.save().toCompletableFuture().join().status());
+        Ref book3 = w.structures().currentNovel(w.novelV1());
+        assertEquals(List.of(chDown1, chUp1),
+                w.structures().entriesOf(book3).stream().map(ChapterEntry::chapter).toList());
+        setup.close();
+
+        var controller = NovelEditorController.open(w.session(), book3, w.structures(), w.structures(),
+                w.fixture().commands(), w.drafts(), w.fixture().projects(), w.ui(), () -> true, null);
+        controller.loading().toCompletableFuture().join();
+        ChapterDraft down = controller.state().chapters().get(0);
+        assertEquals(Status.OK, controller.editBody(down.local(), "下章本地改").status());
+        var added = controller.addChapter();
+        assertEquals(Status.OK, added.status());
+        DraftId newLocal = added.value().local();
+        assertEquals(Status.OK, controller.renameChapter(newLocal, "末章").status());
+        assertEquals(Status.OK, controller.editBody(newLocal, "末章正文").status());
+        // remove the upper chapter (now at index 1)
+        var removed = controller.removeChapter(1);
+        assertEquals(Status.OK, removed.status());
+        assertEquals(chUp1.asset(), removed.value().assetId());
+        assertTrue(controller.state().removed().contains(chUp1.asset()));
+        var check = controller.save().toCompletableFuture().join();
+        assertEquals(Status.CHECK, check.status());
+        assertEquals(Code.VERSION_CONFLICT, check.problem().code());
+        assertEquals(3, w.structures().novelVersionCount(w.novelV1()), "冲突整单不写");
+        assertEquals(2, w.structures().chapterVersionCount(chDown1));
+        assertEquals(List.of(down.local(), newLocal),
+                controller.state().chapters().stream().map(ChapterDraft::local).toList());
+
+        // Rebase explicitly (B=C=下2), keeping the new content/new chapter/removal in one commit.
+        var rebased = controller.rebaseAndSave().toCompletableFuture().join();
+        assertEquals(Status.OK, rebased.status(), String.valueOf(rebased.problem()));
+        assertEquals(4, w.structures().novelVersionCount(w.novelV1()));
+        Ref book4 = w.structures().currentNovel(w.novelV1());
+        List<ChapterEntry> book4Entries = w.structures().entriesOf(book4);
+        assertEquals(2, book4Entries.size());
+        assertEquals("末章", book4Entries.get(1).title());
+        assertEquals(3, w.structures().chapterVersionCount(chDown1));
+        assertEquals(chDown2, w.structures().edits.getLast().chapters().getFirst().base());
+        assertEquals("下章本地改", w.structures().body(book4Entries.get(0).chapter()));
+        assertEquals("末章正文", w.structures().body(book4Entries.get(1).chapter()));
+        // Removed chapter asset, pointer, history and old combinations remain.
+        assertEquals(chUp1, w.structures().current(chUp1.asset()));
+        assertEquals(1, w.structures().chapterVersionCount(chUp1));
+        assertEquals(2, w.structures().entriesOf(w.novelV1()).size());
+        assertEquals(2, w.structures().entriesOf(book3).size());
+        assertFalse(controller.dirty());
+        controller.close();
+
+        // A removal set that omits an old member is rejected by the structure double (no partial write).
+        var missingRemoval = new NovelEdit(book4, "长夜将明",
+                null, List.of(new org.panelweft.api.ChapterEdit(new DraftId(java.util.UUID.randomUUID()),
+                book4Entries.get(0).chapter(), "第二章 旧站", "下章本地改", null)),
+                java.util.Set.of(), null, null);
+        var write = new org.panelweft.api.Write(w.session(), new org.panelweft.api.OperationId(java.util.UUID.randomUUID()),
+                null, new org.panelweft.api.DraftMark(new DraftId(java.util.UUID.randomUUID()), 1), null);
+        var rejected = w.structures().saveNovel(write, missingRemoval).toCompletableFuture().join();
+        assertEquals(Status.FAILED, rejected.status());
+        assertEquals(Code.INVALID_ARGUMENT, rejected.problem().code());
+        assertEquals(4, w.structures().novelVersionCount(w.novelV1()));
+
+        // A failure while committing the combination rolls back the whole order (no new versions).
+        var rollback = NovelEditorController.open(w.session(), book4, w.structures(), w.structures(),
+                w.fixture().commands(), w.drafts(), w.fixture().projects(), w.ui(), () -> true, null);
+        rollback.loading().toCompletableFuture().join();
+        assertEquals(Status.OK, rollback.editBody(0, "中断前修改").status());
+        w.structures().nextSaveNovel(org.panelweft.editor.service.EditorResults.failed(Code.PERSISTENCE_ERROR, "中断"));
+        var failed = rollback.save().toCompletableFuture().join();
+        assertEquals(Status.FAILED, failed.status());
+        assertEquals("中断前修改", rollback.state().chapters().getFirst().body(), "失败保留输入");
+        assertEquals(4, w.structures().novelVersionCount(w.novelV1()));
+        assertEquals(3, w.structures().chapterVersionCount(chDown1));
+        assertEquals(5, w.structures().writes.size(), "setup 1 + 冲突 1 + 重定 1 + 漏确认 1 + 失败 1");
+        rollback.close();
     }
 }

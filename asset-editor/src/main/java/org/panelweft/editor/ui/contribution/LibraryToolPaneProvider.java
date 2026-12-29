@@ -50,12 +50,14 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
         var opener = new NewDraftOpener(services.drafts(), workbench, intents, ui, alive::get);
         var panel = new VBox(8);
         panel.getStyleClass().add("tool-panel");
-        panel.getChildren().add(Ui.label("新建设定", "tool-title"));
+        panel.getChildren().add(Ui.label("新建资产", "tool-title"));
         Session session = target.session();
         var entries = new Object[][]{
                 {"新建角色", Kind.CHARACTER, Icon.CHARACTER},
                 {"新建场景", Kind.SCENE, Icon.SCENE},
-                {"新建道具", Kind.PROP, Icon.PROP}};
+                {"新建道具", Kind.PROP, Icon.PROP},
+                {"新建脚本", Kind.SCRIPT, Icon.SCRIPT},
+                {"新建分镜", Kind.SHOT, Icon.SHOT}};
         for (var entry : entries) {
             var button = Ui.button((String) entry[0], (Icon) entry[2],
                     () -> openNew(opener, alive, session, (Kind) entry[1]));
@@ -64,18 +66,18 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
             panel.getChildren().add(button);
         }
         panel.getChildren().addAll(
-                Ui.label("后续阶段", "tool-title"),
-                ProjectToolPaneProvider.tip("脚本、分镜编辑与计划内手工步骤在后续开发日接入。"));
+                Ui.label("提示", "tool-title"),
+                ProjectToolPaneProvider.tip("计划内手工步骤从更新计划进入编辑页。"));
         return new Pane(panel, alive);
     }
 
     private void openNew(NewDraftOpener opener, AtomicBoolean alive, Session session, Kind kind) {
         if (session == null || !alive.get()) return;
-        opener.openSettings(session, kind).whenComplete((result, error) -> {
+        opener.openNew(session, kind).whenComplete((result, error) -> {
             ui.run(() -> {
                 if (!alive.get() || error != null || result == null
                         || result.status() == org.panelweft.api.Status.OK) return;
-                workbench.notifyUser("未能打开新建设定", Optional.ofNullable(result.problem()));
+                workbench.notifyUser("未能打开新建编辑页", Optional.ofNullable(result.problem()));
             });
         });
     }
