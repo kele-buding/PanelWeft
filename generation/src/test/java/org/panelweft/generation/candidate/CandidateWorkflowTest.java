@@ -1,5 +1,6 @@
 package org.panelweft.generation.candidate;
 
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
@@ -18,6 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.panelweft.api.Access;
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetId;
+import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.CandidateId;
 import org.panelweft.api.CandidateService;
 import org.panelweft.api.CandidateView;
@@ -25,6 +27,7 @@ import org.panelweft.api.Code;
 import org.panelweft.api.Endpoint;
 import org.panelweft.api.Incoming;
 import org.panelweft.api.Link;
+import org.panelweft.api.Lookup;
 import org.panelweft.api.Media;
 import org.panelweft.api.Mode;
 import org.panelweft.api.OperationId;
@@ -32,9 +35,11 @@ import org.panelweft.api.OpKey;
 import org.panelweft.api.Parameters;
 import org.panelweft.api.PreparationId;
 import org.panelweft.api.ProjectId;
+import org.panelweft.api.Query;
 import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
 import org.panelweft.api.ResourceId;
+import org.panelweft.api.ResourceService;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.SessionId;
@@ -74,7 +79,7 @@ class CandidateWorkflowTest {
     void retainPersistsItsOperationAndPublishesSuccessOnlyAfterCoreReturnsOk() {
         try (var rig = new Rig("retain")) {
             var service = new RecordingCandidates();
-            var participant = new CandidateParticipantImpl(rig.repository);
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             service.participant = participant;
             service.transactions = rig.support;
             var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
@@ -126,7 +131,7 @@ class CandidateWorkflowTest {
     void unknownCoreResultLeavesTheCandidatePendingAndRetryReusesTheSameOperation() {
         try (var rig = new Rig("unknown")) {
             var service = new RecordingCandidates();
-            service.participant = new CandidateParticipantImpl(rig.repository);
+            service.participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             service.transactions = rig.support;
             service.enqueue(CandidateResults.unknown("could not confirm"));
             var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
@@ -154,22 +159,97 @@ class CandidateWorkflowTest {
     }
 
     @Test
-    void failedCoreResultNeverMarksTheCandidateAvailable() {
+    void definiteCoreFailureFinalizesTheCandidateAndReleasesExecution() {
         try (var rig = new Rig("failed-core")) {
             var service = new RecordingCandidates();
-            service.participant = new CandidateParticipantImpl(rig.repository);
+            service.participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             service.transactions = rig.support;
             service.enqueue(CandidateResults.failed(Code.PERSISTENCE_ERROR, "core failed"));
-            var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
+            var releaseCalls = new AtomicInteger();
+            var workflow = new CandidateWorkflow(rig.repository, rig.support, service, null,
+                    releaseRecorder(releaseCalls), CLOCK);
 
             var result = await(workflow.retain(rig.session, rig.candidateId));
 
-            assertEquals(Status.FAILED, result.status());
+            assertEquals(Status.FAILED, result.status(), () -> "result=" + result.status()
+                    + " candidate=" + rig.candidate().state() + " task=" + rig.task().state()
+                    + " attempt=" + rig.attempt().phase() + " problem=" + result.problem());
+            assertEquals(CandidateRecord.State.RETAIN_FAILED, rig.candidate().state());
+            assertEquals(TaskState.FAILED, rig.task().state());
+            assertEquals(0, rig.task().availableCount());
+            assertEquals(AttemptRecord.Phase.CLOSED, rig.attempt().phase());
+            assertEquals(AttemptRecord.DeliveryState.UNRECOVERABLE,
+                    rig.attempt().deliveryState());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED,
+                    rig.attempt().remoteOutcome());
+            assertEquals(1, service.retainCalls.get());
+            assertEquals(1, releaseCalls.get());
+        }
+    }
+
+    @Test
+    void reconcileAppliesTheOriginalSuccessfulReceiptIdempotently() {
+        try (var rig = new Rig("reconcile-success")) {
+            OperationId operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var service = new RecordingCandidates();
+            var queryCalls = new AtomicInteger();
+            OpKey key = new OpKey(rig.session.project(), Action.RETAIN, operation);
+            Receipt receipt = new Receipt(key, NOW, List.of(), null,
+                    List.of(rig.candidateId.value()), 0, true, UUID.randomUUID());
+            Lookup lookup = new Lookup(key, new Result<>(Status.OK, receipt, null));
+            var workflow = new CandidateWorkflow(rig.repository, rig.support, service,
+                    receiptQuery(queryCalls, new Result<>(Status.OK, lookup, null)), null, CLOCK);
+
+            var result = await(workflow.reconcileRetained(rig.session, rig.candidateId));
+
+            assertEquals(Status.OK, result.status());
+            assertEquals(CandidateRecord.State.AVAILABLE, rig.candidate().state());
+            assertEquals(TaskState.SUCCEEDED, rig.task().state());
+            assertEquals(1, queryCalls.get());
+            assertEquals(0, service.retainCalls.get());
+            assertEquals(Status.OK, await(workflow.reconcileRetained(rig.session,
+                    rig.candidateId)).status());
+            assertEquals(1, queryCalls.get());
+        }
+    }
+
+    @Test
+    void reconcilePreservesPendingOnUnresolvedOrFailedLookup() {
+        try (var rig = new Rig("reconcile-pending")) {
+            OperationId operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var service = new RecordingCandidates();
+            var queryCalls = new AtomicInteger();
+            OpKey key = new OpKey(rig.session.project(), Action.RETAIN, operation);
+            Lookup lookup = new Lookup(key,
+                    CandidateResults.<Receipt>unknown("not found"));
+            var workflow = new CandidateWorkflow(rig.repository, rig.support, service,
+                    receiptQuery(queryCalls, new Result<>(Status.OK, lookup, null)), null, CLOCK);
+
+            var unresolved = await(workflow.reconcileRetained(rig.session, rig.candidateId));
+
+            assertEquals(Status.UNKNOWN, unresolved.status());
             assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
             assertEquals(TaskState.RUNNING, rig.task().state());
-            assertEquals(0, rig.task().availableCount());
-            assertEquals(AttemptRecord.Phase.DELIVERING, rig.attempt().phase());
-            assertEquals(1, service.retainCalls.get());
+            assertEquals(1, queryCalls.get());
+            assertEquals(0, service.retainCalls.get());
+        }
+        try (var rig = new Rig("reconcile-query-failure")) {
+            OperationId operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var queryCalls = new AtomicInteger();
+            var workflow = new CandidateWorkflow(rig.repository, rig.support,
+                    new RecordingCandidates(),
+                    receiptQuery(queryCalls, CandidateResults.<Lookup>failed(
+                            Code.PERSISTENCE_ERROR, "query failed")), null, CLOCK);
+
+            var failed = await(workflow.reconcileRetained(rig.session, rig.candidateId));
+
+            assertEquals(Status.UNKNOWN, failed.status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(1, queryCalls.get());
         }
     }
 
@@ -177,7 +257,7 @@ class CandidateWorkflowTest {
     void previewReflectsTheStoredSourceAndRejectKeepsTheCandidateAndItsHistory() {
         try (var rig = new Rig("preview")) {
             var service = new RecordingCandidates();
-            service.participant = new CandidateParticipantImpl(rig.repository);
+            service.participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             service.transactions = rig.support;
             var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
             assertEquals(Status.OK, await(workflow.retain(rig.session, rig.candidateId)).status());
@@ -225,18 +305,14 @@ class CandidateWorkflowTest {
 
     @Test
     void participantAttachValidatesIdentityOperationAndPreparationUniqueness() {
-        try (var rig = new Rig("attach")) {
-            var participant = new CandidateParticipantImpl(rig.repository);
+        try (var rig = new Rig("attach-reject")) {
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             OperationId operation = new OperationId(UUID.randomUUID());
             rig.setRetainOperation(operation);
             Write write = new Write(rig.session, operation, null, null, null);
             Incoming incoming = new Incoming(rig.taskId, 1, 1, rig.candidateId, rig.resourceId,
                     rig.preparation);
 
-            var attached = rig.attach(participant, write, incoming);
-            assertEquals(Status.OK, attached.status(), () -> "attach failed: "
-                    + attached.problem().code() + " " + attached.problem().message());
-            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
             assertEquals(Code.STATE_CONFLICT, rig.attach(participant, new Write(rig.session,
                     new OperationId(UUID.randomUUID()), null, null, null), incoming)
                     .problem().code());
@@ -256,13 +332,29 @@ class CandidateWorkflowTest {
             assertEquals(Code.STATE_CONFLICT, duplicate.problem().code());
             assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
         }
+        try (var rig = new Rig("attach-success")) {
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
+            OperationId operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var attached = rig.attach(participant,
+                    new Write(rig.session, operation, null, null, null),
+                    new Incoming(rig.taskId, 1, 1, rig.candidateId, rig.resourceId,
+                            rig.preparation));
+
+            assertEquals(Status.OK, attached.status(), () -> "attach failed: "
+                    + attached.problem().code() + " " + attached.problem().message());
+            assertEquals(CandidateRecord.State.AVAILABLE, rig.candidate().state());
+            assertEquals(TaskState.SUCCEEDED, rig.task().state());
+            assertEquals(AttemptRecord.Phase.CLOSED, rig.attempt().phase());
+            assertEquals(AttemptRecord.DeliveryState.READY, rig.attempt().deliveryState());
+        }
     }
 
     @Test
     void missingSourceBlocksPreviewAttachAndRetainWithoutCallingCore() {
         try (var rig = new Rig("missing-source")) {
             var service = new RecordingCandidates();
-            service.participant = new CandidateParticipantImpl(rig.repository);
+            service.participant = new CandidateParticipantImpl(rig.repository, CLOCK);
             service.transactions = rig.support;
             var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
             OperationId operation = new OperationId(UUID.randomUUID());
@@ -272,7 +364,7 @@ class CandidateWorkflowTest {
             var view = await(workflow.view(rig.session, rig.candidateId));
             assertEquals(Status.FAILED, view.status());
             assertEquals(Code.PERSISTENCE_ERROR, view.problem().code());
-            var attach = rig.attach(new CandidateParticipantImpl(rig.repository),
+            var attach = rig.attach(new CandidateParticipantImpl(rig.repository, CLOCK),
                     new Write(rig.session, operation, null, null, null),
                     new Incoming(rig.taskId, 1, 1, rig.candidateId, rig.resourceId,
                             rig.preparation));
@@ -287,6 +379,32 @@ class CandidateWorkflowTest {
 
     private static <T> T await(CompletionStage<T> stage) {
         return stage.toCompletableFuture().join();
+    }
+
+    private static AssetCommandService receiptQuery(AtomicInteger calls,
+                                                    Result<Lookup> response) {
+        return (AssetCommandService) Proxy.newProxyInstance(
+                AssetCommandService.class.getClassLoader(),
+                new Class<?>[]{AssetCommandService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("receipt")) {
+                        calls.incrementAndGet();
+                        return java.util.concurrent.CompletableFuture.completedFuture(response);
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static ResourceService releaseRecorder(AtomicInteger calls) {
+        return (ResourceService) Proxy.newProxyInstance(
+                ResourceService.class.getClassLoader(),
+                new Class<?>[]{ResourceService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("release")) {
+                        calls.incrementAndGet();
+                        return java.util.concurrent.CompletableFuture.completedFuture(
+                                CandidateResults.ok(Unit.DONE));
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
     }
 
     private final class Rig implements AutoCloseable {
@@ -435,17 +553,20 @@ class CandidateWorkflowTest {
             retainCalls.incrementAndGet();
             writes.add(write);
             incomings.add(image);
+            Result<Receipt> scheduled = results.pollFirst();
+            boolean coreCommits = scheduled == null || scheduled.status() == Status.OK;
             if (participant != null) {
                 attachCalls.incrementAndGet();
                 Result<Unit> attached = transactions.write(write.session(),
                         () -> participant.attach(write, image),
-                        result -> result.status() == Status.OK).toCompletableFuture().join();
+                        result -> result.status() == Status.OK && coreCommits)
+                        .toCompletableFuture().join();
                 if (attached.status() != Status.OK) {
                     return java.util.concurrent.CompletableFuture.completedFuture(
                             new Result<>(attached.status(), null, attached.problem()));
                 }
             }
-            Result<Receipt> result = results.pollFirst();
+            Result<Receipt> result = scheduled;
             if (result == null) {
                 result = CandidateResults.ok(new Receipt(
                         new OpKey(write.session().project(), Action.RETAIN, write.id()),

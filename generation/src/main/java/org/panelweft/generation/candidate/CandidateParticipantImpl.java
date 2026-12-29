@@ -1,5 +1,6 @@
 package org.panelweft.generation.candidate;
 
+import java.time.Clock;
 import java.util.Objects;
 
 import org.panelweft.api.Access;
@@ -12,9 +13,11 @@ import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
 import org.panelweft.api.Unit;
 import org.panelweft.api.Write;
+import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
+import org.panelweft.generation.store.TaskRecord;
 
 /**
  * B's side of the Core candidate transaction. attach and the later lock/link callbacks run
@@ -25,10 +28,16 @@ public final class CandidateParticipantImpl
         implements org.panelweft.generation.spi.CandidateParticipant {
     private final GenerationRepository repository;
     private final CandidateViewAssembler views;
+    private final Clock clock;
 
     public CandidateParticipantImpl(GenerationRepository repository) {
+        this(repository, Clock.systemUTC());
+    }
+
+    public CandidateParticipantImpl(GenerationRepository repository, Clock clock) {
         this.repository = Objects.requireNonNull(repository, "repository");
         this.views = new CandidateViewAssembler(repository);
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     @Override
@@ -80,8 +89,33 @@ public final class CandidateParticipantImpl
             if (view.status() != org.panelweft.api.Status.OK) {
                 return CandidateResults.copyFailure(view);
             }
-            // The candidate row already exists with its preallocated identity. attach only
-            // verifies it inside Core's transaction; the B workflow marks AVAILABLE after OK.
+            TaskRecord task = repository.findTask(write.session(), item.task());
+            if (task == null || task.currentAttemptNo() != item.attempt()
+                    || task.state() != TaskState.RUNNING) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记时任务已取消、结束或已切换尝试");
+            }
+            if (attempt.phase() == AttemptRecord.Phase.CLOSED) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记时任务尝试已关闭");
+            }
+            java.time.Instant now = clock.instant();
+            if (!repository.markCandidateAvailable(write.session(), item.candidate(),
+                    write.id(), now, "候选已登记，可预览与采用")) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记状态已变化");
+            }
+            if (!repository.updateDelivery(write.session(), item.task(), item.attempt(),
+                    attempt.phase(), AttemptRecord.Phase.CLOSED,
+                    AttemptRecord.DeliveryState.READY, now, null, "候选已登记")) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记时任务尝试无法收尾");
+            }
+            if (!repository.markTaskSucceeded(write.session(), item.task(), task.state(),
+                    now, 1, 100, "候选已登记")) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记时任务无法完成");
+            }
             return CandidateResults.ok(Unit.DONE);
         } catch (RuntimeException failure) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选登记核对失败");

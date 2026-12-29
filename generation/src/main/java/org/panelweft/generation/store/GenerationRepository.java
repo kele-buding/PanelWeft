@@ -677,6 +677,25 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
+    public boolean markCandidateRetainFailed(Session session, CandidateId candidateId,
+                                             OperationId operationId, String errorCode,
+                                             String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        Objects.requireNonNull(errorCode, "errorCode");
+        Objects.requireNonNull(message, "message");
+        return sql().update("""
+                UPDATE gen_candidate SET state='RETAIN_FAILED',last_fetch_error=?,
+                       message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, errorCode, message, candidateId.value().toString(),
+                operationId.value().toString(), session.project().value().toString()) == 1;
+    }
+
     private TaskRecord requireTask(Session session, TaskId taskId) {
         TaskRecord task = findTask(session, taskId);
         if (task == null) {
