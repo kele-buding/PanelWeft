@@ -241,7 +241,7 @@ final class PlanTab extends EvidenceTab {
         focus = step.spec().id();
         var target = step.result() == null ? step.spec().base() : step.result();
         var history = flat("查看版本", Icon.HISTORY, () -> open(View.HISTORY, target));
-        var graph = flat("依赖图", Icon.GRAPH, () -> host.graph(target, null, id));
+        var graph = flat("查看依赖图", Icon.GRAPH, () -> host.graph(target, null, id));
         var change = flat("影响记录", Icon.CLOCK, () -> open(View.IMPACT, step.spec().base()));
         var action = Ui.button(next(step), Icon.ARROW, () -> handoff(step));
         action.getStyleClass().add("primary");

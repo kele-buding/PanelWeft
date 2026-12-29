@@ -2,8 +2,10 @@ package org.panelweft.app;
 
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.beans.value.ObservableValue;
 import javafx.scene.control.*;
 import javafx.scene.input.KeyCode;
 import javafx.scene.layout.*;
@@ -28,6 +30,14 @@ final class AssetSearch implements AutoCloseable {
     private Kind kind;
     private boolean closed;
     private Runnable submit;
+
+    /** Both trees follow this window's title without recreating or re-querying their children. */
+    static <T> TreeItem<T> projectRoot(ObservableValue<String> name, Function<String, T> row) {
+        var root = new TreeItem<T>();
+        root.valueProperty().bind(name.map(value -> row.apply(value.isBlank() ? "项目" : value)));
+        root.setExpanded(true);
+        return root;
+    }
 
     AssetSearch(ProjectRuntime runtime, Session session, TreeView<?> tree, String id,
                 BiConsumer<Boolean, List<Summary>> render, Runnable changed) {

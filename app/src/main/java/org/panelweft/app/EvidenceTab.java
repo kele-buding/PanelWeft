@@ -164,7 +164,7 @@ abstract class EvidenceTab implements WorkspaceTab {
         link.getStyleClass().add("asset-link");
         link.setMinWidth(0);
         link.setDisable(!labels.containsKey(ref));
-        link.setTooltip(new Tooltip(name(ref) + "  ·  查看依赖"));
+        link.setTooltip(new Tooltip("依赖追溯 · " + name(ref)));
         return link;
     }
 

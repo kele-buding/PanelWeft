@@ -20,10 +20,12 @@ final class DependencyPanel implements SidePanelHandle {
     private final VBox current = new VBox(4);
     private final Label title = Ui.label("", "tree-group");
     private final Label version = Ui.label("", "muted");
+    private final Label historical = Ui.badge("历史版本", "warning");
+    private final Label disabled = Ui.badge("停用", "danger");
     private final TreeItem<Row> browser = new TreeItem<>();
     private final TreeItem<Row> results = new TreeItem<>();
     private final TreeItem<Row> recent = group("最近查看", Icon.CLOCK);
-    private final TreeItem<Row> types = group("按类型浏览", Icon.FOLDER);
+    private final TreeItem<Row> project;
     private final TreeView<Row> tree = new TreeView<>(browser);
     private final Map<Kind, TreeItem<Row>> groups = new EnumMap<>(Kind.class);
     private final Map<Kind, Boolean> expanded = new EnumMap<>(Kind.class);
@@ -55,6 +57,8 @@ final class DependencyPanel implements SidePanelHandle {
         this.runtime = runtime;
         this.host = host;
         this.session = session;
+        project = AssetSearch.projectRoot(host.projectNameProperty(),
+                name -> new Row(name, Icon.FOLDER, null, 0, false, true));
         captions = new EvidenceRead(session, runtime::session, Platform::runLater);
         summaries = new EvidenceRead(session, runtime::session, Platform::runLater);
         search = new AssetSearch(runtime, session, tree, "dependency", this::render, this::refreshContext);
@@ -70,7 +74,15 @@ final class DependencyPanel implements SidePanelHandle {
         title.setId("dependency-title");
         title.setMinWidth(0);
         version.setId("dependency-version");
-        version.setWrapText(true);
+        historical.setId("dependency-historical");
+        disabled.setId("dependency-disabled");
+        for (var badge : List.of(historical, disabled)) {
+            badge.setMinWidth(Region.USE_PREF_SIZE);
+            badge.managedProperty().bind(badge.visibleProperty());
+        }
+        var badges = new FlowPane(4, 2, historical, disabled);
+        badges.visibleProperty().bind(historical.visibleProperty().or(disabled.visibleProperty()));
+        badges.managedProperty().bind(badges.visibleProperty());
         current.setId("dependency-current");
         current.setVisible(false);
         current.managedProperty().bind(current.visibleProperty());
@@ -79,11 +91,11 @@ final class DependencyPanel implements SidePanelHandle {
         graph.getStyleClass().add("soft");
         graph.disableProperty().bind(current.visibleProperty().not());
         graph.setOnAction(e -> open(currentRef, true));
-        var trace = new Button("查看上下游");
+        var trace = new Button("依赖追溯");
         trace.setId("dependency-trace");
         trace.disableProperty().bind(current.visibleProperty().not());
         trace.setOnAction(e -> open(currentRef, false));
-        current.getChildren().setAll(Ui.label("当前资产", "side-group"), title, version,
+        current.getChildren().setAll(Ui.label("当前资产", "side-group"), title, version, badges,
                 new FlowPane(4, 4, graph, trace), new Separator());
 
         browser.setExpanded(true);
@@ -147,7 +159,10 @@ final class DependencyPanel implements SidePanelHandle {
                 title.setGraphic(Icon.kind(caption.kind()).node());
                 title.setTooltip(new Tooltip(caption.name()));
                 version.setText(EvidenceViews.kind(caption.kind()) + " · V" + caption.number()
-                        + (caption.current() ? " · 当前版本" : " · 历史版本") + (caption.active() ? "" : " · 停用"));
+                        + (caption.current() ? " · 当前版本" : ""));
+                version.setTooltip(new Tooltip(version.getText()));
+                historical.setVisible(!caption.current());
+                disabled.setVisible(!caption.active());
                 current.setVisible(true);
             }
             updateRecent(history.stream().map(labels::get).filter(Objects::nonNull).map(Row::of).toList());
@@ -179,8 +194,8 @@ final class DependencyPanel implements SidePanelHandle {
             results.getChildren().clear();
             if (!matching) {
                 groups.clear();
-                types.getChildren().clear();
-                browser.getChildren().remove(types);
+                project.getChildren().clear();
+                browser.getChildren().remove(project);
             }
         }
         for (var asset : data) {
@@ -198,8 +213,8 @@ final class DependencyPanel implements SidePanelHandle {
             }
         }
         if (!matching && !groups.isEmpty()) {
-            types.getChildren().setAll(groups.values());
-            if (!browser.getChildren().contains(types)) browser.getChildren().add(types);
+            project.getChildren().setAll(groups.values());
+            if (!browser.getChildren().contains(project)) browser.getChildren().add(project);
         } else if (matching && reset && !results.getChildren().isEmpty()) {
             tree.getSelectionModel().selectFirst();
             tree.scrollTo(0);
@@ -238,10 +253,14 @@ final class DependencyPanel implements SidePanelHandle {
             setGraphic(null);
             setTooltip(null);
             if (empty || row == null) return;
+            int depth = tree.getTreeItemLevel(getTreeItem()) - 1;
             if (row.ref() == null) {
                 var label = Ui.label(row.title(), "tree-group");
                 label.setGraphic(row.icon().node(14));
+                label.setMinWidth(0);
+                label.maxWidthProperty().bind(tree.widthProperty().subtract(36 + 12 * depth));
                 setGraphic(label);
+                setTooltip(new Tooltip(row.title()));
                 return;
             }
             var name = Ui.label(row.title(), "tree-asset");
@@ -250,7 +269,7 @@ final class DependencyPanel implements SidePanelHandle {
             HBox.setHgrow(name, Priority.ALWAYS);
             var number = Ui.label(row.version(), "muted");
             number.setMinWidth(Region.USE_PREF_SIZE);
-            var trace = Ui.icon(Icon.STACK, "查看上下游 · " + row.title() + " " + row.version(), () -> open(row.ref(), false));
+            var trace = Ui.icon(Icon.STACK, "依赖追溯 · " + row.title() + " " + row.version(), () -> open(row.ref(), false));
             trace.setOnMouseClicked(e -> e.consume());
             var icon = row.icon().node(14);
             if (getTreeItem().getParent() != recent) {
@@ -258,10 +277,9 @@ final class DependencyPanel implements SidePanelHandle {
                 icon.managedProperty().bind(icon.visibleProperty());
             }
             var box = Ui.row(3, icon, name, number, trace);
-            int depth = tree.getTreeItemLevel(getTreeItem()) - 1;
             box.prefWidthProperty().bind(tree.widthProperty().subtract(36 + 12 * depth));
             setGraphic(box);
-            setTooltip(new Tooltip(row.title() + "  " + row.version() + "\n点击查看依赖图 · 资产 " + row.ref().asset().value()));
+            setTooltip(new Tooltip(row.title() + "  " + row.version() + "\n查看依赖图"));
         }
     }
 
@@ -269,6 +287,7 @@ final class DependencyPanel implements SidePanelHandle {
     @Override public void deactivate() { search.cancelSubmit(); }
     @Override public void close() {
         closed = true;
+        project.valueProperty().unbind();
         summaries.invalidate();
         captions.invalidate();
         search.close();

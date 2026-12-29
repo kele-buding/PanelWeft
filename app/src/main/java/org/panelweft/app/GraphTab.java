@@ -80,7 +80,7 @@ final class GraphTab extends EvidenceTab {
         });
         more.setOnAction(e -> increase());
         more.setVisible(false);
-        var menu = Ui.describe(new MenuButton("", Icon.MORE.node(), home, more, dots), "更多图谱操作");
+        var menu = Ui.describe(new MenuButton("", Icon.MORE.node(), home, more, dots), "更多依赖图操作");
         menu.setOnShowing(e -> dots.setSelected(host.panes().dots()));
         menu.getStyleClass().add("graph-menu");
         clear.getStyleClass().add("soft");
@@ -293,7 +293,8 @@ final class GraphTab extends EvidenceTab {
         labels.clear();
         view.nodes().forEach((ref, data) -> labels.put(ref, data.caption()));
         if (!view.nodes().containsKey(selected)) selected = exact;
-        host.title(this, name(exact) + " · 图谱");
+        var center = labels.get(exact);
+        host.title(this, center.name() + " V" + center.number() + " · 依赖图");
         count.setText(scene.nodes().size() + " 个版本    " + scene.edges().size() + " 处引用");
         more.setVisible(view.truncated() && limit < 1000);
         if (issue != null) {

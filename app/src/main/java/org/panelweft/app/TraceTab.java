@@ -2,14 +2,21 @@ package org.panelweft.app;
 
 import java.util.*;
 import javafx.application.Platform;
+import javafx.collections.FXCollections;
+import javafx.collections.ObservableList;
+import javafx.collections.transformation.FilteredList;
 import javafx.geometry.Orientation;
+import javafx.geometry.Pos;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
 
 final class TraceTab extends EvidenceTab {
-    private final TableView<Trace> paths = new TableView<>();
+    private final ObservableList<Trace> loaded = FXCollections.observableArrayList();
+    private final FilteredList<Trace> visible = new FilteredList<>(loaded);
+    private final TableView<Trace> paths = new TableView<>(visible);
+    private final ComboBox<TraceScope> scope = new ComboBox<>();
     private final ListView<Edge> steps = new ListView<>();
     private final Label facts = text("", "muted");
     private final Label version = text("", "badge");
@@ -17,21 +24,23 @@ final class TraceTab extends EvidenceTab {
     private final Label selected = text("路径详情", "tool-title");
     private final Button more = flat("加载更多", Icon.MORE, () -> read(false));
     private final Button correct = flat("更正误记…", Icon.EDIT, this::correct);
-    private final Button locate = flat("查看依赖", Icon.LOCATE, this::locate);
+    private final Button locate = flat("依赖追溯", Icon.STACK, this::locate);
+    private final Label message = text("选择一个资产查看依赖关系", "muted");
+    private final Button retry = Ui.button("重试", Icon.REFRESH, this::refresh);
+    private final VBox detailPane = new VBox();
     private final SplitPane split = new SplitPane();
     private final HBox tools = line();
     private Direction direction = Direction.INPUTS;
     private final EvidenceRead details = new EvidenceRead(session, runtime::session, Platform::runLater);
     private final EvidencePages<Trace> pages = new EvidencePages<>(this, more::setDisable);
-    private String detailStatus = "";
-    private String pathStatus = "";
+    private double divider = .64;
     private Detail detail;
     private CorrectionPane editor;
 
     TraceTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
         heading.setMinWidth(0);
-        var graph = flat("依赖图", Icon.GRAPH, () -> host.graph(exact, null));
+        var graph = flat("查看依赖图", Icon.GRAPH, () -> host.graph(exact, null));
         var impact = flat("影响记录", Icon.HISTORY, () -> open(View.IMPACT, exact));
         var edit = flat("打开资产", Icon.FILE, () ->
                 open(detail != null && detail.kind() == Kind.PAGE ? View.PAGE : View.EDIT, exact));
@@ -43,24 +52,49 @@ final class TraceTab extends EvidenceTab {
 
         var upstream = Ui.describe(new ToggleButton("上游来源", Icon.UP.node()), "上游来源");
         var downstream = Ui.describe(new ToggleButton("下游使用", Icon.DOWN.node()), "下游使用");
+        upstream.setId("trace-upstream");
+        downstream.setId("trace-downstream");
         compact(450, upstream, downstream);
         var directions = new ToggleGroup();
         directions.getToggles().addAll(upstream, downstream);
         directions.selectToggle(upstream);
         directions.selectedToggleProperty().addListener((p, previous, next) -> {
-            if (next == null) directions.selectToggle(previous);
-            else {
-                direction = next == upstream ? Direction.INPUTS : Direction.USERS;
-                read(true);
+            if (next == null) {
+                directions.selectToggle(previous);
+                return;
             }
+            var requested = next == upstream ? Direction.INPUTS : Direction.USERS;
+            if (requested == direction) return;
+            direction = requested;
+            if (detail != null) read(true);
         });
         var switcher = new HBox(upstream, downstream);
         switcher.getStyleClass().add("evidence-directions");
+        scope.setId("trace-scope");
+        scope.setAccessibleText("按关系层级筛选已加载的路径");
+        scope.setPrefWidth(103);
+        scope.getItems().setAll(TraceScope.values());
+        scope.getSelectionModel().selectFirst();
+        scope.setOnAction(e -> {
+            if (scope.getValue() == null) return;
+            visible.setPredicate(scope.getValue()::matches);
+            if (!scope.isDisabled()) display();
+        });
         tools.getStyleClass().add("toolbar");
-        tools.getChildren().addAll(switcher, count, Ui.spacer(), more, correct, Ui.icon(Icon.REFRESH, "刷新追溯", this::refresh));
+        tools.getChildren().addAll(switcher, scope, count, Ui.spacer(), more, correct,
+                Ui.icon(Icon.REFRESH, "刷新依赖追溯", this::refresh));
         tools.managedProperty().bind(tools.visibleProperty());
         root.setTop(new VBox(identity, tools));
 
+        message.setId("trace-message");
+        message.setWrapText(true);
+        retry.setId("trace-retry");
+        retry.setVisible(false);
+        retry.managedProperty().bind(retry.visibleProperty());
+        var empty = new VBox(8, message, retry);
+        empty.setAlignment(Pos.CENTER);
+        paths.setPlaceholder(empty);
+        paths.setId("trace-paths");
         paths.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
         paths.getStyleClass().add("evidence-table");
         var targetColumn = column("来源资产", 240, 104, (Trace row) -> asset(endpoint(row)), row -> name(endpoint(row)));
@@ -92,6 +126,7 @@ final class TraceTab extends EvidenceTab {
         paths.setOnKeyPressed(e -> { if (e.getCode() == javafx.scene.input.KeyCode.ENTER) locate(); });
 
         var bar = line(selected, Ui.spacer(), locate);
+        locate.setId("trace-open");
         bar.getStyleClass().add("evidence-detail-bar");
         steps.setPlaceholder(text("选择一条关系查看引用位置", "muted"));
         steps.getStyleClass().add("evidence-paths");
@@ -118,14 +153,14 @@ final class TraceTab extends EvidenceTab {
                         + (edge.link().note() == null ? "" : "\n" + edge.link().note())));
             }
         });
-        var detailPane = new VBox(bar, steps);
+        detailPane.setId("trace-detail");
+        detailPane.getChildren().addAll(bar, steps);
         VBox.setVgrow(steps, Priority.ALWAYS);
         detailPane.setMinHeight(96);
         paths.setMinHeight(100);
         split.setOrientation(Orientation.VERTICAL);
         split.getStyleClass().add("evidence-split");
-        split.getItems().addAll(paths, detailPane);
-        split.setDividerPositions(.64);
+        split.getItems().add(paths);
         root.setCenter(split);
         show(null);
     }
@@ -169,8 +204,13 @@ final class TraceTab extends EvidenceTab {
         if (editor != null) return;
         correct.setDisable(true);
         detail = null;
-        detailStatus = "正在读取资产…";
-        read(true);
+        pages.clear();
+        clearPaths();
+        if (exact == null) {
+            notice("选择一个资产查看依赖关系", false);
+            return;
+        }
+        notice("正在读取资产…", false);
         details.start(query -> runtime.queries().detail(query, exact), result -> {
             detail = result;
             var info = result.info();
@@ -183,55 +223,83 @@ final class TraceTab extends EvidenceTab {
                     + "  /  更正 " + result.corrections().size() + " 次");
             facts.setTooltip(new Tooltip("引用修订 " + result.linkRevision()));
             correct.setDisable(result.kind() == Kind.PAGE || result.generation() != null);
-            detailStatus = "";
-            status();
-        }, code -> {
-            detailStatus = "资产详情读取失败。" + Feedback.describe(code);
-            facts.setText(detailStatus);
-            status();
-        });
+            read(true);
+        }, this::failed);
     }
 
-    private void status() {
-        if (!deliveryBusy()) status.setText(detailStatus.isEmpty() ? pathStatus : detailStatus);
+    private void hidePath() {
+        if (split.getItems().contains(detailPane)) {
+            divider = split.getDividerPositions()[0];
+            split.getItems().remove(detailPane);
+        }
+        show(null);
+        paths.getSelectionModel().clearSelection();
+    }
+
+    private void clearPaths() {
+        hidePath();
+        loaded.clear();
+        labels.clear();
+        scope.setDisable(true);
+        count.setText("");
+    }
+
+    private void notice(String value, boolean error) {
+        message.setText(value);
+        ActivityBar.mark(message, "issue-danger", error);
+        retry.setVisible(error);
+        if (!deliveryBusy()) status.setText(value);
+    }
+
+    private void failed(Code code) {
+        if (detail != null) {
+            String action = pages.stale() ? "重新加载路径" : "重试路径";
+            more.setText(action);
+            Ui.describe(more, action);
+        } else {
+            facts.setText("");
+            facts.setTooltip(null);
+        }
+        notice(TraceScope.failure(code), true);
     }
 
     private void read(boolean reset) {
         reset |= pages.stale();
-        if (reset) {
-            show(null);
-            count.setText("");
-            paths.getItems().clear();
-            paths.setPlaceholder(text("正在追溯…", "muted"));
-        }
-        pathStatus = "正在追溯…";
-        status();
+        if (reset) clearPaths();
+        scope.setDisable(true);
+        notice("正在查询依赖关系…", false);
         pages.read(reset, window -> runtime.dependencies().trace(window, exact, direction), EvidenceTab::references,
                 (batch, names) -> {
                     labels.putAll(names);
                     more.setText("加载更多");
-                    paths.setPlaceholder(text("无已知引用", "muted"));
-                    paths.getItems().addAll(batch.items());
-                    var focus = location().position() != null ? location().position().name() : location().linkPosition();
-                    var selection = paths.getSelectionModel();
-                    if (selection.isEmpty()) {
-                        paths.getItems().stream().filter(t -> t.path().stream().anyMatch(e ->
-                                e.link().position().equals(focus))).findFirst().ifPresentOrElse(selection::select, selection::selectFirst);
-                    }
-                    locate.setDisable(selection.isEmpty());
-                    count.setText((pages.more() ? "已加载 " : "") + paths.getItems().size() + " 条路径");
-                    var all = paths.getItems();
-                    long direct = all.stream().filter(t -> t.path().size() == 1).count();
-                    long broken = all.stream().filter(Trace::broken).count();
-                    pathStatus = "直接 " + direct + " 条    /    间接 " + (all.size() - direct) + " 条"
-                            + (broken == 0 ? "" : "    /    不可读 " + broken + " 条");
-                    status();
-                }, code -> {
-                    more.setText(pages.stale() ? "重新加载路径" : "重试路径");
-                    pathStatus = "追溯读取失败。" + Feedback.describe(code);
-                    paths.setPlaceholder(text(pathStatus, "issue-danger"));
-                    status();
-                });
+                    Ui.describe(more, more.getText());
+                    loaded.addAll(batch.items());
+                    scope.setDisable(false);
+                    display();
+                }, this::failed);
+    }
+
+    private void display() {
+        count.setText((pages.more() ? "已加载 " : "") + visible.size() + " 条路径");
+        if (visible.isEmpty()) {
+            hidePath();
+            notice(scope.getValue().empty(direction, pages.more()), false);
+            return;
+        }
+        if (!split.getItems().contains(detailPane)) {
+            split.getItems().add(detailPane);
+            split.setDividerPositions(divider);
+        }
+        var selection = paths.getSelectionModel();
+        if (selection.isEmpty()) {
+            var focus = location().position() != null ? location().position().name() : location().linkPosition();
+            visible.stream().filter(t -> t.path().stream().anyMatch(e -> e.link().position().equals(focus)))
+                    .findFirst().ifPresentOrElse(selection::select, selection::selectFirst);
+        }
+        long direct = visible.stream().filter(TraceScope.DIRECT::matches).count();
+        long broken = visible.stream().filter(Trace::broken).count();
+        if (!deliveryBusy()) status.setText("直接 " + direct + " 条    /    间接 " + (visible.size() - direct) + " 条"
+                + (broken == 0 ? "" : "    /    不可读 " + broken + " 条"));
     }
 
     @Override public void close() {

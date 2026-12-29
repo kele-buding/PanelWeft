@@ -13,6 +13,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javafx.application.Platform;
+import javafx.beans.property.ReadOnlyStringProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.value.ChangeListener;
 import javafx.scene.Node;
@@ -178,6 +179,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     Desktop desktop() { return desktop; }
+    ReadOnlyStringProperty projectNameProperty() { return project.textProperty(); }
     TabPane tabs() { return tabs; }
     ThemeManager themes() { return themes; }
     ThumbnailService thumbnails() { return thumbnails; }
@@ -221,7 +223,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         search.setDisable(!projectOpen);
         left.setDisable(panels == null || !panels.available());
         project.setDisable(!projectOpen);
-        mode.setText(graph == null ? "" : "只读图谱");
+        mode.setText(graph == null ? "" : "只读依赖图");
     }
 
     private void toggleLeft() { panes.left(!panes.leftShown()); }
@@ -359,12 +361,12 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         if (!active.equals(previousSession)) {
             route++;
             releaseSession();
+            project.setText("");
             thumbnails.clear();
             active.ifPresent(scope -> invalidations = runtime.events().subscribe(active,
                     Set.of(org.panelweft.api.Topic.ISSUES_CHANGED), e -> thumbnails.invalidateCache()));
             previousSession = active;
         }
-        project.setText("");
         for (var tab : List.copyOf(tabs.getTabs())) {
             var owner = page(tab).location().session();
             if (owner != null && active.filter(owner::equals).isEmpty()) remove(tab);
@@ -460,7 +462,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             var open = command("打开项目…", Icon.FOLDER, desktop::open);
             open.setAccelerator(KeyCombination.keyCombination("Shortcut+O"));
             file.getItems().addAll(command("欢迎窗口", Icon.PROJECT, desktop::welcome), create, open,
-                    command("打开示例项目…", Icon.BOOK, desktop::sample), new SeparatorMenuItem());
+                    command("体验示例项目…", Icon.BOOK, desktop::sample), new SeparatorMenuItem());
         }
         file.getItems().addAll(command("授权输出目录…", Icon.FOLDER, this::authorizeOutput),
                 new SeparatorMenuItem(), closeTab);
@@ -700,7 +702,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 evidence.deliveryBusyProperty().addListener((p, before, next) -> updateDirty());
             }
             var graphic = new javafx.scene.layout.StackPane((graph ? Icon.GRAPH
-                    : target.view() == View.TRACE ? Icon.HISTORY : icon(target.view())).node(), dot);
+                    : target.view() == View.TRACE ? Icon.STACK : icon(target.view())).node(), dot);
             javafx.scene.layout.StackPane.setAlignment(dot, javafx.geometry.Pos.TOP_RIGHT);
             tab.setGraphic(graphic);
             tab.setTooltip(new javafx.scene.control.Tooltip(title));
@@ -720,7 +722,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
 
     private void activate(WorkspaceTab tab, Location target) {
         tab.activate(target);
-        context.setText(tab instanceof GraphTab ? " /  资产依赖图" : switch (target.view()) {
+        context.setText(tab instanceof GraphTab ? " /  依赖图" : switch (target.view()) {
             case TRACE -> " /  依赖追溯";
             case IMPACT -> " /  变更清单";
             default -> "";

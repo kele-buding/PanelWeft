@@ -47,6 +47,7 @@
 .footer .menu-button > .label { -fx-padding: 0 4; }
 .footer .label { -fx-text-fill: -pw-muted; -fx-font-size: 12px; }
 .explorer { -fx-padding: 2 8 6; }
+.explorer .badge { -fx-background-color: -pw-paper; -fx-border-color: -pw-line; -fx-border-radius: 4; }
 .explorer .tool-title { -fx-padding: 0 0 0 6; }
 .explorer .tree-view { -fx-background-color: transparent; }
 .explorer .tree-cell { -fx-indent: 12; -fx-padding: 4 0; -fx-background-radius: 4; -fx-cell-size: 31; }

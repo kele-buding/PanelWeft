@@ -16,8 +16,8 @@ final class ResourcesTree implements SidePanelHandle {
     private final ProjectRuntime runtime;
     private final FxWorkbench host;
     private final Session session;
-    private final TreeItem<Row> project = new TreeItem<>(new Row("项目", Icon.FOLDER, null));
-    private final TreeView<Row> tree = new TreeView<>(project);
+    private final TreeItem<Row> project;
+    private final TreeView<Row> tree;
     private final Button category = Ui.button("", Icon.CLOSE, () -> showCategory(null));
     private final Button locate = Ui.icon(Icon.LOCATE, "定位当前资产", this::reveal);
     private final ContextMenu options = new ContextMenu();
@@ -38,6 +38,8 @@ final class ResourcesTree implements SidePanelHandle {
         this.runtime = runtime;
         this.host = host;
         this.session = session;
+        project = AssetSearch.projectRoot(host.projectNameProperty(), name -> new Row(name, Icon.FOLDER, null));
+        tree = new TreeView<>(project);
         lookup = new EvidenceRead(session, runtime::session, Platform::runLater);
         search = new AssetSearch(runtime, session, tree, "asset", this::render, this::cancelLocate);
         root.getStyleClass().addAll("tool-panel", "explorer");
@@ -45,12 +47,6 @@ final class ResourcesTree implements SidePanelHandle {
         search.field.textProperty().addListener((p, old, value) -> cancelLocate());
         search.field.setOnAction(e -> search.submit(this::focusResult));
         search.onDown(this::focusResult);
-        project.setExpanded(true);
-        runtime.current().thenAcceptAsync(result -> {
-            if (!closed && result.status() == Status.OK && session.equals(runtime.session().orElse(null))) {
-                result.value().ifPresent(ctx -> project.setValue(new Row(ctx.project().name(), Icon.FOLDER, null)));
-            }
-        }, Platform::runLater);
         tree.setAccessibleText("项目资产");
         tree.setCellFactory(v -> new ResourceCell());
         tree.setOnKeyPressed(e -> {
@@ -233,7 +229,7 @@ final class ResourcesTree implements SidePanelHandle {
         var menu = new ContextMenu(item("打开资产", Icon.FILE, () -> open(asset)), new SeparatorMenuItem(),
                 item("查看依赖图", Icon.GRAPH, () -> host.openGraph(EvidenceViews.at(View.TRACE, session, exact))
                         .thenAccept(this::opened)),
-                item("查看上下游", Icon.STACK, () -> navigate(View.TRACE, exact)),
+                item("依赖追溯", Icon.STACK, () -> navigate(View.TRACE, exact)),
                 item("查看版本历史", Icon.HISTORY, () -> navigate(View.HISTORY, exact)),
                 item("查看相关变更", Icon.REVIEW, () -> navigate(View.IMPACT, exact)));
         if (host.registered(View.LIBRARY)) {
@@ -289,8 +285,7 @@ final class ResourcesTree implements SidePanelHandle {
             var version = Ui.label("V" + asset.currentVersionNumber(), "muted");
             version.setMinWidth(Region.USE_PREF_SIZE);
             box.getChildren().add(version);
-            setTooltip(new Tooltip(row.title() + "  V" + asset.currentVersionNumber() + "  " + state
-                    + "\n资产 " + asset.id().value()));
+            setTooltip(new Tooltip(row.title() + "  V" + asset.currentVersionNumber() + "  " + state));
             setContextMenu(menu(asset));
         }
     }
@@ -304,6 +299,7 @@ final class ResourcesTree implements SidePanelHandle {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        project.valueProperty().unbind();
         deactivate();
         search.close();
     }

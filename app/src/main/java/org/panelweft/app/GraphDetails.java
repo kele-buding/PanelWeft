@@ -64,7 +64,7 @@ final class GraphDetails extends ScrollPane {
             if (e.getCode() == javafx.scene.input.KeyCode.ENTER) locate(neighbors.getSelectionModel().getSelectedItem());
         });
         var inspect = Ui.icon(Icon.FILE, "查看资产", this::asset);
-        var trace = Ui.icon(Icon.STACK, "查看依赖", () -> owner.open(View.TRACE, owner.selected));
+        var trace = Ui.icon(Icon.STACK, "依赖追溯", () -> owner.open(View.TRACE, owner.selected));
         var review = Ui.icon(Icon.CLOCK, "查看影响", () -> owner.open(View.IMPACT, owner.selected));
         var browse = Ui.icon(Icon.HISTORY, "查看历史", this::browse);
         var actions = Ui.row(12, inspect, browse, trace, review);

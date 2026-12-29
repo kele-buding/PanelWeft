@@ -185,7 +185,7 @@ final class OverviewTab implements WorkspaceTab {
             when.setMinWidth(Region.USE_PREF_SIZE);
             when.visibleProperty().bind(list.widthProperty().greaterThan(335));
             when.managedProperty().bind(when.visibleProperty());
-            var graph = Ui.icon(Icon.GRAPH, "查看「" + asset.name() + "」的依赖图", () -> host.graph(asset.ref(), null));
+            var graph = Ui.icon(Icon.GRAPH, "查看依赖图 · " + asset.name() + " V" + asset.number(), () -> host.graph(asset.ref(), null));
             HBox.setHgrow(entry, Priority.ALWAYS);
             list.getChildren().add(Ui.row(6, entry, when, graph));
         }
@@ -228,10 +228,10 @@ final class OverviewTab implements WorkspaceTab {
         var tips = new VBox(10, title, subtitle);
         tips.getStyleClass().add("overview-empty");
         tips.setMaxWidth(560);
-        var create = Ui.button("打开示例项目", Icon.BOOK, host::openSample);
+        var create = Ui.button("体验示例项目", Icon.BOOK, host::openSample);
         create.setId("overview-sample");
         create.getStyleClass().add("primary");
-        var example = Ui.label("打开《潮汐邮局》的独立副本，探索角色、分镜和页面之间的引用。", "muted");
+        var example = Ui.label("通过《潮汐邮局》了解资产依赖与版本管理", "muted");
         example.setWrapText(true);
         tips.getChildren().addAll(unavailable(Icon.FILE, "导入小说原文"),
                 unavailable(Icon.CHARACTER, "创建角色、场景或道具"),

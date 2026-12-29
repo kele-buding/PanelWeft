@@ -27,7 +27,7 @@ final class ImpactTab extends EvidenceTab {
     private final Button nextPath = flat("更多路径", Icon.MORE, () -> loadPaths(false));
     private final Button submit = Ui.button("确认本项", Icon.CHECK, this::decide);
     private final Button recheck = flat("重新核实", Icon.REFRESH, this::recheck);
-    private final Button trace = flat("查看依赖", Icon.LOCATE, () -> open(View.TRACE, selected().output()));
+    private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, selected().output()));
     private final Button source = flat("引用版本", Icon.FILE, () -> open(View.TRACE, selected().actual()));
     private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
     private final HBox controls = line(trace, source, highlight, nextPath, recheck);

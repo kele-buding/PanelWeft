@@ -20,7 +20,7 @@ final class HistoryTab extends VersionTab {
     private final Button more = flat("加载更多", Icon.MORE, this::more);
     private final Button switchTo = flat("切为当前", Icon.CHECK, () -> pointer(false));
     private final Button restore = flat("恢复另存", Icon.UNDO, () -> pointer(true));
-    private final Button trace = flat("查看引用", Icon.GRAPH, () -> open(View.TRACE, this.selected));
+    private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, this.selected));
     private final Button compare = flat("对照", Icon.LEFT, this::compare);
     private final ComboBox<VersionInfo> left = picker("左侧版本");
     private final ComboBox<VersionInfo> right = picker("右侧版本");
