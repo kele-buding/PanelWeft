@@ -73,8 +73,10 @@ public final class ResponseLandingService {
                         return beginStore(session, context, images.getFirst());
                     }
                     if (context.candidate().state() == CandidateRecord.State.DOWNLOADING
-                            || context.candidate().state() == CandidateRecord.State.TEMP_READY) {
-                        return recover(session, taskId, attemptNo);
+                            || context.candidate().state() == CandidateRecord.State.TEMP_READY
+                            || context.candidate().state() == CandidateRecord.State.PREPARING) {
+                        return completed(CandidateResults.failed(Code.RESOURCE_BUSY,
+                                "候选正在保存或准备，原执行未确认停止前不能重复进入"));
                     }
                     if (context.candidate().state() == CandidateRecord.State.RETAIN_PENDING) {
                         return completed(CandidateResults.ok(context.candidate()));
@@ -119,9 +121,27 @@ public final class ResponseLandingService {
         if (task == null) {
             return CandidateResults.failed(Code.INVALID_ARGUMENT, "任务不存在");
         }
+        if (task.currentAttemptNo() != attemptNo) {
+            return CandidateResults.failed(Code.STATE_CONFLICT,
+                    "响应不属于当前任务尝试");
+        }
         AttemptRecord attempt = repository.findAttempt(session, taskId, attemptNo);
         if (attempt == null) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "任务尝试记录缺失");
+        }
+        if (attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED) {
+            return CandidateResults.failed(Code.STATE_CONFLICT,
+                    "任务尝试没有成功的远端结果");
+        }
+        if (attempt.phase() != AttemptRecord.Phase.RESPONSE_RECEIVED
+                && attempt.phase() != AttemptRecord.Phase.DELIVERING
+                && attempt.phase() != AttemptRecord.Phase.CLOSED) {
+            return CandidateResults.failed(Code.STATE_CONFLICT,
+                    "任务尝试尚未进入响应阶段");
+        }
+        if (!repository.hasSuccessfulResponseEvidence(session, taskId, attemptNo)) {
+            return CandidateResults.failed(Code.STATE_CONFLICT,
+                    "任务尝试缺少已确认发送意图或成功调用证据");
         }
         CandidateRecord candidate = repository.findCandidate(session, taskId, attemptNo, 1);
         if (candidate == null) {
@@ -139,6 +159,11 @@ public final class ResponseLandingService {
                     "候选缺少受限暂存位置"));
         }
         return transactions.write(session, () -> {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            context.task().taskId(), context.attempt().attemptNo())) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "任务尝试或成功调用证据已变化，不能接收响应");
+                    }
                     if (!repository.beginCandidateDownload(session,
                             context.candidate().candidateId())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
@@ -195,6 +220,11 @@ public final class ResponseLandingService {
                     }
                     StagedResponse file = staged.value();
                     return transactions.write(session, () -> {
+                                if (!repository.hasSuccessfulResponseEvidence(session,
+                                        candidate.taskId(), candidate.attemptNo())) {
+                                    return CandidateResults.failed(Code.STATE_CONFLICT,
+                                            "任务尝试或成功调用证据已变化");
+                                }
                                 if (!repository.recordCandidateBytes(session,
                                         candidate.candidateId(), file.tempRef(), file.sha256(),
                                         file.byteSize())) {
@@ -250,6 +280,11 @@ public final class ResponseLandingService {
     private CompletionStage<Result<Unit>> markTempReady(Session session, CandidateRecord candidate,
                                                          StagedResponse staged) {
         return transactions.write(session, () -> {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            candidate.taskId(), candidate.attemptNo())) {
+                        return CandidateResults.<Unit>failed(Code.STATE_CONFLICT,
+                                "任务尝试或成功调用证据已变化");
+                    }
                     if (!repository.markCandidateTempReady(session, candidate.candidateId(),
                             staged.tempRef(), staged.sha256(), staged.byteSize(),
                             "生成响应已完整保存")) {
@@ -274,6 +309,11 @@ public final class ResponseLandingService {
                         verified.problem().message());
             }
             return transactions.write(session, () -> {
+                        if (!repository.hasSuccessfulResponseEvidence(session,
+                                candidate.taskId(), candidate.attemptNo())) {
+                            return CandidateResults.failed(Code.STATE_CONFLICT,
+                                    "任务尝试或成功调用证据已变化");
+                        }
                         if (!repository.markCandidatePreparing(session,
                                 candidate.candidateId())) {
                             return CandidateResults.failed(Code.STATE_CONFLICT,
@@ -339,6 +379,11 @@ public final class ResponseLandingService {
                 ? "预检格式与暂存扩展名不一致，等待确认后登记"
                 : "候选已准备，待登记";
         return transactions.write(session, () -> {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            candidate.taskId(), candidate.attemptNo())) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "任务尝试或成功调用证据已变化");
+                    }
                     if (!repository.markCandidatePrepared(session, candidate.candidateId(),
                             prepared.preparation(), image.id(), image.format(), image.width(),
                             image.height(), image.access(), message)) {
@@ -379,6 +424,11 @@ public final class ResponseLandingService {
                 + failure.problem().message();
         Instant now = clock.instant();
         return transactions.write(session, () -> {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            candidate.taskId(), candidate.attemptNo())) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "任务尝试或成功调用证据已变化");
+                    }
                     if (!repository.markCandidatePrepareFailed(session, candidate.candidateId(),
                             unreadable, code.name(), message)) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
@@ -413,6 +463,11 @@ public final class ResponseLandingService {
             Session session, CandidateRecord candidate, Code code, String reason) {
         Instant now = clock.instant();
         return transactions.write(session, () -> {
+                    if (!repository.hasSuccessfulResponseEvidence(session,
+                            candidate.taskId(), candidate.attemptNo())) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "任务尝试或成功调用证据已变化");
+                    }
                     if (!repository.markCandidateUnreadable(session, candidate.candidateId(),
                             code.name(), reason)) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
