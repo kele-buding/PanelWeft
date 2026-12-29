@@ -223,9 +223,15 @@ public final class WorkbenchProbe {
         switchTo("library");
         asset("林遥");
         change(() -> key(tree("asset"), KeyCode.ENTER));
+        until(() -> active(sample) instanceof org.panelweft.editor.ui.EditTab edit && edit.ready()
+                && current.equals(edit.baseRef()) && !edit.isReadOnly());
+        var edit = fx(this::selectedTab);
+        change(() -> openMenu(cell(tree("asset"), 2), "查看版本历史"));
         until(() -> active(sample) instanceof HistoryTab h && current.equals(h.resumeAt().exact())
                 && h.status.getText().contains("只读"));
         var history = fx(this::selectedTab);
+        change(() -> javafx.event.Event.fireEvent(edit, new javafx.event.Event(Tab.TAB_CLOSE_REQUEST_EVENT)));
+        until(() -> !host.tabs().getTabs().contains(edit));
         asset("甲·远眺");
         switchTo("graph");
         current("V2", "当前");
@@ -476,6 +482,8 @@ public final class WorkbenchProbe {
             tree.getSelectionModel().select(2);
             key(tree, KeyCode.ENTER);
         });
+        until(() -> active(other) instanceof org.panelweft.editor.ui.EditTab edit && edit.ready() && !edit.isReadOnly());
+        change(() -> openMenu(cell((TreeView<?>) node(second, "#asset-tree"), 2), "查看版本历史"));
         until(() -> active(other) instanceof HistoryTab h && h.status.getText().contains("只读"));
         check(fx(() -> host != other.host() && selected(second, "library") && selected(stage, "graph")
                 && active(sample) == first && first.ready() && search("dependency").equals("乙 ·岸与桥")

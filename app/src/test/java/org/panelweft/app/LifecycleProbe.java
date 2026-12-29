@@ -407,6 +407,8 @@ public final class LifecycleProbe {
         // Only create the plan through Core. No candidate participant and no generation request.
         var story = new UpdateStory(runtime, null, new DemoProject(previous, old, frame, page, issue.id()));
         var plan = story.create();
+        ok(fx(() -> host.open(EvidenceViews.at(View.LIBRARY, previous, null))));
+        check(fx(() -> active(sample) instanceof org.panelweft.editor.ui.LibraryTab), "Missing A library");
         ok(fx(() -> host.open(EvidenceViews.plan(previous, plan, story.replace.id()))));
         ok(fx(() -> host.open(EvidenceViews.at(View.HISTORY, previous, old))));
         until(() -> stage.getScene().lookup("#history-versions") instanceof TableView<?> table
@@ -464,7 +466,7 @@ public final class LifecycleProbe {
         check(!data.toString().contains(previous.id().value().toString()), "persisted session");
         // Simulate a removed module, a nonexistent exact version and a malformed route alongside valid ones.
         data.setProperty("count", String.valueOf(n + 3));
-        data.setProperty(n + ".view", "LIBRARY");
+        data.setProperty(n + ".view", "GENERATE");
         data.setProperty((n + 1) + ".view", "HISTORY");
         data.setProperty((n + 1) + ".asset", old.asset().value().toString());
         data.setProperty((n + 1) + ".version", randomUUID().toString());
@@ -486,6 +488,8 @@ public final class LifecycleProbe {
         change(() -> {
             var h = sample.host();
             var tabs = h.tabs().getTabs().stream().map(t -> (WorkspaceTab) t.getUserData()).toList();
+            check(tabs.stream().filter(org.panelweft.editor.ui.LibraryTab.class::isInstance).count() == 1,
+                    "Restore one A library and reject unregistered generation");
             check(tabs.size() == n, "Unexpected restored tab count " + tabs.size() + " expected " + n);
             check(tabs.stream().map(WorkspaceTab::location).allMatch(l -> l.session() == null || fresh.equals(l.session())),
                     "stale session");

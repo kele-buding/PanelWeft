@@ -66,9 +66,10 @@ public final class LauncherRecoveryProbe {
             check(ok(writer.pending(Optional.empty())).size() == 1, "Reading acknowledged the result");
 
             var moved = Files.move(first.directory(), windows.root().resolve("moved"));
-            click(stage, ".creation-confirm");
+            click(stage, ".creation-open");
             until(() -> result("确认未完成") && !node(stage, ".creation-confirm").isDisabled());
-            check(ok(writer.pending(Optional.empty())).size() == 1 && Files.notExists(first.directory()),
+            check(ok(writer.pending(Optional.empty())).size() == 1 && Files.notExists(first.directory())
+                            && fx(() -> windows.desktop().windows().isEmpty() && !result("项目已创建")),
                     "Acknowledgement failure hid or replayed the write");
             var relocated = windows.root().resolve("新位置");
             Files.move(moved, relocated);
@@ -80,7 +81,11 @@ public final class LauncherRecoveryProbe {
                     "Missing receipt at the verified new location");
             click(stage, "#recovery-check");
             until(() -> count(".creation-confirm") == 1 && result("项目已创建"));
-            click(stage, ".creation-confirm");
+            click(stage, ".creation-open");
+            until(() -> windows.desktop().windows().size() == 1 && !stage.isShowing());
+            var delivered = fx(() -> windows.desktop().windows().getFirst());
+            check(delivered.id().equals(first.id()) && delivered.context().project().directory().equals(relocated)
+                    && close(windows.desktop(), delivered), "Opened the wrong project after confirmation");
             until(() -> !shown());
             check(ok(writer.pending(Optional.empty())).isEmpty(), "Confirmation did not remove the result");
             System.out.println("W06 checked one creation, retained failed delivery, relocated and retried the same operation");
@@ -102,23 +107,47 @@ public final class LauncherRecoveryProbe {
             Files.move(third.directory(), second.directory());
             click(stage, "#recovery-check");
             until(() -> result("仍未确定") && result("无法读取"));
-            check(fx(() -> count(".creation-confirm") == 0), "Unsafe acknowledgement offered");
+            check(fx(() -> count(".creation-confirm") == 0 && count(".creation-open") == 0
+                    && !message().contains("成功创建")), "Unsafe acknowledgement offered");
             check(ok(writer.pending(Optional.empty())).size() == 2 && Files.notExists(third.directory()),
                     "Created a replacement project or acknowledged uncertain results");
 
             Files.move(second.directory(), third.directory());
             Files.move(moved, second.directory());
             click(stage, "#recovery-check");
-            until(() -> count(".creation-confirm") == 2);
+            until(() -> count(".creation-confirm") == 2 && count(".creation-open") == 2
+                    && message().equals("已找到 2 个成功创建的项目"));
             windows.pair(stage, "recovery-results");
+            change(() -> {
+                var details = (ScrollPane) node(stage, "#launcher-recovery .scroll-pane");
+                check(details.getViewportBounds().getHeight() >= details.getContent().getLayoutBounds().getHeight() - 1,
+                        "Confirmation actions clipped at 865 × 592");
+            });
             click(stage, ".creation-confirm");
             until(() -> count(".creation-confirm") == 1);
             check(ok(writer.pending(Optional.empty())).size() == 1, "Dismissed the wrong number of results");
             click(stage, ".creation-confirm");
             until(() -> !shown());
-            check(ok(writer.pending(Optional.empty())).isEmpty() && ok(writer.recent()).size() == 3,
+            check(ok(writer.pending(Optional.empty())).isEmpty() && ok(writer.recent()).size() == 3
+                            && fx(() -> windows.desktop().windows().isEmpty()),
                     "Unexpected number of receipts or projects");
             System.out.println("W06 two original keys, unavailable read, unknown result, retry and separate delivery passed");
+
+            var blocked = Files.createDirectory(windows.root().resolve("已有文件"));
+            var keep = Files.writeString(blocked.resolve("保留"), "unchanged");
+            var refused = new CreateProject(new ProjectId(randomUUID()), new OperationId(randomUUID()), blocked, "手记", null);
+            check(writer.create(refused).toCompletableFuture().join().status() == Status.FAILED, "Expected failed creation");
+            change(windows.desktop()::welcome);
+            until(() -> shown() && message().contains("1 项"));
+            click(stage, "#recovery-check");
+            until(() -> message().contains("创建失败") && result("项目未创建"));
+            check(fx(() -> count(".creation-open") == 0 && count(".creation-confirm") == 1),
+                    "Offered opening for a failed creation");
+            click(stage, ".creation-confirm");
+            until(() -> !shown());
+            check(ok(writer.pending(Optional.empty())).isEmpty() && Files.readString(keep).equals("unchanged"),
+                    "Acknowledgement of a failed creation touched the folder");
+            System.out.println("W06 success-only confirm and open, move validation, explicit failure delivery passed");
         }
     }
 

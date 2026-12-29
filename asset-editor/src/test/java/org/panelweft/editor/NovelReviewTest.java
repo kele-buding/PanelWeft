@@ -24,6 +24,7 @@ import org.panelweft.editor.ui.EditTab;
 import org.panelweft.testing.InMemoryContractFixture;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
+import org.panelweft.ui.TabAction;
 import org.panelweft.ui.View;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -234,6 +235,45 @@ class NovelReviewTest {
     }
 
     @Test
+    void restoredNovelWaitsForPendingScanThenUsesTheOriginalReceipt() {
+        var editor = open();
+        editor.editBody(0, "午后");
+        ui.fireTimers();
+        replies.delivery = bindings -> List.of(bindings.getLast());
+        assertEquals(Status.UNKNOWN, finish(editor.save()).status());
+        var pending = new PendingOperation(replies.original.key(), books.writes.getFirst().submitted(),
+                first.asset(), null, null, null, null, null, Status.OK, Instant.now());
+        editor.close();
+        projects.heldPending = new java.util.concurrent.CompletableFuture<>();
+        var route = route(null, editor.draftId());
+        var restored = tab(route);
+        ui.drain();
+        assertTrue(restored.ownsPending(pending));
+        assertFalse(restored.ready());
+        assertTrue(restored.leaveBlocked());
+        assertTrue(restored.enabled().isEmpty());
+        assertEquals(Status.FAILED, finish(restored.execute(TabAction.SAVE)).status());
+        assertEquals(Leave.CANCEL, finish(restored.requestLeave()).value());
+        assertEquals(Status.FAILED, finish(restored.discardConfirmed()).status());
+        projects.heldPending.completeExceptionally(new IllegalStateException("读取失败"));
+        ui.drain();
+        assertFalse(restored.ready());
+        assertTrue(restored.ownsPending(pending));
+        projects.heldPending = null;
+        projects.pendingResult = EditorResults.ok(List.of(pending));
+        restored.activate(route);
+        ui.drain();
+        assertTrue(restored.ready());
+        assertFalse(restored.ownsPending(pending));
+        assertFalse(restored.dirty());
+        assertEquals(books.currentNovel(first), restored.baseRef());
+        assertEquals(List.of(pending.key()), replies.lookups);
+        assertEquals(1, books.writes.size());
+        assertEquals(1, projects.acknowledgements.size());
+        restored.close();
+    }
+
+    @Test
     void restoredBookStateAndCompletionWaitForUiQueue() {
         var editor = open();
         editor.editBody(0, "草稿正文");
@@ -292,6 +332,74 @@ class NovelReviewTest {
         assertTrue(books.writes.isEmpty());
         one.close();
         two.close();
+    }
+
+    @Test
+    void workbenchSaveWaitsForAcknowledgementAndPreservesLaterInput() {
+        var tab = tab(route(first, null));
+        ui.drain();
+        var editor = tab.novelController();
+        editor.editBody(0, "送出稿");
+        projects.heldAck = new java.util.concurrent.CompletableFuture<>();
+        var workbenchSave = tab.execute(TabAction.SAVE).toCompletableFuture();
+        ui.drain();
+        assertTrue(tab.leaveBlocked());
+        assertFalse(workbenchSave.isDone());
+        assertEquals(1, projects.acknowledgements.size());
+        editor.editBody(0, "新输入");
+        awaitBackground(() -> projects.heldAck.complete(EditorResults.ok(Unit.DONE)));
+        assertFalse(workbenchSave.isDone());
+        assertEquals(Status.OK, finish(workbenchSave).status());
+        assertTrue(tab.dirty());
+        assertFalse(tab.leaveBlocked());
+        assertEquals("新输入", editor.state().selectedChapter().body());
+        assertEquals(1, books.writes.size());
+        tab.close();
+    }
+
+    @Test
+    void failedDeliveryAfterWorkbenchSaveBlocksCloseWithoutResubmitting() {
+        var tab = tab(route(first, null));
+        ui.drain();
+        tab.novelController().editBody(0, "河边");
+        projects.ackResults.add(EditorResults.failed(Code.PERSISTENCE_ERROR));
+        assertEquals(Status.OK, finish(tab.execute(TabAction.SAVE)).status(), "确认交付失败不能改写已知保存结果");
+        assertTrue(tab.leaveBlocked());
+        assertTrue(tab.dirty());
+        assertTrue(tab.novelController().saves().hasPendingAck());
+        assertTrue(workbench.notifications.stream().anyMatch(text -> text.contains("结果确认失败")));
+        assertEquals(Leave.CANCEL, finish(tab.requestLeave()).value());
+        assertEquals(Status.OK, finish(tab.novelController().saves().retryAcknowledge()).status());
+        assertFalse(tab.leaveBlocked());
+        assertFalse(tab.dirty());
+        assertEquals(1, books.writes.size());
+        assertEquals(projects.acknowledgements.getFirst(), projects.acknowledgements.getLast());
+        tab.close();
+    }
+
+    @Test
+    void pointerChangeKeepsCleanBookPinnedAndLeavesUnsavedDraftUntouched() {
+        var clean = tab(route(first, null));
+        var dirty = tab(route(first, null));
+        ui.drain();
+        dirty.novelController().editBody(0, "输入仍在");
+        Ref second = books.advanceNovel(first, "新版", null, books.entriesOf(first));
+        fixture.events().publish(new Event(UUID.randomUUID(), session, Topic.CURRENT_CHANGED,
+                Instant.now(), null, second, null, null, null));
+        ui.drain();
+        assertTrue(clean.isReadOnly());
+        assertTrue(clean.displayTitle().contains("只读"));
+        assertEquals(first, clean.baseRef());
+        assertFalse(dirty.isReadOnly());
+        assertTrue(dirty.dirty());
+        assertEquals(first, dirty.baseRef());
+        assertTrue(dirty.novelController().state().baseChanged());
+        assertEquals("输入仍在", dirty.novelController().state().selectedChapter().body());
+        assertEquals(Status.OK, finish(dirty.keepDraft()).status());
+        assertTrue(dirty.dirty());
+        assertTrue(drafts.hasDraft(dirty.draftId()));
+        clean.close();
+        dirty.close();
     }
 
     @Test

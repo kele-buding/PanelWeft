@@ -67,6 +67,22 @@ class DependencyPresentationTest {
         assertFalse(ViewRegistry.sameTab(oldRoute, EvidenceViews.at(View.TRACE, session, next)));
     }
 
+    @Test void statusUsesTheEntireProductionPathIndependentlyOfInputEligibility() {
+        var prop = ref();
+        var frame = ref();
+        var page = ref();
+        var first = edge(frame, prop);
+        var last = edge(page, frame);
+        var archived = new Edge(page, last.link(), 1L, frame, 1L, false, Access.AVAILABLE);
+        var unchecked = new Edge(frame, first.link(), 1L, prop, 1L, true, Access.UNCHECKED);
+        assertEquals("仍在引用", TraceScope.status(new Trace(List.of(first), false)));
+        assertEquals("间接使用中", TraceScope.status(new Trace(List.of(first, last), false)));
+        assertEquals("历史引用", TraceScope.status(new Trace(List.of(archived, first), false)));
+        assertEquals("历史引用", TraceScope.status(new Trace(List.of(first, archived), false)));
+        assertEquals("待核实", TraceScope.status(new Trace(List.of(unchecked, last), false)));
+        assertEquals("不可读", TraceScope.status(new Trace(List.of(first, last), true)));
+    }
+
     private static Ref ref() {
         return new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
     }

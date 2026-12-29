@@ -130,9 +130,11 @@ public final class LauncherFinishProbe {
         check(close(desktop, next), "Close second");
         ready(2);
         for (var project : List.of(first, next)) {
-            var caption = project.context().project().directory().getFileName().toString();
+            var directory = project.context().project().directory();
+            var caption = (project == first ? directory.getParent() : directory).getFileName().toString();
             until(() -> row(project.id()).lookup(".recent-hint") instanceof Label hint && hint.isVisible()
-                    && hint.getText().equals(caption));
+                    && hint.getText().equals(caption) && !hint.getText().equals(project.context().project().name())
+                    && ((Label) row(project.id()).lookup(".recent-path")).getTooltip().getText().equals(directory.toString()));
         }
         windows.pair(launcher, "duplicates");
         size(launcher, 865, 592);
@@ -253,9 +255,13 @@ public final class LauncherFinishProbe {
         var result = fx(() -> desktop.open(first.id(), second.context().project().directory())).toCompletableFuture().join();
         check(result.problem().code() == Code.INVALID_ARGUMENT && fx(() -> desktop.windows().isEmpty()),
                 "Relocation accepted another project");
-        until(() -> row(first.id()) != null && ((Label) row(first.id()).lookup(".recent-problem")).getText().contains("另一个项目"));
+        until(() -> row(first.id()) != null && "所选文件夹属于另一个项目，请选择原项目文件夹。"
+                .equals(((Label) row(first.id()).lookup(".recent-problem")).getText()));
         check(fx(() -> ((Recent) row(first.id()).getItem()).directory().equals(old)), "Lost the old directory");
         windows.pair(launcher, "wrong-folder");
+        click(launcher, "#recent-refresh");
+        until(() -> row(first.id()) != null && Recent.MISSING.equals(
+                ((Label) row(first.id()).lookup(".recent-problem")).getText()));
         ok(fx(() -> desktop.open(first.id(), moved)));
         var current = fx(() -> desktop.windows().getFirst());
         check(current.id().equals(first.id()) && close(desktop, current), "Relocation failed");
@@ -280,8 +286,8 @@ public final class LauncherFinishProbe {
             check(child.isAlive() && Files.exists(flag), "Second process did not acquire lock");
             change(() -> ((Button) row(id).lookup(".recent-action")).fire());
             until(() -> !list().isDisabled() && row(id) != null
-                    && ((Button) row(id).lookup(".recent-action")).getText().equals("重试")
-                    && ((Label) row(id).lookup(".recent-problem")).getText().contains("占用"));
+                    && "重试".equals(((Button) row(id).lookup(".recent-action")).getText())
+                    && String.valueOf(((Label) row(id).lookup(".recent-problem")).getText()).contains("占用"));
             check(fx(() -> desktop.windows().isEmpty()), "Second writer created");
             windows.pair(launcher, "occupied");
         } finally {
@@ -344,12 +350,14 @@ public final class LauncherFinishProbe {
         Files.move(replacement, original);
         click(launcher, "#welcome-retry");
         until(() -> !list().isDisabled() && ((Label) node(launcher, "#welcome-notice")).getText().contains("另一个项目"));
-        check(fx(() -> desktop.windows().isEmpty() && list().getItems().size() == 2), "Retry changed identity");
+        check(fx(() -> desktop.windows().isEmpty() && list().getItems().size() == 2
+                && ((Button) node(launcher, "#welcome-retry")).getText().equals("重新选择…")),
+                "Retry changed identity or offered to retry the wrong directory");
         System.out.println("W05 first-open retry rejected a same-name replacement at the selected path");
     }
 
     private void dimensions() throws Exception {
-        for (int[] dim : new int[][]{{720, 480}, {865, 592}, {1024, 768}, {1440, 900}}) {
+        for (int[] dim : new int[][]{{720, 480}, {865, 592}, {1024, 768}, {1280, 800}, {1440, 900}}) {
             size(launcher, dim[0], dim[1]);
             Runnable validate = () -> {
                 for (var selector : List.of("#new-project", "#open-project", "#sample-project")) {
