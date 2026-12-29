@@ -53,11 +53,13 @@ import org.panelweft.api.VersionId;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.provider.RawImage;
 import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CallRecord;
 import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
 import org.panelweft.generation.store.RemoteImageRecord;
+import org.panelweft.generation.store.SendIntentRecord;
 import org.panelweft.generation.store.TaskInputRecord;
 import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
@@ -110,7 +112,7 @@ class ResponseLandingTest {
             assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, attempt.remoteOutcome());
             assertEquals(AttemptRecord.DeliveryState.READY, attempt.deliveryState());
             assertNull(attempt.finishedAt());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
 
             var duplicate = await(rig.service.land(rig.session, rig.taskId, 1,
                     List.of(new RawImage(Media.PNG, bytes))));
@@ -133,7 +135,7 @@ class ResponseLandingTest {
             assertEquals(0, rig.resources.prepareCalls.get());
             assertEquals(AttemptRecord.DeliveryState.UNRECOVERABLE,
                     rig.attempt().deliveryState());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -159,7 +161,7 @@ class ResponseLandingTest {
             assertArrayEquals(invalid, Files.readAllBytes(rig.resources.lastFile));
             assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED,
                     rig.attempt().remoteOutcome());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -195,7 +197,7 @@ class ResponseLandingTest {
             assertEquals(2, rig.resources.prepareCalls.get());
             assertEquals(AttemptRecord.DeliveryState.READY, rig.attempt().deliveryState());
             assertEquals(TaskState.RUNNING, rig.task().state());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -235,7 +237,7 @@ class ResponseLandingTest {
             assertEquals(1, rig.resources.prepareCalls.get());
             assertEquals(AttemptRecord.DeliveryState.READY, rig.attempt().deliveryState());
             assertEquals(TaskState.RUNNING, rig.task().state());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -261,6 +263,91 @@ class ResponseLandingTest {
     }
 
     @Test
+    void duplicateLandWhileWritingIsBusyAndDoesNotAutoRecover() throws IOException {
+        try (var rig = new Rig("duplicate-download", 1024 * 1024)) {
+            await(rig.support.write(rig.session, () -> {
+                assertTrue(rig.repository.beginCandidateDownload(rig.session, rig.candidateId));
+                return CandidateResults.<Unit>ok(Unit.DONE);
+            }, result -> result.status() == Status.OK));
+
+            var result = await(rig.service.land(rig.session, rig.taskId, 1,
+                    List.of(new RawImage(Media.PNG, png()))));
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.RESOURCE_BUSY, result.problem().code());
+            assertEquals(CandidateRecord.State.DOWNLOADING, rig.candidate().state());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void landingRequiresCurrentAttemptAndSuccessfulResponseEvidence() throws IOException {
+        byte[] image = png();
+        for (AttemptRecord.Phase phase : List.of(AttemptRecord.Phase.PREPARED,
+                AttemptRecord.Phase.SENDING)) {
+            try (var rig = new Rig("bad-phase-" + phase.name(), 1024 * 1024)) {
+                await(rig.support.write(rig.session, () -> {
+                    sql().update("UPDATE gen_attempt SET phase=?, remote_outcome='SUCCEEDED' "
+                                    + "WHERE task_id=? AND attempt_no=1",
+                            phase.name(), rig.taskId.value().toString());
+                    return Unit.DONE;
+                }, ignored -> true));
+                var result = await(rig.service.land(rig.session, rig.taskId, 1,
+                        List.of(new RawImage(Media.PNG, image))));
+                assertEquals(Status.FAILED, result.status(), phase.name());
+                assertEquals(Code.STATE_CONFLICT, result.problem().code(), phase.name());
+                assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+                assertEquals(0, rig.resources.prepareCalls.get());
+            }
+        }
+        for (AttemptRecord.RemoteOutcome outcome : List.of(
+                AttemptRecord.RemoteOutcome.NOT_SENT, AttemptRecord.RemoteOutcome.ACCEPTED,
+                AttemptRecord.RemoteOutcome.UNKNOWN, AttemptRecord.RemoteOutcome.FAILED,
+                AttemptRecord.RemoteOutcome.CANCELLED)) {
+            try (var rig = new Rig("bad-outcome-" + outcome.name(), 1024 * 1024)) {
+                await(rig.support.write(rig.session, () -> {
+                    sql().update("UPDATE gen_attempt SET remote_outcome=? "
+                                    + "WHERE task_id=? AND attempt_no=1",
+                            outcome.name(), rig.taskId.value().toString());
+                    return Unit.DONE;
+                }, ignored -> true));
+                var result = await(rig.service.land(rig.session, rig.taskId, 1,
+                        List.of(new RawImage(Media.PNG, image))));
+                assertEquals(Status.FAILED, result.status(), outcome.name());
+                assertEquals(Code.STATE_CONFLICT, result.problem().code(), outcome.name());
+                assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            }
+        }
+        try (var noCall = new Rig("missing-call", 1024 * 1024)) {
+            await(noCall.support.write(noCall.session, () -> {
+                assertEquals(1, sql().update("DELETE FROM gen_call WHERE task_id=?",
+                        noCall.taskId.value().toString()));
+                return Unit.DONE;
+            }, ignored -> true));
+            var result = await(noCall.service.land(noCall.session, noCall.taskId, 1,
+                    List.of(new RawImage(Media.PNG, image))));
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STATE_CONFLICT, result.problem().code());
+            assertEquals(CandidateRecord.State.EXPECTED, noCall.candidate().state());
+        }
+        try (var oldAttempt = new Rig("old-attempt", 1024 * 1024)) {
+            await(oldAttempt.support.write(oldAttempt.session, () -> {
+                assertEquals(1, sql().update("UPDATE gen_task SET current_attempt_no=2 "
+                                + "WHERE task_id=?",
+                        oldAttempt.taskId.value().toString()));
+                return Unit.DONE;
+            }, ignored -> true));
+            var result = await(oldAttempt.service.land(oldAttempt.session, oldAttempt.taskId,
+                    1, List.of(new RawImage(Media.PNG, image))));
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STATE_CONFLICT, result.problem().code());
+            assertEquals(CandidateRecord.State.EXPECTED, oldAttempt.candidate().state());
+        }
+    }
+
+    @Test
     void extensionMismatchIsRecordedForLaterUserConfirmation() throws IOException {
         try (var rig = new Rig("mismatch", 1024 * 1024)) {
             rig.resources.extensionMismatch = true;
@@ -274,7 +361,7 @@ class ResponseLandingTest {
             assertNotNull(candidate.message());
             assertTrue(candidate.message().contains("不一致"));
             assertEquals(0, rig.resources.releaseCalls.get());
-            assertEquals(0, rig.count("gen_call"));
+            assertEquals(1, rig.count("gen_call"));
         }
     }
 
@@ -399,6 +486,7 @@ class ResponseLandingTest {
             Endpoint endpoint = new Endpoint(UUID.randomUUID(), Mode.MOCK, null, "mock-image");
             Ref shot = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
             OperationId operation = new OperationId(UUID.randomUUID());
+            UUID intentId = UUID.randomUUID();
             TaskRecord task = new TaskRecord(taskId, session.project(), operation, TaskState.QUEUED,
                     null, null, shot, null, endpoint, 1, "雨夜电影感",
                     new Parameters(1, 1024, 1024, "1:1"), 1, 0, 0, Support.UNKNOWN,
@@ -409,6 +497,15 @@ class ResponseLandingTest {
                     null, null, null, "等待发送", 0, null, null, null, null, null, "NONE");
             TaskInputRecord input = new TaskInputRecord(taskId, 1, shot, Use.SOURCE, "shot",
                     null);
+            SendIntentRecord intent = new SendIntentRecord(intentId, false, taskId, 1, 1,
+                    Mode.MOCK, endpoint.id(), "mock-image", 1, "digest",
+                    SendIntentRecord.State.CONFIRMED_SENT,
+                    SendIntentRecord.SendEvidence.PROVIDER_RESPONSE, NOW, NOW, NOW, null, null);
+            CallRecord call = new CallRecord(UUID.randomUUID(), intentId, taskId, 1, 1,
+                    Mode.MOCK, endpoint.id(), "mock-image",
+                    SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                    AttemptRecord.RemoteOutcome.SUCCEEDED, "response-request", 200, null,
+                    NOW, NOW, NOW, null, null, null, 1, null, null, "MOCK");
             CandidateRecord candidate = new CandidateRecord(candidateId, taskId, 1, 1,
                     CandidateRecord.State.EXPECTED, null,
                     "response-" + candidateId.value() + ".part", null, null, 0, null, null,
@@ -417,6 +514,8 @@ class ResponseLandingTest {
             await(support.write(session, () -> {
                 assertTrue(repository.insertConfirmation(session, task, List.of(input), attempt));
                 assertTrue(repository.insertCandidate(session, candidate));
+                assertTrue(repository.insertIntent(session, intent));
+                assertTrue(repository.insertCall(session, call));
                 assertTrue(repository.updateAttemptAfterSend(session, taskId, 1,
                         AttemptRecord.Phase.PREPARED, AttemptRecord.Phase.RESPONSE_RECEIVED,
                         AttemptRecord.RemoteOutcome.SUCCEEDED,

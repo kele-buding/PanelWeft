@@ -71,6 +71,7 @@ public final class ContextDraftService {
         if (ordered.status() != Status.OK) {
             return CompletableFuture.completedFuture(TaskResults.copyFailure(ordered));
         }
+        PreviewRegistry.PreviewRequest request = previews.begin(entry.session(), entry.exact());
         return resolve(entry.session(), draft.endpointId(), entry.exact(), ordered.value(),
                 draft.originalFrame(), draft.userPrompt(), draft.parameters())
                 .thenApply(result -> {
@@ -87,7 +88,10 @@ public final class ContextDraftService {
                             resolved.setting().revision(),
                             costNotice(resolved.capability().capabilities()),
                             resolved.capability());
-                    previews.register(preview);
+                    if (!previews.register(request, preview)) {
+                        return TaskResults.failed(Code.STALE_QUERY,
+                                "预览请求已被更新的操作取代");
+                    }
                     return TaskResults.ok(preview);
                 });
     }

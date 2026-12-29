@@ -4,7 +4,9 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -245,6 +247,81 @@ class PreviewSubmissionTest {
     }
 
     @Test
+    void outOfOrderPreviewRequestsOnlyLetTheNewestCompletionRegister() {
+        Rig rig = new Rig(null);
+        var pinned = rig.platform.pinSettings(2);
+        TaskId firstTask = new TaskId(UUID.randomUUID());
+        TaskId secondTask = new TaskId(UUID.randomUUID());
+        Parameters parameters = new Parameters(1, null, null, null);
+        var first = rig.contexts.preview(rig.location(rig.shot),
+                new GenerationDraft(firstTask, List.of(), null, "旧提示词", parameters,
+                        rig.endpoint.id()));
+        var second = rig.contexts.preview(rig.location(rig.shot),
+                new GenerationDraft(secondTask, List.of(), null, "新提示词", parameters,
+                        rig.endpoint.id()));
+        rig.platform.awaitPinnedTaken().join();
+        var settings = new Result<List<ServiceSetting>>(Status.OK,
+                List.of(new ServiceSetting(rig.endpoint, true, 1)), null);
+
+        pinned.get(1).complete(settings);
+        var newer = await(second);
+        pinned.get(0).complete(settings);
+        var older = await(first);
+
+        assertEquals(Status.OK, newer.status());
+        assertEquals(Status.FAILED, older.status());
+        assertEquals(Code.STALE_QUERY, older.problem().code());
+        assertTrue(rig.previews.isCurrent(newer.value()));
+        assertEquals(newer.value(), rig.previews.find(rig.session, rig.shot).orElseThrow());
+    }
+
+    @Test
+    void clearingPreviewsRejectsAnEarlierInFlightRegistration() {
+        Rig rig = new Rig(null);
+        var pinned = rig.platform.pinSettings(1);
+        var pending = rig.contexts.preview(rig.location(rig.shot),
+                new GenerationDraft(new TaskId(UUID.randomUUID()), List.of(), null, "旧提示词",
+                        new Parameters(1, null, null, null), rig.endpoint.id()));
+        rig.platform.awaitPinnedTaken().join();
+        rig.previews.clear();
+        pinned.getFirst().complete(new Result<>(Status.OK,
+                List.of(new ServiceSetting(rig.endpoint, true, 1)), null));
+
+        var result = await(pending);
+
+        assertEquals(Status.FAILED, result.status());
+        assertEquals(Code.STALE_QUERY, result.problem().code());
+        assertTrue(rig.previews.find(rig.session, rig.shot).isEmpty());
+    }
+
+    @Test
+    void replacementDuringRevalidationPreventsTaskAcceptance() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "revalidate-replace")) {
+            SubmissionService service = new SubmissionService(new GenerationRepository(), db.support,
+                    rig.contexts, rig.previews, CLOCK);
+            var preview = preview(rig, new TaskId(UUID.randomUUID()), rig.location(rig.shot),
+                    "第一版", new Parameters(1, null, null, null));
+            var pinned = rig.platform.pinSettings(1);
+            var pending = service.confirm(preview, new OperationId(UUID.randomUUID()));
+            rig.platform.awaitPinnedTaken().join();
+            TaskId replacementTask = new TaskId(UUID.randomUUID());
+            var replacement = preview(rig, replacementTask, rig.location(rig.shot),
+                    "第二版", preview.parameters());
+            pinned.getFirst().complete(new Result<>(Status.OK,
+                    List.of(new ServiceSetting(rig.endpoint, true, 1)), null));
+
+            var result = await(pending);
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STALE_QUERY, result.problem().code());
+            assertEquals(0, db.count("gen_task"));
+            assertEquals(0, db.count("gen_attempt"));
+            assertTrue(rig.previews.isCurrent(replacement));
+        }
+    }
+
+    @Test
     void changedSettingRevisionInvalidatesUnconfirmedPreview() {
         Rig rig = new Rig(null);
         try (var db = openDb(rig.session, "invalidate-setting")) {
@@ -428,6 +505,7 @@ class PreviewSubmissionTest {
         try (var db = openDb(rig.session, "dispatch-delay")) {
             var provider = new GateProvider();
             var coordinator = coordinator(rig, db, provider);
+            var secondCoordinator = coordinator(rig, db, provider);
             TaskId taskId = new TaskId(UUID.randomUUID());
             var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
                     new Parameters(1, null, null, null));
@@ -440,7 +518,7 @@ class PreviewSubmissionTest {
             assertEquals(TaskState.RUNNING, db.task(taskId).state());
             assertEquals(SendIntentRecord.State.SENDING, db.intents(taskId).getFirst().state());
 
-            var busy = await(coordinator.dispatch(rig.session, taskId));
+            var busy = await(secondCoordinator.dispatch(rig.session, taskId));
             assertEquals(Status.FAILED, busy.status());
             assertEquals(Code.RESOURCE_BUSY, busy.problem().code());
             assertEquals(1, provider.calls.get());
@@ -453,6 +531,43 @@ class PreviewSubmissionTest {
             assertEquals(1, db.count("gen_call"));
             assertEquals(SendIntentRecord.State.CONFIRMED_SENT,
                     db.intents(taskId).getFirst().state());
+        }
+    }
+
+    @Test
+    void preparedIntentCannotBeAdoptedByNormalDispatchButCanBeRecovered() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "dispatch-prepared-busy")) {
+            var provider = new MockImageProvider();
+            var coordinator = coordinator(rig, db, provider);
+            TaskId taskId = new TaskId(UUID.randomUUID());
+            var preview = preview(rig, taskId, rig.location(rig.shot), "电影感",
+                    new Parameters(1, null, null, null));
+            assertEquals(Status.OK, await(coordinator.submit(preview,
+                    new OperationId(UUID.randomUUID()))).status());
+            TaskRecord task = db.task(taskId);
+            UUID intentId = UUID.randomUUID();
+            var prepared = new SendIntentRecord(intentId, false, taskId, 1, 1, Mode.MOCK,
+                    rig.endpoint.id(), "mock-image", task.configRevision(), "manual-digest",
+                    SendIntentRecord.State.PREPARED, SendIntentRecord.SendEvidence.NOT_STARTED,
+                    NOW, null, null, null, null);
+            await(db.support.write(rig.session, () -> {
+                assertTrue(db.repository.insertIntent(rig.session, prepared));
+                return new Result<>(Status.OK, Unit.DONE, null);
+            }, result -> result.status() == Status.OK));
+
+            var busy = await(coordinator.dispatch(rig.session, taskId));
+
+            assertEquals(Status.FAILED, busy.status());
+            assertEquals(Code.RESOURCE_BUSY, busy.problem().code());
+            assertEquals(0, provider.calls());
+            var recovered = await(coordinator.recover(rig.session, taskId));
+            assertEquals(Status.FAILED, recovered.status());
+            assertEquals(Code.STATE_CONFLICT, recovered.problem().code());
+            assertEquals(0, provider.calls());
+            assertEquals(SendIntentRecord.State.CONFIRMED_NOT_SENT,
+                    db.intents(taskId).getFirst().state());
+            assertEquals(TaskState.FAILED, db.task(taskId).state());
         }
     }
 
@@ -479,7 +594,11 @@ class PreviewSubmissionTest {
 
             var restartedProvider = new MockImageProvider();
             var restarted = coordinator(rig, db, restartedProvider);
-            var result = await(restarted.dispatch(rig.session, taskId));
+            var busy = await(restarted.dispatch(rig.session, taskId));
+            assertEquals(Status.FAILED, busy.status());
+            assertEquals(Code.RESOURCE_BUSY, busy.problem().code());
+            assertEquals(0, restartedProvider.calls());
+            var result = await(restarted.recover(rig.session, taskId));
 
             assertEquals(Status.UNKNOWN, result.status());
             assertEquals(Code.PENDING, result.problem().code());
@@ -694,6 +813,10 @@ class PreviewSubmissionTest {
 
     private static final class FakePlatform implements PlatformService {
         private List<ServiceSetting> settings;
+        private final Deque<CompletableFuture<Result<List<ServiceSetting>>>> pinned =
+                new ArrayDeque<>();
+        private CompletableFuture<Void> pinnedTaken = CompletableFuture.completedFuture(null);
+        private int pinnedUntilTaken;
 
         FakePlatform(ServiceSetting... settings) {
             this.settings = List.of(settings);
@@ -706,8 +829,32 @@ class PreviewSubmissionTest {
 
         @Override
         public CompletionStage<Result<List<ServiceSetting>>> settings() {
+            if (!pinned.isEmpty()) {
+                CompletableFuture<Result<List<ServiceSetting>>> result = pinned.removeFirst();
+                if (--pinnedUntilTaken == 0) {
+                    pinnedTaken.complete(null);
+                }
+                return result;
+            }
             return java.util.concurrent.CompletableFuture.completedFuture(
                     new Result<>(Status.OK, List.copyOf(settings), null));
+        }
+
+        List<CompletableFuture<Result<List<ServiceSetting>>>> pinSettings(int count) {
+            pinned.clear();
+            pinnedTaken = new CompletableFuture<>();
+            pinnedUntilTaken = count;
+            List<CompletableFuture<Result<List<ServiceSetting>>>> futures = new ArrayList<>();
+            for (int index = 0; index < count; index++) {
+                var future = new CompletableFuture<Result<List<ServiceSetting>>>();
+                pinned.addLast(future);
+                futures.add(future);
+            }
+            return futures;
+        }
+
+        CompletableFuture<Void> awaitPinnedTaken() {
+            return pinnedTaken;
         }
 
         @Override
