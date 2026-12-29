@@ -61,7 +61,7 @@ abstract class EvidenceTab implements WorkspaceTab {
         if (ref == null) return "无法定位";
         var info = labels.get(ref);
         if (info == null) return "版本缺失 · " + ref.version().value().toString().substring(0, 6);
-        return info.name() + " V" + info.number() + (info.active() ? "" : "（停用）");
+        return info.name() + " V" + info.number() + (info.active() ? "" : "（已停用）");
     }
 
     static Set<Ref> references(List<Trace> traces) {
@@ -79,15 +79,19 @@ abstract class EvidenceTab implements WorkspaceTab {
         if (edges.isEmpty()) return "原件";
         StringBuilder text = new StringBuilder(name(edges.getFirst().output()));
         for (var edge : edges) {
-            text.append("  · ").append(EvidenceViews.position(edge.link().position())).append(" → ")
+            text.append(" 在「").append(EvidenceViews.position(edge.link().position())).append("」引用了 ")
                     .append(name(edge.link().input()));
         }
         return text.toString();
     }
 
     final void open(View view, Ref ref) {
-        host.open(EvidenceViews.at(view, session, ref)).thenAccept(result -> {
-            if (result.status() != Status.OK) host.notifyUser("对应编辑器尚未接入，请保留当前标签页", Optional.empty());
+        var destination = (view == View.EDIT || view == View.PAGE) && ref != null && !host.registered(view)
+                ? View.HISTORY : view;
+        host.open(EvidenceViews.at(destination, session, ref)).thenAccept(result -> {
+            if (alive() && result.status() != Status.OK && result.problem().code() != Code.STALE_QUERY) {
+                host.notifyUser("打开失败，请核对所选版本", Optional.of(result.problem()));
+            }
         });
     }
 

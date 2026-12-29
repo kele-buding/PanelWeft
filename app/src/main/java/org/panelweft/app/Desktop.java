@@ -269,8 +269,8 @@ final class Desktop implements AutoCloseable {
                     if (!launcher.isShowing() && (projects.isEmpty() || code == Code.RESOURCE_BUSY)) welcome();
                     else if (launcher.isShowing()) welcome.refresh();
                     String reason = switch (code) {
-                        case RESOURCE_BUSY -> "项目正被其他进程占用，请在该进程关闭项目后重试。";
-                        case INVALID_ARGUMENT -> "所选文件夹属于另一个项目，请重新选择原项目文件夹。";
+                        case RESOURCE_BUSY -> "项目被另一个程序实例占用，请在该实例中关闭项目后重试。";
+                        case INVALID_ARGUMENT -> "所选文件夹属于另一个项目，请选择原项目文件夹。";
                         case STATE_CONFLICT -> "此项目已在其他位置打开或正在关闭，请核对后重试。";
                         case FORBIDDEN -> "没有项目读写权限，请检查目录权限后重试。";
                         case INTERNAL -> "工作台未能启动。请检查最近项目并重新打开。";
@@ -280,7 +280,7 @@ final class Desktop implements AutoCloseable {
                     };
                     if (launcher.isShowing()) {
                         var target = identity.get();
-                        welcome.failed(target, directory, reason, () -> open(target, directory));
+                        welcome.failed(target, directory, reason, code == Code.INVALID_ARGUMENT);
                     } else if (origin.isPresent() && projects.containsValue(origin.get())) {
                         origin.get().host().notifyUser(reason, Optional.empty());
                     }

@@ -14,28 +14,38 @@ final class RecentNames {
         var hints = new HashMap<ProjectId, String>();
         for (var group : rows.stream().collect(Collectors.groupingBy(Recent::name)).values()) {
             if (group.size() < 2) continue;
-            // Count suffixes across distinct paths, so two records at a reused path can still
-            // be distinguished from other directories before adding a short identity.
+            String name = group.getFirst().name();
             var paths = group.stream().collect(Collectors.groupingBy(r -> r.directory().normalize()));
+            // A folder named after the project contributes no information. Use its parent,
+            // unless the parent is itself another project's directory.
+            var labels = new HashMap<Path, Path>();
             var counts = new HashMap<Path, Integer>();
-            for (var path : paths.keySet()) {
+            for (var original : paths.keySet()) {
+                var parent = original.getParent();
+                var path = parent != null && original.getFileName().toString().equals(name)
+                        && !paths.containsKey(parent) ? parent : original;
+                labels.put(original, path);
                 for (int i = 0; i < path.getNameCount(); i++) {
                     counts.merge(path.subpath(i, path.getNameCount()), 1, Integer::sum);
                 }
             }
-            paths.forEach((path, matches) -> {
+            paths.forEach((original, matches) -> {
+                var path = labels.get(original);
                 var suffix = path;
                 for (int i = path.getNameCount() - 1; i >= 0; i--) {
                     var candidate = path.subpath(i, path.getNameCount());
-                    if (counts.get(candidate) == 1) {
+                    if (counts.get(candidate) == 1 && !candidate.toString().equals(name)) {
                         suffix = candidate;
                         break;
                     }
                 }
-                for (var row : matches) {
+                // A replacement at exactly the same path has no distinguishing suffix.
+                // Use a stable display order, never surface the internal project identifier.
+                matches.sort(Comparator.comparing(r -> r.id().value()));
+                for (int i = 0; i < matches.size(); i++) {
                     String hint = suffix.toString();
-                    if (matches.size() > 1) hint += " · " + row.id().value().toString().substring(0, 8);
-                    hints.put(row.id(), hint);
+                    if (matches.size() > 1) hint += " · 记录 " + (i + 1);
+                    hints.put(matches.get(i).id(), hint);
                 }
             });
         }

@@ -2,12 +2,15 @@ package org.panelweft.app;
 
 import java.util.*;
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.FilteredList;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.*;
+import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
@@ -20,20 +23,29 @@ final class TraceTab extends EvidenceTab {
     private final ListView<Edge> steps = new ListView<>();
     private final Label facts = text("", "muted");
     private final Label version = text("", "badge");
+    private final Label state = Ui.badge("", "danger");
     private final Label count = text("", "muted");
     private final Label selected = text("路径详情", "tool-title");
     private final Button more = flat("加载更多", Icon.MORE, () -> read(false));
-    private final Button correct = flat("更正误记…", Icon.EDIT, this::correct);
-    private final Button locate = flat("依赖追溯", Icon.STACK, this::locate);
+    private final Button correct = flat("更正引用记录…", Icon.EDIT, this::correct);
+    private final Button locate = flat("追溯所选资产", Icon.STACK, this::locate);
+    private final Button editSelection = flat("打开所选资产", Icon.FILE, this::openSelected);
+    private final Button expand = flat("展开引用路径", Icon.EXPAND, () -> collapse(false));
+    private final Button alternate = new Button();
     private final Label message = text("选择一个资产查看依赖关系", "muted");
     private final Button retry = Ui.button("重试", Icon.REFRESH, this::refresh);
     private final VBox detailPane = new VBox();
     private final SplitPane split = new SplitPane();
+    private final VBox content = new VBox(split, expand);
     private final HBox tools = line();
     private Direction direction = Direction.INPUTS;
     private final EvidenceRead details = new EvidenceRead(session, runtime::session, Platform::runLater);
     private final EvidencePages<Trace> pages = new EvidencePages<>(this, more::setDisable);
-    private double divider = .64;
+    private final EvidenceRead assetState = new EvidenceRead(session, runtime::session, Platform::runLater);
+    private final Subscription changes;
+    private boolean collapsed, dragging;
+    private double preferredHeight;
+    private Trace previousPath;
     private Detail detail;
     private CorrectionPane editor;
 
@@ -41,17 +53,30 @@ final class TraceTab extends EvidenceTab {
         super(runtime, host, target);
         heading.setMinWidth(0);
         var graph = flat("查看依赖图", Icon.GRAPH, () -> host.graph(exact, null));
-        var impact = flat("影响记录", Icon.HISTORY, () -> open(View.IMPACT, exact));
+        var impact = flat("影响记录", Icon.REVIEW, () -> open(View.IMPACT, exact));
         var edit = flat("打开资产", Icon.FILE, () ->
                 open(detail != null && detail.kind() == Kind.PAGE ? View.PAGE : View.EDIT, exact));
         var history = flat("版本历史", Icon.HISTORY, () -> open(View.HISTORY, exact));
-        var identity = line(heading, version, facts, Ui.spacer(), edit, history, impact, graph);
-        identity.getStyleClass().add("evidence-identity");
-        compact(890, edit, history, impact, graph);
-        compact(640, correct, more);
+        edit.setId("trace-asset");
+        state.setId("trace-asset-state");
+        state.visibleProperty().bind(state.textProperty().isNotEmpty());
+        state.managedProperty().bind(state.visibleProperty());
+        state.setMinWidth(Region.USE_PREF_SIZE);
+        version.setMinWidth(Region.USE_PREF_SIZE);
+        facts.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(710));
+        facts.managedProperty().bind(facts.visibleProperty());
+        Ui.describe(correct, "更正当前资产此版本的引用记录");
+        var identity = Ui.row(5, heading, version, state, facts, Ui.spacer(), edit, history, impact, graph, correct);
+        identity.getStyleClass().addAll("evidence-identity", "trace-identity");
+        compact(885, history, impact);
+        compact(835, edit, graph);
+        compact(650, correct, more);
+        more.managedProperty().bind(more.visibleProperty());
+        count.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(495));
+        count.managedProperty().bind(count.visibleProperty());
 
-        var upstream = Ui.describe(new ToggleButton("上游来源", Icon.UP.node()), "上游来源");
-        var downstream = Ui.describe(new ToggleButton("下游使用", Icon.DOWN.node()), "下游使用");
+        var upstream = Ui.describe(new ToggleButton("上游来源", Icon.UP.node()), "上游来源 · 此版本使用了什么");
+        var downstream = Ui.describe(new ToggleButton("下游使用", Icon.DOWN.node()), "下游使用 · 哪些资产使用了此版本");
         upstream.setId("trace-upstream");
         downstream.setId("trace-downstream");
         compact(450, upstream, downstream);
@@ -66,6 +91,7 @@ final class TraceTab extends EvidenceTab {
             var requested = next == upstream ? Direction.INPUTS : Direction.USERS;
             if (requested == direction) return;
             direction = requested;
+            previousPath = null;
             if (detail != null) read(true);
         });
         var switcher = new HBox(upstream, downstream);
@@ -81,7 +107,7 @@ final class TraceTab extends EvidenceTab {
             if (!scope.isDisabled()) display();
         });
         tools.getStyleClass().add("toolbar");
-        tools.getChildren().addAll(switcher, scope, count, Ui.spacer(), more, correct,
+        tools.getChildren().addAll(switcher, scope, count, Ui.spacer(), more,
                 Ui.icon(Icon.REFRESH, "刷新依赖追溯", this::refresh));
         tools.managedProperty().bind(tools.visibleProperty());
         root.setTop(new VBox(identity, tools));
@@ -91,45 +117,63 @@ final class TraceTab extends EvidenceTab {
         retry.setId("trace-retry");
         retry.setVisible(false);
         retry.managedProperty().bind(retry.visibleProperty());
-        var empty = new VBox(8, message, retry);
+        alternate.setId("trace-alternate");
+        alternate.managedProperty().bind(alternate.visibleProperty());
+        alternate.setOnAction(e -> {
+            if (scope.getValue() != TraceScope.ALL) scope.getSelectionModel().selectFirst();
+            else if (direction == Direction.INPUTS) downstream.fire();
+            else upstream.fire();
+        });
+        var empty = new VBox(10, message, retry, alternate);
         empty.setAlignment(Pos.CENTER);
         paths.setPlaceholder(empty);
         paths.setId("trace-paths");
         paths.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
         paths.getStyleClass().add("evidence-table");
-        var targetColumn = column("来源资产", 240, 104, (Trace row) -> asset(endpoint(row)), row -> name(endpoint(row)));
-        var versionColumn = column("当前版本", 172, 80, (Trace row) -> {
+        var targetColumn = column("来源资产", 240, 112, (Trace row) -> asset(endpoint(row)), row -> name(endpoint(row)));
+        var versionColumn = column("当前版本", 190, 124, (Trace row) -> {
             var edge = row.path().getLast();
             if (direction == Direction.USERS) return text(name(edge.link().input()));
             boolean changed = !edge.link().input().equals(edge.currentInput());
             return text(name(edge.currentInput()), changed ? "issue-change" : "muted");
         }, row -> name(direction == Direction.INPUTS ? row.path().getLast().currentInput()
                 : row.path().getLast().link().input()));
-        versionColumn.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(620));
+        versionColumn.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(690));
         directions.selectedToggleProperty().addListener((p, previous, next) -> {
             targetColumn.setText(direction == Direction.INPUTS ? "来源资产" : "使用此版的资产");
-            versionColumn.setText(direction == Direction.INPUTS ? "当前版本" : "引用版本");
+            versionColumn.setText(direction == Direction.INPUTS ? "当前版本" : "该步引用版本");
         });
         paths.getColumns().add(targetColumn);
-        paths.getColumns().add(column("关系", 104, 75, trace -> text(level(trace), "muted"), TraceTab::level));
-        var positionColumn = column("用途与位置", 208, 88, trace -> text(position(trace)), TraceTab::position);
-        positionColumn.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(396));
+        paths.getColumns().add(column("关系", 112, 95, trace -> text(level(trace), "muted"), TraceTab::level));
+        var positionColumn = column("用途与位置", 160, 100, trace -> text(position(trace)), TraceTab::position);
+        positionColumn.visibleProperty().bind(root.widthProperty().greaterThanOrEqualTo(460));
         paths.getColumns().add(positionColumn);
         paths.getColumns().add(versionColumn);
-        paths.getColumns().add(column("状态", 96, 76, trace -> {
-            var label = text(state(trace), trace.broken() ? "issue-danger" : "muted");
+        paths.getColumns().add(column("引用状态", 118, 94, trace -> {
+            var label = text(TraceScope.status(trace), trace.broken() ? "issue-danger" : "muted");
             if (trace.broken()) label.setGraphic(Icon.WARNING.node());
             return label;
-        }, TraceTab::state));
+        }, TraceScope::status));
         paths.getSelectionModel().selectedItemProperty().addListener((p, previous, trace) -> show(trace));
         paths.setOnMouseClicked(e -> { if (e.getClickCount() == 2) locate(); });
         paths.setOnKeyPressed(e -> { if (e.getCode() == javafx.scene.input.KeyCode.ENTER) locate(); });
 
-        var bar = line(selected, Ui.spacer(), locate);
+        var fold = Ui.icon(Icon.COLLAPSE, "收起引用路径", () -> collapse(true));
+        fold.setId("trace-fold");
+        var bar = line(fold, selected, Ui.spacer(), editSelection, locate);
         locate.setId("trace-open");
+        editSelection.setId("trace-edit-selected");
+        compact(555, editSelection, locate);
+        expand.setId("trace-expand");
+        expand.getStyleClass().add("evidence-detail-bar");
+        expand.setAlignment(Pos.CENTER_LEFT);
+        expand.setMaxWidth(Double.MAX_VALUE);
+        expand.managedProperty().bind(expand.visibleProperty());
         bar.getStyleClass().add("evidence-detail-bar");
         steps.setPlaceholder(text("选择一条关系查看引用位置", "muted"));
         steps.getStyleClass().add("evidence-paths");
+        steps.setFixedCellSize(60);
+        steps.setMinSize(0, 0);
         steps.setCellFactory(ignored -> new ListCell<>() {
             @Override protected void updateItem(Edge edge, boolean empty) {
                 super.updateItem(edge, empty);
@@ -139,30 +183,71 @@ final class TraceTab extends EvidenceTab {
                     setTooltip(null);
                     return;
                 }
-                var position = text(EvidenceViews.position(edge.link().position()), "edge-position");
-                var row = line(text(String.valueOf(getIndex() + 1), "edge-number"), assetLink(edge.output()),
-                        position, Icon.ARROW.node(), assetLink(edge.link().input()), Ui.spacer(),
-                        text(usage(edge.link().use()), "muted"));
                 var actual = edge.link().input();
+                var position = EvidenceViews.position(edge.link().position());
+                var meta = text(usage(edge.link().use()) + " · " + position, "muted");
+                var details = line(meta);
                 if (!actual.equals(edge.currentInput())) {
-                    row.getChildren().add(text(edge.currentNumber() == null ? "当前版缺失" :
+                    details.getChildren().add(text(edge.currentNumber() == null ? "当前版缺失" :
                             "当前 V" + edge.currentNumber(), "issue-change"));
                 }
+                if (edge.access() != Access.AVAILABLE) {
+                    details.getChildren().add(text(VersionTab.access(edge.access()),
+                            edge.access() == Access.UNCHECKED ? "issue-change" : "issue-danger"));
+                }
+                var verb = text("引用了", "muted");
+                verb.setMinWidth(Region.USE_PREF_SIZE);
+                var reference = line(assetLink(edge.output()), verb, assetLink(actual));
+                var block = new VBox(1, reference, details);
+                block.setMinWidth(0);
+                var row = line(text(String.valueOf(getIndex() + 1), "edge-number"), block);
                 setGraphic(fitRow(steps, row));
-                setTooltip(new Tooltip(name(edge.output()) + "  ·  " + position.getText() + "  /  " + name(actual)
-                        + (edge.link().note() == null ? "" : "\n" + edge.link().note())));
+                var description = name(edge.output()) + " 在「" + position + "」引用了 " + name(actual);
+                setAccessibleText(description);
+                setTooltip(new Tooltip(description + (edge.link().note() == null ? "" : "\n" + edge.link().note())));
             }
         });
         detailPane.setId("trace-detail");
         detailPane.getChildren().addAll(bar, steps);
         VBox.setVgrow(steps, Priority.ALWAYS);
-        detailPane.setMinHeight(96);
-        paths.setMinHeight(100);
+        detailPane.setMinSize(0, 86);
+        paths.setMinSize(0, 62);
         split.setOrientation(Orientation.VERTICAL);
-        split.getStyleClass().add("evidence-split");
+        split.getStyleClass().add("trace-split");
+        split.setMinSize(0, 0);
         split.getItems().add(paths);
-        root.setCenter(split);
+        split.heightProperty().addListener((p, before, after) -> positionDetail());
+        split.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
+            for (Node n = e.getPickResult().getIntersectedNode(); n != null && n != split; n = n.getParent()) {
+                if (n.getParent() == split && n.getStyleClass().contains("split-pane-divider")) dragging = true;
+            }
+        });
+        split.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+            if (dragging && !split.getDividers().isEmpty()) {
+                preferredHeight = (1 - split.getDividerPositions()[0]) * split.getHeight();
+            }
+            dragging = false;
+        });
+        VBox.setVgrow(split, Priority.ALWAYS);
+        root.setCenter(content);
+        var footer = root.getBottom();
+        footer.visibleProperty().bind(Bindings.isNotEmpty(visible).or(deliveryBusyProperty())
+                .or(tools.visibleProperty().not()));
+        footer.managedProperty().bind(footer.visibleProperty());
         show(null);
+        changes = TraceChanges.observe(this);
+    }
+
+    private void collapse(boolean value) {
+        collapsed = value;
+        show(paths.getSelectionModel().getSelectedItem());
+    }
+
+    private void positionDetail() {
+        if (dragging || split.getDividers().isEmpty() || split.getHeight() <= 0) return;
+        double desired = preferredHeight > 0 ? preferredHeight
+                : Math.min(48 + steps.getFixedCellSize() * steps.getItems().size(), split.getHeight() * .52);
+        split.setDividerPosition(0, Math.max(0, 1 - desired / split.getHeight()));
     }
 
     private Ref endpoint(Trace row) {
@@ -179,20 +264,29 @@ final class TraceTab extends EvidenceTab {
         return usage(link.use()) + "  /  " + EvidenceViews.position(link.position());
     }
 
-    private static String state(Trace row) {
-        if (row.broken()) return "不可读";
-        return row.path().getLast().inUse() ? "在用" : "历史";
-    }
-
     private void show(Trace row) {
         locate.setDisable(row == null);
+        editSelection.setDisable(row == null || !labels.containsKey(endpoint(row)));
         steps.getItems().clear();
-        selected.setMinWidth(0);
-        selected.setText(row == null ? "路径详情" : "引用路径   /   " + name(endpoint(row)));
-        if (row != null) {
-            steps.getItems().setAll(direction == Direction.INPUTS ? row.path() : row.path().reversed());
-            steps.scrollTo(0);
+        expand.setVisible(row != null && collapsed);
+        if (row == null || collapsed) {
+            split.getItems().remove(detailPane);
+            return;
         }
+        selected.setText("引用路径   /   " + name(endpoint(row)));
+        selected.setTooltip(new Tooltip(selected.getText()));
+        steps.getItems().setAll(direction == Direction.INPUTS ? row.path() : row.path().reversed());
+        steps.scrollTo(0);
+        if (!split.getItems().contains(detailPane)) split.getItems().add(detailPane);
+        positionDetail();
+    }
+
+    private void openSelected() {
+        var row = paths.getSelectionModel().getSelectedItem();
+        if (row == null) return;
+        var ref = endpoint(row);
+        var caption = labels.get(ref);
+        if (caption != null) open(caption.kind() == Kind.PAGE ? View.PAGE : View.EDIT, ref);
     }
 
     private void locate() {
@@ -205,33 +299,38 @@ final class TraceTab extends EvidenceTab {
         correct.setDisable(true);
         detail = null;
         pages.clear();
+        previousPath = paths.getSelectionModel().getSelectedItem();
         clearPaths();
         if (exact == null) {
             notice("选择一个资产查看依赖关系", false);
             return;
         }
         notice("正在读取资产…", false);
+        state.setText("");
+        assetState.start(q -> runtime.display().captions(q, Set.of(exact)), result -> {
+            var caption = result.get(exact);
+            if (caption == null) state.setText("状态待核实");
+            else state.setText(caption.active() ? "" : "已停用");
+        }, error -> state.setText("状态待核实"));
         details.start(query -> runtime.queries().detail(query, exact), result -> {
             detail = result;
             var info = result.info();
             heading.setGraphic(Icon.kind(result.kind()).node(18));
             heading.setText(result.name());
             heading.setTooltip(new Tooltip(result.name()));
-            version.setText("V" + info.versionNumber());
+            boolean historical = !info.ref().equals(info.current());
+            version.setText("V" + info.versionNumber() + (historical ? " · 历史版本" : ""));
+            ActivityBar.mark(version, "warning", historical);
+            version.setTooltip(new Tooltip("当前版本 V" + info.currentVersionNumber()));
             host.title(this, result.name() + " V" + info.versionNumber() + " · 追溯");
-            facts.setText(EvidenceViews.kind(result.kind()) + "  /  当前 V" + info.currentVersionNumber()
-                    + "  /  更正 " + result.corrections().size() + " 次");
-            facts.setTooltip(new Tooltip("引用修订 " + result.linkRevision()));
+            facts.setText(EvidenceViews.kind(result.kind()) + (historical ? " · 当前 V" + info.currentVersionNumber() : "")
+                    + (result.corrections().isEmpty() ? "" : " · 更正 " + result.corrections().size() + " 次"));
             correct.setDisable(result.kind() == Kind.PAGE || result.generation() != null);
             read(true);
         }, this::failed);
     }
 
     private void hidePath() {
-        if (split.getItems().contains(detailPane)) {
-            divider = split.getDividerPositions()[0];
-            split.getItems().remove(detailPane);
-        }
         show(null);
         paths.getSelectionModel().clearSelection();
     }
@@ -242,23 +341,26 @@ final class TraceTab extends EvidenceTab {
         labels.clear();
         scope.setDisable(true);
         count.setText("");
+        more.setVisible(false);
     }
 
     private void notice(String value, boolean error) {
         message.setText(value);
         ActivityBar.mark(message, "issue-danger", error);
         retry.setVisible(error);
+        alternate.setVisible(false);
         if (!deliveryBusy()) status.setText(value);
     }
 
     private void failed(Code code) {
-        if (detail != null) {
+        if (detail != null && !visible.isEmpty()) {
+            more.setVisible(true);
             String action = pages.stale() ? "重新加载路径" : "重试路径";
             more.setText(action);
             Ui.describe(more, action);
         } else {
-            facts.setText("");
-            facts.setTooltip(null);
+            more.setVisible(false);
+            if (detail == null) facts.setText("");
         }
         notice(TraceScope.failure(code), true);
     }
@@ -280,19 +382,21 @@ final class TraceTab extends EvidenceTab {
     }
 
     private void display() {
-        count.setText((pages.more() ? "已加载 " : "") + visible.size() + " 条路径");
+        more.setVisible(pages.more());
+        count.setText(visible.isEmpty() ? "" : (pages.more() ? "已加载 " : "") + visible.size() + " 条路径");
         if (visible.isEmpty()) {
             hidePath();
             notice(scope.getValue().empty(direction, pages.more()), false);
+            alternate.setText(scope.getValue() != TraceScope.ALL ? "清除筛选" :
+                    direction == Direction.INPUTS ? "查看下游使用" : "查看上游来源");
+            alternate.setVisible(!pages.more() || scope.getValue() != TraceScope.ALL);
             return;
         }
-        if (!split.getItems().contains(detailPane)) {
-            split.getItems().add(detailPane);
-            split.setDividerPositions(divider);
-        }
         var selection = paths.getSelectionModel();
+        var focus = location().position() != null ? location().position().name() : location().linkPosition();
+        if (focus == null && previousPath != null && visible.contains(previousPath)) selection.select(previousPath);
+        previousPath = null;
         if (selection.isEmpty()) {
-            var focus = location().position() != null ? location().position().name() : location().linkPosition();
             visible.stream().filter(t -> t.path().stream().anyMatch(e -> e.link().position().equals(focus)))
                     .findFirst().ifPresentOrElse(selection::select, selection::selectFirst);
         }
@@ -303,6 +407,8 @@ final class TraceTab extends EvidenceTab {
     }
 
     @Override public void close() {
+        changes.close();
+        assetState.invalidate();
         details.invalidate();
         pages.clear();
         if (editor != null) editor.dispose();
@@ -316,12 +422,13 @@ final class TraceTab extends EvidenceTab {
         scroll.setFitToWidth(true);
         scroll.setFitToHeight(true);
         scroll.getStyleClass().add("correction-scroll");
+        correct.setDisable(true);
         tools.setVisible(false);
         root.setCenter(scroll);
     }
 
     void finishCorrection() {
-        root.setCenter(split);
+        root.setCenter(content);
         tools.setVisible(true);
         editor = null;
         refresh();

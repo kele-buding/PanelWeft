@@ -21,7 +21,7 @@ final class DependencyPanel implements SidePanelHandle {
     private final Label title = Ui.label("", "tree-group");
     private final Label version = Ui.label("", "muted");
     private final Label historical = Ui.badge("历史版本", "warning");
-    private final Label disabled = Ui.badge("停用", "danger");
+    private final Label disabled = Ui.badge("已停用", "danger");
     private final TreeItem<Row> browser = new TreeItem<>();
     private final TreeItem<Row> results = new TreeItem<>();
     private final TreeItem<Row> recent = group("最近查看", Icon.CLOCK);
@@ -43,7 +43,7 @@ final class DependencyPanel implements SidePanelHandle {
         }
 
         String version() {
-            return "V" + number + (current ? "" : " 历史") + (active ? "" : " 停用");
+            return "V" + number + (current ? "" : " 历史") + (active ? "" : " 已停用");
         }
     }
 
@@ -80,9 +80,9 @@ final class DependencyPanel implements SidePanelHandle {
             badge.setMinWidth(Region.USE_PREF_SIZE);
             badge.managedProperty().bind(badge.visibleProperty());
         }
-        var badges = new FlowPane(4, 2, historical, disabled);
-        badges.visibleProperty().bind(historical.visibleProperty().or(disabled.visibleProperty()));
-        badges.managedProperty().bind(badges.visibleProperty());
+        version.setMinWidth(0);
+        var nameRow = Ui.row(6, title, disabled);
+        var infoRow = Ui.row(6, version, historical);
         current.setId("dependency-current");
         current.setVisible(false);
         current.managedProperty().bind(current.visibleProperty());
@@ -95,7 +95,7 @@ final class DependencyPanel implements SidePanelHandle {
         trace.setId("dependency-trace");
         trace.disableProperty().bind(current.visibleProperty().not());
         trace.setOnAction(e -> open(currentRef, false));
-        current.getChildren().setAll(Ui.label("当前资产", "side-group"), title, version, badges,
+        current.getChildren().setAll(Ui.label("当前资产", "side-group"), nameRow, infoRow,
                 new FlowPane(4, 4, graph, trace), new Separator());
 
         browser.setExpanded(true);

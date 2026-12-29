@@ -58,7 +58,8 @@ final class WelcomeView implements AutoCloseable {
     WelcomeView(Desktop desktop, ProjectRuntime runtime) {
         this.desktop = desktop;
         this.runtime = runtime;
-        recovery = new LauncherRecovery(runtime, this::refresh);
+        recovery = new LauncherRecovery(runtime, this::refresh,
+                pending -> desktop.open(pending.key().project(), pending.directory()));
         dismiss.setOnFinished(event -> message(""));
         root.getStylesheets().add(WelcomeView.class.getResource("projects.css").toExternalForm());
         root.getStyleClass().add("welcome");
@@ -146,7 +147,11 @@ final class WelcomeView implements AutoCloseable {
     }
 
     private VBox library() {
-        var refresh = Ui.icon(Icon.REFRESH, "刷新最近项目", this::refresh);
+        var refresh = Ui.icon(Icon.REFRESH, "刷新最近项目", () -> {
+            failures.clear();
+            message("");
+            refresh();
+        });
         refresh.setId("recent-refresh");
         var title = Ui.row(8, Ui.label("最近项目", "headline"), count, Ui.spacer(), refresh);
 
@@ -232,6 +237,7 @@ final class WelcomeView implements AutoCloseable {
     private void problem(String text, Runnable action) {
         message(text);
         notice.setGraphic(Icon.WARNING.node());
+        retry.setText("重试");
         retry.setOnAction(e -> action.run());
         retry.setVisible(true);
     }
@@ -258,10 +264,13 @@ final class WelcomeView implements AutoCloseable {
         recent.refresh();
     }
 
-    void failed(ProjectId expected, Path directory, String reason, Runnable again) {
+    void failed(ProjectId expected, Path directory, String reason, boolean wrongProject) {
         var id = expected == null ? null : match(expected, directory);
         if (id == null) {
-            problem(reason, again);
+            if (wrongProject) {
+                problem(reason, () -> locate(expected, "请选择原项目文件夹"));
+                retry.setText("重新选择…");
+            } else problem(reason, () -> desktop.open(expected, directory));
         } else {
             failures.put(id, reason);
             if (recent.getItems().stream().noneMatch(item -> item.id().equals(id))) search.clear();
@@ -336,13 +345,16 @@ final class WelcomeView implements AutoCloseable {
         if (row == null || closed || root.isDisabled()) return;
         clearFlash();
         if (row.relocate()) {
-            var picker = new DirectoryChooser();
-            picker.setTitle("请选择「" + row.name() + "」现在所在的项目文件夹");
-            var target = picker.showDialog(root.getScene().getWindow());
-            if (target == null) return;
-            // Never substitute a newly discovered identity for the original recent item.
-            desktop.open(row.id(), target.toPath());
+            locate(row.id(), "请选择「" + row.name() + "」现在所在的项目文件夹");
         } else desktop.open(row.id(), row.directory());
+    }
+
+    private void locate(ProjectId expected, String title) {
+        var picker = new DirectoryChooser();
+        picker.setTitle(title);
+        var target = picker.showDialog(root.getScene().getWindow());
+        // Never substitute a newly discovered identity for the original project.
+        if (target != null) desktop.open(expected, target.toPath());
     }
 
     private void forget(Recent row) {
@@ -475,9 +487,7 @@ final class WelcomeView implements AutoCloseable {
 
             boolean current = desktop.hasWindow(item);
             boolean running = item.id().equals(working);
-            String failure = failures.get(item.id());
-            String reason = item.problem();
-            if (failure != null) reason = reason == null ? failure : reason + "。" + failure;
+            String reason = running ? null : failures.getOrDefault(item.id(), item.problem());
             problem.setText(reason);
             problem.setVisible(reason != null);
             detail.setText(current ? "已打开" : item.opened() == null ? "" : OPENED.format(item.opened()));

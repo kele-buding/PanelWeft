@@ -90,3 +90,6 @@
 .pending-inbox .tool-title { -fx-font-size: 13px; -fx-graphic-text-gap: 8; }
 .pending-inbox .pending-row { -fx-padding: 2 0; }
 .pending-inbox .pending-row .button { -fx-padding: 3 10; }
+.welcome .pending-inbox .creation-success { -fx-text-fill: -pw-ink; }
+.welcome .pending-inbox .creation-success .glyph { -fx-stroke: -pw-accent; }
+.welcome .pending-inbox .creation-entry .button { -fx-padding: 3 10; }

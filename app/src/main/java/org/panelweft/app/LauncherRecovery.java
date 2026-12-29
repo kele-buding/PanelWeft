@@ -4,6 +4,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.function.Consumer;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.scene.control.*;
@@ -13,6 +14,7 @@ import javafx.scene.layout.VBox;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.PendingOperation;
 import org.panelweft.api.ProjectService;
+import org.panelweft.api.Status;
 import org.panelweft.ui.Icon;
 import org.panelweft.ui.Ui;
 
@@ -22,6 +24,7 @@ final class LauncherRecovery extends VBox {
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
     private final ProjectService projects;
     private final Runnable refreshLauncher;
+    private final Consumer<PendingOperation> openProject;
     private final Label message = Ui.label("", "warning");
     private final Button details = new Button("查看详情");
     private final Button check = new Button("检查结果");
@@ -32,10 +35,11 @@ final class LauncherRecovery extends VBox {
     private long revision;
     private boolean unreadable;
 
-    LauncherRecovery(ProjectRuntime runtime, Runnable refreshLauncher) {
+    LauncherRecovery(ProjectRuntime runtime, Runnable refreshLauncher, Consumer<PendingOperation> openProject) {
         super(5);
         projects = runtime.projects();
         this.refreshLauncher = refreshLauncher;
+        this.openProject = openProject;
         setId("launcher-recovery");
         setMinWidth(0);
         getStyleClass().add("pending-inbox");
@@ -117,7 +121,7 @@ final class LauncherRecovery extends VBox {
                             && item.id().equals(row.pending.key().project())
                             && item.directory().equals(row.pending.directory()))
                     .map(ProjectRuntime.Recent::name).findFirst().orElse(null);
-            String text = row.name == null ? "创建项目" : "创建项目“" + row.name + "”";
+            String text = row.name == null ? "创建项目" : row.name;
             row.title.setText(text);
             row.title.setTooltip(new Tooltip(text));
         }
@@ -135,15 +139,27 @@ final class LauncherRecovery extends VBox {
         details.setVisible(!unreadable);
         details.setText(scroll.isVisible() ? "收起详情" : "查看详情");
         boolean single = entries.size() == 1;
-        boolean checked = entries.values().stream().allMatch(entry -> entry.answer != null);
+        long remaining = entries.values().stream().filter(entry -> entry.answer == null).count();
+        long created = entries.values().stream().filter(Entry::created).count();
+        long failed = entries.size() - remaining - created;
+        boolean checked = remaining == 0;
+        boolean retry = entries.values().stream().anyMatch(entry -> entry.confirmationFailed);
+        boolean complete = !unreadable && checked && failed == 0 && !retry;
+        message.getStyleClass().removeAll("warning", "creation-success");
+        message.getStyleClass().add(complete ? "creation-success" : "warning");
+        message.setGraphic((complete ? Icon.CHECK : Icon.HISTORY).node(16));
         if (unreadable) {
             message.setText("无法读取创建记录，请重试。");
+        } else if (retry) {
+            message.setText("有创建结果未能确认，请查看详情后重试。");
         } else if (checked) {
-            message.setText("创建结果已查明，请确认。");
+            message.setText(failed == 0 ? "已找到 " + created + " 个成功创建的项目"
+                    : created == 0 ? "有 " + failed + " 个项目创建失败"
+                    : "已创建 " + created + " 个项目，另有 " + failed + " 个创建失败");
         } else if (single && entries.firstEntry().getValue().name != null) {
-            message.setText("项目“" + entries.firstEntry().getValue().name + "”的创建结果尚未确认。");
+            message.setText("请检查“" + entries.firstEntry().getValue().name + "”是否已创建。");
         } else {
-            message.setText("有 " + entries.size() + " 项创建结果尚未确认。");
+            message.setText("有 " + remaining + " 项创建结果待检查。");
         }
         message.setTooltip(new Tooltip(message.getText()));
         check.setVisible(unreadable || !checked && (!single || !scroll.isVisible()));
@@ -156,9 +172,11 @@ final class LauncherRecovery extends VBox {
         final Label title = new Label();
         final Label result = Ui.label("创建结果尚未确认。", "muted");
         final Button action = new Button("检查结果");
+        final VBox actions = new VBox(3, action);
         String name;
         CreationCheck answer;
         boolean busy;
+        boolean confirmationFailed;
 
         Entry(PendingOperation pending) {
             super(6);
@@ -184,14 +202,18 @@ final class LauncherRecovery extends VBox {
             action.getStyleClass().add("creation-check");
             action.setOnAction(e -> {
                 if (answer == null) lookup();
-                else acknowledge();
+                else acknowledge(false);
             });
-            getChildren().setAll(info, action);
+            actions.setAlignment(javafx.geometry.Pos.CENTER_RIGHT);
+            actions.setMinWidth(USE_PREF_SIZE);
+            getChildren().setAll(info, actions);
         }
+
+        private boolean created() { return answer != null && answer.seen() == Status.OK; }
 
         private void busy(boolean value) {
             busy = value;
-            action.setDisable(value);
+            actions.setDisable(value);
             summary();
         }
 
@@ -206,7 +228,15 @@ final class LauncherRecovery extends VBox {
                     answer = reply;
                     action.getStyleClass().remove("creation-check");
                     action.getStyleClass().add("creation-confirm");
-                    action.setText("我已了解");
+                    action.setText("确认结果");
+                    if (created()) {
+                        var open = new Button("确认并打开");
+                        open.getStyleClass().addAll("primary", "creation-open");
+                        open.setMinWidth(USE_PREF_SIZE);
+                        open.setOnAction(e -> acknowledge(true));
+                        action.getStyleClass().add("flat");
+                        actions.getChildren().addFirst(open);
+                    }
                 } else {
                     action.setText("重新检查");
                 }
@@ -214,8 +244,8 @@ final class LauncherRecovery extends VBox {
             }, Platform::runLater);
         }
 
-        private void acknowledge() {
-            if (busy) return;
+        private void acknowledge(boolean open) {
+            if (busy || answer == null || open && !created() || entries.get(pending.key()) != this) return;
             busy(true);
             action.setText("确认中…");
             answer.acknowledge(projects).thenAcceptAsync(ok -> {
@@ -225,9 +255,13 @@ final class LauncherRecovery extends VBox {
                     rows.getChildren().remove(this);
                     if (entries.isEmpty()) scroll.setVisible(false);
                     summary();
-                    refreshLauncher.run();
+                    // Confirmation rechecks the original receipt. Opening still goes through
+                    // Desktop's project identity, exclusive session and window checks.
+                    if (open) openProject.accept(pending);
+                    else refreshLauncher.run();
                 } else {
-                    result.setText(answer.message() + " 确认未完成，请检查原文件夹后重试。");
+                    confirmationFailed = true;
+                    result.setText("确认未完成，请检查原文件夹后重试。");
                     action.setText("重试确认");
                     busy(false);
                 }

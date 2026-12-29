@@ -1,5 +1,6 @@
 package org.panelweft.app;
 
+import org.panelweft.api.Access;
 import org.panelweft.api.Code;
 import org.panelweft.api.Direction;
 import org.panelweft.api.Trace;
@@ -18,6 +19,15 @@ enum TraceScope {
             case DIRECT -> row.path().size() == 1;
             case INDIRECT -> row.path().size() > 1;
         };
+    }
+
+    // Edge.inUse describes the output reachable from a live root, not whether its input is enabled.
+    // An archived output can use an intermediate that is also live via a different path.
+    static String status(Trace row) {
+        if (row.broken()) return "不可读";
+        if (row.path().stream().anyMatch(e -> e.access() == Access.UNCHECKED)) return "待核实";
+        if (row.path().stream().anyMatch(edge -> !edge.inUse())) return "历史引用";
+        return DIRECT.matches(row) ? "仍在引用" : "间接使用中";
     }
 
     String empty(Direction direction, boolean more) {

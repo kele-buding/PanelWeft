@@ -19,14 +19,12 @@ final class GraphLines {
     private final List<Wire> wires = new ArrayList<>();
     private final Set<Ref> emphasized = new HashSet<>();
     private final Map<Pair, Double> ports = new HashMap<>();
-    private final Map<Ref, Long> current = new HashMap<>();
 
     GraphLines(GraphQuery.Scene scene, GraphLayout layout, Set<Edge> marked) {
         var groups = new LinkedHashMap<Pair, List<Edge>>();
         for (var edge : scene.edges()) {
             var pair = new Pair(edge);
             groups.computeIfAbsent(pair, ignored -> new ArrayList<>()).add(edge);
-            if (edge.currentNumber() != null) current.put(pair.input(), edge.currentNumber());
         }
         groups.forEach((pair, edges) -> {
             var from = layout.positions().get(pair.input());
@@ -65,7 +63,6 @@ final class GraphLines {
     private double port(Wire wire) { return ports.getOrDefault(wire.pair, wire.to.centerY()); }
 
     boolean dim(Ref ref) { return !emphasized.isEmpty() && !emphasized.contains(ref); }
-    Long current(Ref ref) { return current.get(ref); }
 
     void paint(GraphicsContext g, Theme theme, Ref selected, Ref hovered, double zoom,
                double left, double top, double right, double bottom) {
@@ -80,14 +77,14 @@ final class GraphLines {
                 if (wire.lane == null && (Math.max(a.centerY(), port(wire)) < top
                         || Math.min(a.centerY(), port(wire)) > bottom)) continue;
                 stroke(g, theme, wire, strong, zoom);
-                if (wire.lane == null && zoom >= .6 && (strong || wires.size() <= 18)) labels.add(wire);
+                if (wire.lane == null && zoom >= .75 && (strong || wires.size() <= 18)) labels.add(wire);
             }
         }
         g.setGlobalAlpha(1);
         if (labels.isEmpty()) return;
         g.setTextAlign(TextAlignment.CENTER);
         g.setTextBaseline(VPos.CENTER);
-        g.setFont(Typography.font(11.5, false));
+        g.setFont(Typography.font(13, false));
         var placed = new HashMap<Double, List<Double>>();
         for (var wire : labels.reversed()) {
             double x = (wire.from.right() + wire.to.x()) / 2;
@@ -95,8 +92,8 @@ final class GraphLines {
             var occupied = placed.computeIfAbsent(x, ignored -> new ArrayList<>());
             if (occupied.stream().anyMatch(used -> Math.abs(used - y) < 18)) continue;
             occupied.add(y);
-            String text = GraphCanvas.truncate(wire.label, 8);
-            double width = Math.min(GAP_X - 16, 10 + text.length() * 11.5);
+            String text = GraphCanvas.truncate(wire.label, 6);
+            double width = Math.min(GAP_X - 16, 10 + text.codePointCount(0, text.length()) * 13);
             g.setFill(theme.canvas);
             g.fillRoundRect(x - width / 2, y - 8, width, 16, 4, 4);
             g.setFill(wire.disabled ? theme.danger : wire.hot ? theme.warning
@@ -135,9 +132,9 @@ final class GraphLines {
         }
         g.stroke();
         g.setLineDashes();
-        // Leave room for the selection ring, which is painted after the line.
+        // Keep arrowheads clear of the target border.
         double size = 9.5 / Math.clamp(zoom, .52, 1.35);
-        x2 -= 4.8;
+        x2 -= 2.5;
         g.beginPath();
         g.moveTo(x2, y2);
         g.lineTo(x2 - size, y2 - size / 2);

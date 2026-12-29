@@ -10,8 +10,8 @@ import java.util.concurrent.CancellationException;
 
 /** Geometry only. The view keeps the original edges, including distinct uses of the same version. */
 record GraphLayout(Map<Ref, Point> positions, double width, double height, Map<Pair, Double> lanes) {
-    static final double WIDTH = 168, HEIGHT = 58, GAP_X = 116, GAP_Y = 24;
-    static final double PREVIEW = 88, EXTRA_LINE = 18;
+    static final double WIDTH = 184, HEIGHT = 64, GAP_X = 102, GAP_Y = 24;
+    static final double PREVIEW = 56, EXTRA_LINE = 22;
 
     record Point(double x, double y, double width, double height) {
         Point(double x, double y) { this(x, y, WIDTH, HEIGHT); }
@@ -25,6 +25,25 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height, Map<P
         boolean intersects(double left, double top, double right, double bottom) {
             return x <= right && y <= bottom && right() >= left && bottom() >= top;
         }
+    }
+
+    record Viewport(double scale, double x, double y) {}
+
+    /** Reserve the bottom controls. When the graph would be illegible, show the centre and
+     * as much adjacent content as possible without panning past the end of a short branch. */
+    Viewport viewport(double screenWidth, double screenHeight, Ref center, boolean automatic) {
+        double w = Math.max(1, screenWidth - 44), h = Math.max(1, screenHeight - 74);
+        double scale = Math.min(1.15, Math.min(w / width, h / height));
+        if (automatic) scale = Math.max(.85, scale);
+        var point = positions.get(center);
+        double x = offset(w, width * scale, point.centerX() * scale);
+        double y = offset(h, height * scale, point.centerY() * scale);
+        return new Viewport(scale, x + 22, y + 18);
+    }
+
+    private static double offset(double available, double content, double focus) {
+        if (content <= available) return (available - content) / 2;
+        return Math.clamp(available / 2 - focus, available - content, 0);
     }
 
     record Pair(Ref input, Ref output) {
@@ -49,8 +68,7 @@ record GraphLayout(Map<Ref, Point> positions, double width, double height, Map<P
 
     static double height(GraphQuery.Node node) {
         if (node == null) return HEIGHT;
-        int facts = (node.caption().current() ? 0 : 1) + (node.caption().active() ? 0 : 1)
-                + (node.direct() ? 1 : 0) + (node.indirect() ? 1 : 0) + (node.reviewed() ? 1 : 0);
+        int facts = GraphStatus.markers(node).size();
         return HEIGHT + (illustrated(node) ? PREVIEW : 0) + (facts > 1 ? EXTRA_LINE : 0);
     }
 
