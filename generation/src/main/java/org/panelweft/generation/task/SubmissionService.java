@@ -62,8 +62,14 @@ public final class SubmissionService {
                         return CompletableFuture.completedFuture(existing.get());
                     }
                     if (!previews.isCurrent(preview)) {
-                        return CompletableFuture.completedFuture(TaskResults.failed(
-                                Code.STALE_QUERY, "预览已失效，请重新核对后确认"));
+                        return transactions.read(session, () -> {
+                            TaskRecord accepted =
+                                    repository.findTaskByOperation(session, operationId);
+                            return accepted == null
+                                    ? TaskResults.<TaskView>failed(Code.STALE_QUERY,
+                                            "预览已失效，请重新核对后确认")
+                                    : replay(session, accepted, preview);
+                        });
                     }
                     return contexts.revalidate(preview).thenCompose(validated -> {
                         if (validated.status() != Status.OK) {
@@ -79,15 +85,26 @@ public final class SubmissionService {
     private CompletionStage<Result<TaskView>> write(GenerationPreview preview,
                                                     OperationId operationId,
                                                     ResolvedContext resolved) {
-        return transactions.write(preview.session(),
-                        () -> accept(preview, operationId, resolved),
-                        result -> result.status() == Status.OK)
-                .thenApply(result -> {
-                    if (result.status() == Status.OK) {
-                        previews.invalidate(preview);
-                    }
-                    return result;
-                });
+        return CompletableFuture.supplyAsync(() -> previews.locked(() -> {
+            TaskRecord accepted = transactions.read(preview.session(),
+                            () -> repository.findTaskByOperation(preview.session(), operationId))
+                    .toCompletableFuture().join();
+            if (accepted != null) {
+                return replay(preview.session(), accepted, preview);
+            }
+            if (!previews.isCurrent(preview)) {
+                return TaskResults.<TaskView>failed(Code.STALE_QUERY,
+                        "预览已失效，请重新核对后确认");
+            }
+            Result<TaskView> result = transactions.write(preview.session(),
+                    () -> accept(preview, operationId, resolved),
+                    written -> written.status() == Status.OK)
+                    .toCompletableFuture().join();
+            if (result.status() == Status.OK) {
+                previews.invalidate(preview);
+            }
+            return result;
+        }));
     }
 
     private Result<TaskView> accept(GenerationPreview preview, OperationId operationId,

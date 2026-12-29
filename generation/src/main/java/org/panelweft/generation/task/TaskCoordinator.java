@@ -1,13 +1,14 @@
 package org.panelweft.generation.task;
 
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import org.panelweft.api.Code;
 import org.panelweft.api.OperationId;
+import org.panelweft.api.ProjectId;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.TaskId;
@@ -26,7 +27,7 @@ public final class TaskCoordinator {
     private final SendIntentCoordinator sends;
     private final GenerationRepository repository;
     private final ProjectTxSupport transactions;
-    private final Set<TaskId> dispatching = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentMap<ProjectId, TaskId> ACTIVE = new ConcurrentHashMap<>();
 
     public TaskCoordinator(SubmissionService submissions, SendIntentCoordinator sends,
                            GenerationRepository repository, ProjectTxSupport transactions) {
@@ -42,14 +43,32 @@ public final class TaskCoordinator {
     }
 
     public CompletionStage<Result<DispatchOutcome>> dispatch(Session session, TaskId taskId) {
+        return run(session, taskId, false);
+    }
+
+    /** Explicit startup/recovery entry. Normal dispatch never adopts an in-flight intent. */
+    public CompletionStage<Result<DispatchOutcome>> recover(Session session, TaskId taskId) {
+        return run(session, taskId, true);
+    }
+
+    private CompletionStage<Result<DispatchOutcome>> run(Session session, TaskId taskId,
+                                                         boolean recovery) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
-        if (!dispatching.add(taskId)) {
+        TaskId active = ACTIVE.putIfAbsent(session.project(), taskId);
+        if (active != null) {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.RESOURCE_BUSY,
-                    "该任务正在执行，不能重复派发"));
+                    active.equals(taskId) ? "该任务正在执行，不能重复派发"
+                            : "该项目已有任务正在派发"));
         }
-        CompletionStage<Result<DispatchOutcome>> result = sends.dispatch(session, taskId);
-        result.whenComplete((ignored, failure) -> dispatching.remove(taskId));
+        CompletionStage<Result<DispatchOutcome>> result;
+        try {
+            result = recovery ? sends.recover(session, taskId) : sends.dispatch(session, taskId);
+        } catch (RuntimeException failure) {
+            ACTIVE.remove(session.project(), taskId);
+            throw failure;
+        }
+        result.whenComplete((ignored, failure) -> ACTIVE.remove(session.project(), taskId));
         return result;
     }
 
