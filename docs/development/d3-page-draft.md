@@ -40,6 +40,8 @@
   - `reconcileSaved` 按原 `OperationId` 查询 `AssetCommandService.receipt`：外层查询失败、
     查空或内层 `UNKNOWN` 保留正式下界和脏状态；只有匹配原键的 `OK` 回执才推进。
 - `PageEditing`、`PageSaveOutcome`、`PageResults`：编辑表单、保存结果和统一结果工厂。
+- `PageRenderProfile`、`PagePreviewGeometry`：单格/双格内容框、页码带、等比缩放居中计算；
+  采用 `s=(boxW/w, boxH/h)` 最小值，缺图槽保留框位但没有绘制矩形，不裁剪、不拉伸。
 
 ## 本地测试证据
 
@@ -61,13 +63,16 @@
 `savePage`、按草稿列表恢复最新版式稿、列表读失败不新建稿、原键回执查回后推进正式下界、
 查询失败或未决回执保持脏状态。
 
-结果：`generation` 60 项、根工程 clean verify 161 项通过，失败/错误/跳过均为 0。
+`PagePreviewGeometryTest` 4 项：单格内容框与等比居中、双格上下框与间距、缺图草稿槽、
+错误渲染参数拒绝。
+
+结果：`generation` 64 项、根工程 clean verify 165 项通过，失败/错误/跳过均为 0。
 测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）
 
 - 页稿 JavaFX 界面/`PageTab` 未实现，尚无真实窗口截图或操作录屏。
-- 等比单格/双格预览、画格选取控件和实际图像读取/缓存未接入。
+- 预览几何已经实现，但实际图像读取/缓存、等比显示控件与画格选取控件未接入。
 - 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
   或组长提供的页面写替身）。
 - 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
