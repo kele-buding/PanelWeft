@@ -644,6 +644,27 @@ public final class GenerationRepository {
                 preparationId.value().toString(), candidateId.value().toString()).isEmpty();
     }
 
+    /** Find the sole local delivery still holding the execution slot. Never claim a remote request. */
+    public CandidateRecord interruptedDelivery(Session session) {
+        var rows = sql().query("""
+                SELECT c.* FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                    JOIN gen_attempt a ON a.task_id=c.task_id AND a.attempt_no=c.attempt_no
+                WHERE t.project_id=? AND t.current_attempt_no=c.attempt_no AND c.ordinal=1
+                  AND a.phase='DELIVERING' AND c.state='RETAIN_PENDING' AND c.retain_operation_id IS NOT NULL
+                LIMIT 2""", GenerationRepository::readCandidate, session.project().value().toString());
+        if (rows.size() > 1) throw new IllegalStateException("Multiple interrupted deliveries");
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public UUID preparationOwner(Session session, CandidateRecord expected) {
+        var rows = sql().query("""
+                SELECT c.preparation_session FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.revision=? AND c.preparation_session IS NOT NULL
+                """, row -> UUID.fromString(row.getString(1)), session.project().value().toString(),
+                expected.candidateId().value().toString(), expected.revision());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
     /** Only V1 prepared rows predate the session marker and may need legacy receipt repair. */
     public boolean legacyPreparation(Session session, CandidateId candidate) {
         return !sql().query("""

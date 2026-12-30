@@ -5,11 +5,16 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 import org.panelweft.api.*;
+import org.panelweft.core.CandidateTransactions;
+import org.panelweft.core.WriteCoordinator;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.candidate.CandidateParticipantImpl;
+import org.panelweft.generation.candidate.CandidateViewAssembler;
 import org.panelweft.generation.spi.CandidateParticipant;
+import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
@@ -61,7 +66,7 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
         if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
-        if (running != 0 || active != null && active.hasPendingResponse()) {
+        if (paused || running != 0 || active != null && active.hasPendingResponse()) {
             return completedFuture(fail(Code.STATE_CONFLICT));
         }
         active = null;
@@ -126,6 +131,56 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
                 ? displayed.status() == Status.OK && result.value().image().equals(pending.resource())
                 : displayed.status() == Status.FAILED && displayed.problem().equals(result.problem()))
                 .exceptionally(error -> false);
+    }
+
+    @FunctionalInterface
+    interface Recovery {
+        Recovery NONE = () -> completedFuture(ok(Unit.DONE));
+        CompletionStage<Result<Unit>> run();
+    }
+
+    /** Called in one project transaction with admissions paused. Do not wait or start I/O here. */
+    synchronized Result<Recovery> planRecovery(Session session, WriteCoordinator writes) {
+        var local = active;
+        if (!paused || local == null || !local.session().equals(session)) return fail(Code.SESSION_INVALID);
+        var row = repository.interruptedDelivery(session);
+        if (row == null) return ok(Recovery.NONE);
+        if (!repository.hasSuccessfulResponseEvidence(session, row.taskId(), row.attemptNo())) {
+            return fail(Code.PENDING);
+        }
+        var attempt = repository.findAttempt(session, row.taskId(), row.attemptNo());
+        if (attempt.deliveryState() != AttemptRecord.DeliveryState.READY || row.access() != Access.AVAILABLE
+                || row.preparationId() == null || row.resourceId() == null
+                || repository.preparationUsedByOtherCandidate(session, row.candidateId(), row.preparationId())
+                || new CandidateViewAssembler(repository).assemble(session, row).status() != Status.OK) {
+            return fail(Code.PENDING);
+        }
+        var write = new Write(session, row.retainOperationId(), null, null, null);
+        var item = new Incoming(row.taskId(), row.attemptNo(), row.ordinal(), row.candidateId(),
+                row.resourceId(), row.preparationId());
+        var decision = CandidateTransactions.recoverRetain(writes, write, item,
+                repository.preparationOwner(session, row), row.downloadedSha256());
+        if (decision == CandidateTransactions.Recovery.UNVERIFIED) return fail(Code.PENDING);
+        // Resume the normal writer before invoking Core. Its previous()/reserve() arbitrate
+        // any late submission on the same key. B and the project handover stay paused throughout.
+        return ok(() -> {
+            CompletionStage<?> submission = decision == CandidateTransactions.Recovery.CONTINUE
+                    ? services.candidates().retain(write, item) : completedFuture(null);
+            return submission.thenCompose(ignored -> local.reconcileRetained(row.candidateId()))
+                    .thenCompose(result -> recoveryResult(session, row, result));
+        });
+    }
+
+    private CompletionStage<Result<Unit>> recoveryResult(Session session, CandidateRecord row, Result<?> result) {
+        if (result.status() == Status.OK) return completedFuture(ok(Unit.DONE));
+        if (result.status() == Status.UNKNOWN) return completedFuture(fail(Code.PENDING));
+        // A verified non-commit is a successful check only after B has actually closed the attempt.
+        return transactions.read(session, () -> {
+            var candidate = repository.findCandidate(session, row.candidateId());
+            var attempt = repository.findAttempt(session, row.taskId(), row.attemptNo());
+            return candidate.state() == CandidateRecord.State.RETAIN_FAILED
+                    && attempt.phase() == AttemptRecord.Phase.CLOSED ? ok(Unit.DONE) : fail(Code.PENDING);
+        });
     }
 
     /** Only reconcile an existing local retain. There is no remote query, cancel or redispatch adapter here. */

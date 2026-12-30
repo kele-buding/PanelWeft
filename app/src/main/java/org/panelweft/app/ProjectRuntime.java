@@ -419,11 +419,17 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             var suspects = new ArrayList<Ref>();
             verifyAndRecover(expected, active.project().directory(), suspects);
             scan = resources.scan(expected, suspects);
-            return ok(Unit.DONE);
-        }).whenComplete((result, error) -> {
-            if (local != null) local.unpause();
-            changing.set(false);
-        });
+            if (local == null) return ok(ProjectGeneration.Recovery.NONE);
+            return storage.write(expected.project().value(), expected.id().value(),
+                    () -> local.planRecovery(expected, writes), plan -> plan.status() == Status.OK)
+                    .toCompletableFuture().join();
+        }).thenCompose(plan -> plan.status() == Status.OK ? plan.value().run()
+                : completedFuture(new Result<Unit>(plan.status(), null, plan.problem())))
+                .exceptionally(error -> fail(Code.PENDING))
+                .whenComplete((result, error) -> {
+                    if (local != null) local.unpause();
+                    changing.set(false);
+                }).toCompletableFuture().minimalCompletionStage();
     }
 
     private <T> CompletionStage<Result<T>> whileIdle(Supplier<Result<T>> task) {

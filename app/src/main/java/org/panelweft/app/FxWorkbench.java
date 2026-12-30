@@ -178,7 +178,12 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     void checkPending() {
-        pending.refresh(this::reconcile, () -> status.setText("当前没有待核对的操作"));
+        // A durable B delivery can predate Core acceptance and be invisible to pending().
+        if (runtime.localGeneration().isPresent() && session.get().isPresent()) {
+            reconcile(session.get().orElseThrow());
+        } else {
+            pending.refresh(this::reconcile, () -> status.setText("当前没有待核对的操作"));
+        }
     }
 
     Desktop desktop() { return desktop; }
