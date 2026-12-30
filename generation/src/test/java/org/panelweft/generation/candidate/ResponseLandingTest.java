@@ -509,6 +509,139 @@ class ResponseLandingTest {
     }
 
     @Test
+    void restartTakesOverStaleClaimAndOnlyOneConcurrentRecoveryGetsTheReference()
+            throws Exception {
+        try (var rig = new Rig("remote-restart-concurrent", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var oldFetcher = new GateFetcher();
+            var oldService = new RemoteImageDownloadService(rig.repository, rig.support,
+                    oldFetcher, rig.service, CLOCK);
+            var oldPending = oldService.download(rig.session, rig.taskId, 1)
+                    .toCompletableFuture();
+            oldFetcher.entered.get(5, TimeUnit.SECONDS);
+            String oldClaim = rig.remote().fetchClaim();
+            assertNotNull(oldClaim);
+
+            var recoveryFetcher = new GateFetcher();
+            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
+                    recoveryFetcher, rig.service, CLOCK);
+            var first = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            var second = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
+            CompletableFuture.anyOf(first, second).get(5, TimeUnit.SECONDS);
+            var busy = first.isDone() ? first : second;
+            var winner = first.isDone() ? second : first;
+            var refused = busy.get(1, TimeUnit.SECONDS);
+            assertEquals(Status.FAILED, refused.status());
+            assertEquals(Code.RESOURCE_BUSY, refused.problem().code());
+            assertEquals(1, recoveryFetcher.calls.get());
+            assertNotNull(rig.remote().fetchClaim());
+            assertNotEquals(oldClaim, rig.remote().fetchClaim());
+            assertEquals(2, rig.remote().fetchAttemptCount());
+            assertEquals(AttemptRecord.DeliveryState.RETRIEVING,
+                    rig.attempt().deliveryState());
+
+            recoveryFetcher.pending.complete(CandidateResults.ok(
+                    new RawImage(Media.PNG, png())));
+            assertEquals(Status.OK, winner.get(5, TimeUnit.SECONDS).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(1, rig.count("gen_call"));
+            oldFetcher.pending.complete(CandidateResults.failed(Code.PROVIDER_UNAVAILABLE,
+                    "late old failure"));
+            await(oldPending);
+        }
+    }
+
+    @Test
+    void oldSuccessAfterTakeoverCannotWriteCandidateBeforeTheNewClaimLands() throws Exception {
+        try (var rig = new Rig("remote-restart-old-success", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var oldFetcher = new GateFetcher();
+            var oldService = new RemoteImageDownloadService(rig.repository, rig.support,
+                    oldFetcher, rig.service, CLOCK);
+            var oldPending = oldService.download(rig.session, rig.taskId, 1)
+                    .toCompletableFuture();
+            oldFetcher.entered.get(5, TimeUnit.SECONDS);
+
+            var recoveryFetcher = new GateFetcher();
+            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
+                    recoveryFetcher, rig.service, CLOCK);
+            var recovered = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
+            String newClaim = rig.remote().fetchClaim();
+            assertNotNull(newClaim);
+
+            oldFetcher.pending.complete(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            var oldResult = oldPending.get(5, TimeUnit.SECONDS);
+
+            assertEquals(Status.FAILED, oldResult.status());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertNull(rig.candidate().downloadedSha256());
+            assertEquals(newClaim, rig.remote().fetchClaim());
+            assertEquals(2, rig.remote().fetchAttemptCount());
+            assertEquals(AttemptRecord.DeliveryState.RETRIEVING,
+                    rig.attempt().deliveryState());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+
+            recoveryFetcher.pending.complete(CandidateResults.ok(
+                    new RawImage(Media.PNG, png())));
+            assertEquals(Status.OK, recovered.get(5, TimeUnit.SECONDS).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void oldFailureAfterTakeoverCannotClearNewClaimOrDelivery() throws Exception {
+        try (var rig = new Rig("remote-restart-old-failure", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var oldFetcher = new GateFetcher();
+            var oldService = new RemoteImageDownloadService(rig.repository, rig.support,
+                    oldFetcher, rig.service, CLOCK);
+            var oldPending = oldService.download(rig.session, rig.taskId, 1)
+                    .toCompletableFuture();
+            oldFetcher.entered.get(5, TimeUnit.SECONDS);
+
+            var recoveryFetcher = new GateFetcher();
+            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
+                    recoveryFetcher, rig.service, CLOCK);
+            var recovered = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
+            String newClaim = rig.remote().fetchClaim();
+            assertNotNull(newClaim);
+
+            oldFetcher.pending.complete(CandidateResults.failed(Code.PROVIDER_UNAVAILABLE,
+                    "old claim expired"));
+            var oldResult = oldPending.get(5, TimeUnit.SECONDS);
+
+            assertEquals(Status.FAILED, oldResult.status());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertEquals(newClaim, rig.remote().fetchClaim());
+            assertEquals(2, rig.remote().fetchAttemptCount());
+            assertNull(rig.remote().lastFetchError());
+            assertEquals(AttemptRecord.DeliveryState.RETRIEVING,
+                    rig.attempt().deliveryState());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+            assertEquals(1, recoveryFetcher.calls.get());
+            assertEquals(1, rig.count("gen_call"));
+
+            recoveryFetcher.pending.complete(CandidateResults.ok(
+                    new RawImage(Media.PNG, png())));
+            assertEquals(Status.OK, recovered.get(5, TimeUnit.SECONDS).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
     void cancelledTaskCannotBeRevivedByLateSuccessOrFailedByInvalidImages() throws IOException {
         try (var rig = new Rig("cancelled-task", 1024 * 1024)) {
             await(rig.support.write(rig.session, () -> rig.repository.updateTaskStatus(

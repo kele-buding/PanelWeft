@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +61,17 @@ public final class ResponseLandingService {
 
     public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
                                                          int attemptNo, List<RawImage> images) {
+        return land(session, taskId, attemptNo, images, null);
+    }
+
+    /**
+     * Claim-aware landing for a remote download. The expected claim is checked in the same
+     * transaction as the first candidate write, so a stale success callback cannot land after
+     * another download has taken over the reference.
+     */
+    public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
+                                                         int attemptNo, List<RawImage> images,
+                                                         UUID expectedClaim) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
         Objects.requireNonNull(images, "images");
@@ -70,7 +82,7 @@ public final class ResponseLandingService {
                             Code.INVALID_ARGUMENT,
                             "响应图片数量异常（" + images.size() + "），不挑选替代");
                 }
-                return beginStore(session, context, images.getFirst());
+                return beginStore(session, context, images.getFirst(), expectedClaim);
             }
             if (context.candidate().state() == CandidateRecord.State.DOWNLOADING
                     || context.candidate().state() == CandidateRecord.State.TEMP_READY
@@ -163,7 +175,7 @@ public final class ResponseLandingService {
     }
 
     private CompletionStage<Result<CandidateRecord>> beginStore(
-            Session session, LandingContext context, RawImage image) {
+            Session session, LandingContext context, RawImage image, UUID expectedClaim) {
         Instant now = clock.instant();
         String tempRef = context.candidate().tempRef();
         if (tempRef == null || !tempRef.endsWith(".part")) {
@@ -175,6 +187,12 @@ public final class ResponseLandingService {
                             context.task().taskId(), context.attempt().attemptNo())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "任务尝试或成功调用证据已变化，不能接收响应");
+                    }
+                    if (expectedClaim != null
+                            && !repository.isCurrentRemoteFetchClaim(session,
+                            context.candidate().candidateId(), expectedClaim)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "下载领取已失效，不能用旧回调写入候选");
                     }
                     if (!repository.beginCandidateDownload(session,
                             context.candidate().candidateId())) {

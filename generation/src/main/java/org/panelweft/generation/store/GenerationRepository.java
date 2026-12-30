@@ -653,9 +653,54 @@ public final class GenerationRepository {
                    AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
                                 ON t.task_id=c.task_id
                                WHERE c.candidate_id=gen_remote_image.candidate_id
-                                 AND t.project_id=? AND c.state='EXPECTED')
+                                 AND t.project_id=? AND c.state='EXPECTED'
+                                 AND t.current_attempt_no=c.attempt_no)
                 """, claim.toString(), candidateId.value().toString(),
                 session.project().value().toString()) == 1;
+    }
+
+    /**
+     * Replace a persisted claim only if it is still exactly the claim that was observed, the
+     * candidate is still waiting and the candidate belongs to the current task attempt.
+     */
+    public boolean takeOverRemoteFetch(Session session, CandidateId candidateId,
+                                       UUID previousClaim, UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(previousClaim, "previousClaim");
+        Objects.requireNonNull(claim, "claim");
+        if (previousClaim.equals(claim)) {
+            throw new IllegalArgumentException("claim must change on takeover");
+        }
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_attempt_count=fetch_attempt_count+1,
+                       last_fetch_error=NULL, fetch_claim=?
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state='EXPECTED'
+                                 AND t.current_attempt_no=c.attempt_no)
+                """, claim.toString(), candidateId.value().toString(), previousClaim.toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    /** The first candidate write of a claimed download must still hold this exact claim. */
+    public boolean isCurrentRemoteFetchClaim(Session session, CandidateId candidateId,
+                                              UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        List<Integer> rows = sql().query("""
+                SELECT 1 FROM gen_remote_image r
+                  JOIN gen_candidate c ON c.candidate_id=r.candidate_id
+                  JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE r.candidate_id=? AND r.fetch_claim=?
+                   AND t.project_id=? AND c.state='EXPECTED'
+                   AND t.current_attempt_no=c.attempt_no
+                """, row -> row.getInt(1), candidateId.value().toString(), claim.toString(),
+                session.project().value().toString());
+        return !rows.isEmpty();
     }
 
     public boolean markRemoteFetchFailed(Session session, CandidateId candidateId, UUID claim,

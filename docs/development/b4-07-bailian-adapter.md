@@ -44,3 +44,55 @@
 - 没有 `GenerationModule`/app 装配、B-S4-06 端点与凭据界面、B-S3-01 联合 `retain`、任务查询/候选预览和生成确认页面。
 - 首版不含参考图外发；角色/场景参考图和多图参考的协议、顺序、数据授权、能力上限见 [R-B-01](generation-r-b-01.md) §7。
 - 未与组长真实 `CORE-S2-01` 及 PR #13 基线联验。
+
+## 2026-12-30 复审整改：B24-06、main 同步与 #20 集成顺序
+
+### B24-06 重启后的失效领取接管
+
+- `RemoteImageDownloadService` 以一个实例作为当前 runtime 的活跃下载边界，实例内维护
+  `activeClaims`；同一实例仍有在途请求时，第二次 `download` 返回 `RESOURCE_BUSY` 且不发 GET。
+- 新打开的 runtime 创建新服务实例后，持久化在 `gen_remote_image.fetch_claim` 的旧领取不再
+  属于活跃集合。此时不是无条件清空，而是调用
+  `GenerationRepository.takeOverRemoteFetch(project, candidate, oldClaim, newClaim)`：
+  `WHERE fetch_claim=旧领取`、候选仍 `EXPECTED`、任务项目与当前尝试仍匹配，只允许一个并发
+  入口成功换取新领取并递增 `fetch_attempt_count`；失败者返回资源忙，不调用 fetcher。
+- `beginRemoteFetch` 同样增加 `task.current_attempt_no = candidate.attempt_no` 条件；
+  start/takeover 事务还要求任务仍 `RUNNING`、尝试未关闭，避免旧领取重开已结束任务。
+- `ResponseLandingService.land(..., expectedClaim)` 在**首次候选写入的同一事务内**、
+  `beginCandidateDownload` 之前，用 `isCurrentRemoteFetchClaim` 校验当前领取。旧成功回调
+  即使在新领取已建立、原引用仍在 `EXPECTED` 时到达，也只能得到 `STATE_CONFLICT`，无法把
+  候选写成 `DOWNLOADING`；旧失败回调的 `markRemoteFetchFailed` 也因 `fetch_claim=旧值` 失败，
+  不清新领取、不回退交付状态。
+- `ResponseLandingService` 原有的无 claim `land(...)` 入口不变；下载服务走新增的 claim-aware
+  重载，直接响应落地与现有 B23 测试不受影响。
+
+新增 `ResponseLandingTest` 3 项：
+
+- `restartTakesOverStaleClaimAndOnlyOneConcurrentRecoveryGetsTheReference`：
+  旧实例提交领取并卡在 GET；新建实例后两个并发恢复只有一个成功换取新领取、只发一次新 GET，
+  另一个得到 `RESOURCE_BUSY`；原引用下载成功，`gen_call` 仍为 1。
+- `oldSuccessAfterTakeoverCannotWriteCandidateBeforeTheNewClaimLands`：
+  接管后新 GET 尚未返回时，注入旧成功回调；候选仍 `EXPECTED`、无摘要、没有调用 Core prepare，
+  新领取与 `RETRIEVING` 状态保持，随后新下载成功。
+- `oldFailureAfterTakeoverCannotClearNewClaimOrDelivery`：
+  接管后注入旧失败回调；新领取、下载次数、`last_fetch_error`、attempt/task 状态不变，
+  随后仍可用原引用下载成功。
+
+`ResponseLandingTest` 共 22 项；`generation` 模块 75 项通过。
+
+### main 同步与冲突解决
+
+- 以 `#23` 合入后的 `main@f7033843` 树、真实 merge-base `e0e5325` 做同步合并（合并提交
+  `56f5b74`，同步快照提交 `6368dee`）。仅 `ResponseLandingTest.java` 冲突。
+- 保留 main 新增的 5 条回归（取消任务、关闭尝试、调用模型错配、迟到异常图片数、
+  另一服务不中断活跃写入）及 `WriteGate`；同时补回本分支 4 条下载回归
+  （失败重试原引用、预算不足复用、并发只发一次 GET、旧失败不回退成功/关闭）与所需的
+  `Rig.addRemoteReference/remote()`、`FakeFetcher/GateFetcher` 替身。
+- 同步后执行根工程 `clean verify`：**612 项通过**，0 失败/错误/跳过；`generation` 75 项。
+
+### 与 #20 的后续集成顺序
+
+本轮未把 #20 并入 #24。建议先合入 #24，再由 #20 同步 main 并解决
+`GenerationRepository.java` 冲突；解决时保留 #20 的候选登记、保留/拒绝操作，同时保留 #24
+的 `gen_remote_image` 读取、领取、接管、失败/成功回写及 `fetch_claim` 条件，不删除任一侧
+方法或放宽 `current_attempt_no`/`EXPECTED`/旧 claim 条件。

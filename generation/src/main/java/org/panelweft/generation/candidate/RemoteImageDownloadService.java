@@ -3,7 +3,9 @@ package org.panelweft.generation.candidate;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionStage;
 
 import org.panelweft.api.Code;
@@ -24,6 +26,9 @@ import org.panelweft.generation.store.TaskRecord;
 /**
  * Downloads one provider reference without ever generating again. A failed GET leaves the remote
  * success untouched and the candidate waiting; the same persisted URL can be retried later.
+ * One instance is the active-download boundary of one opened project runtime; a new runtime
+ * instance may take over a persisted claim left by an earlier instance, while a claim created by
+ * a still-running request in this instance stays busy.
  */
 public final class RemoteImageDownloadService {
     private final GenerationRepository repository;
@@ -31,6 +36,7 @@ public final class RemoteImageDownloadService {
     private final RemoteImageFetcher fetcher;
     private final ResponseLandingService landing;
     private final Clock clock;
+    private final Set<String> activeClaims = ConcurrentHashMap.newKeySet();
 
     public RemoteImageDownloadService(GenerationRepository repository,
                                       ProjectTxSupport transactions, RemoteImageFetcher fetcher,
@@ -53,9 +59,20 @@ public final class RemoteImageDownloadService {
                     }
                     DownloadContext context = loaded.value();
                     if (context.candidate().state() == CandidateRecord.State.EXPECTED) {
-                        if (context.remote().fetchClaim() != null) {
-                            return completed(CandidateResults.failed(Code.RESOURCE_BUSY,
-                                    "远程图片正在下载，不能重复进入"));
+                        String observedClaim = context.remote().fetchClaim();
+                        if (observedClaim != null) {
+                            if (activeClaims.contains(observedClaim)) {
+                                return completed(CandidateResults.failed(Code.RESOURCE_BUSY,
+                                        "远程图片正在下载，不能重复进入"));
+                            }
+                            UUID previous;
+                            try {
+                                previous = UUID.fromString(observedClaim);
+                            } catch (IllegalArgumentException invalid) {
+                                return completed(CandidateResults.failed(Code.STATE_CONFLICT,
+                                        "远程图片领取身份无效，不能接管"));
+                            }
+                            return takeOverFetch(session, context, previous);
                         }
                         return beginFetch(session, context);
                     }
@@ -87,45 +104,77 @@ public final class RemoteImageDownloadService {
 
     private CompletionStage<Result<CandidateRecord>> beginFetch(Session session,
                                                                 DownloadContext context) {
+        return startFetch(session, context, null);
+    }
+
+    private CompletionStage<Result<CandidateRecord>> takeOverFetch(
+            Session session, DownloadContext context, UUID previousClaim) {
+        return startFetch(session, context, previousClaim);
+    }
+
+    /**
+     * A service instance is the active-download boundary. A newly opened runtime sees persisted
+     * old claims but has no active request for them, so the conditional repository update can
+     * hand the same reference to exactly one recovery request.
+     */
+    private CompletionStage<Result<CandidateRecord>> startFetch(Session session,
+                                                                DownloadContext context,
+                                                                UUID previousClaim) {
         UUID claim = UUID.randomUUID();
-        return transactions.write(session, () -> {
-                    if (!repository.hasSuccessfulResponseEvidence(session,
-                            context.task().taskId(), context.attempt().attemptNo())) {
-                        return CandidateResults.failed(Code.STATE_CONFLICT,
-                                "任务尝试或成功调用证据已变化");
-                    }
-                    if (!repository.beginRemoteFetch(session,
-                            context.candidate().candidateId(), claim)) {
-                        return CandidateResults.failed(Code.RESOURCE_BUSY,
-                                "远程图片正在下载或领取状态已变化");
-                    }
-                    AttemptRecord attempt = repository.findAttempt(session,
-                            context.task().taskId(), context.attempt().attemptNo());
-                    TaskRecord task = repository.findTask(session, context.task().taskId());
-                    if (attempt == null || task == null || attempt.phase() == AttemptRecord.Phase.CLOSED) {
-                        return CandidateResults.failed(Code.STATE_CONFLICT,
-                                "任务尝试已结束，不能下载图片");
-                    }
-                    if (!repository.updateDelivery(session, context.task().taskId(),
-                            context.attempt().attemptNo(), attempt.phase(),
-                            AttemptRecord.Phase.DELIVERING,
-                            AttemptRecord.DeliveryState.RETRIEVING, null, null,
-                            "正在下载生成图片")) {
-                        throw new IllegalStateException("download attempt not updated");
-                    }
-                    if (!repository.updateTaskStatus(session, context.task().taskId(),
-                            task.state(), TaskState.RUNNING, clock.instant(),
-                            "正在下载生成图片")) {
-                        throw new IllegalStateException("download task not updated");
-                    }
-                    return CandidateResults.ok(Unit.DONE);
-                }, result -> result.status() == Status.OK)
-                .thenCompose(started -> {
-                    if (started.status() != Status.OK) {
-                        return completed(CandidateResults.copyFailure(started));
-                    }
-                    return fetch(session, context, claim);
-                });
+        String token = claim.toString();
+        activeClaims.add(token);
+        CompletionStage<Result<CandidateRecord>> ended;
+        try {
+            ended = transactions.write(session, () -> {
+                        if (!repository.hasSuccessfulResponseEvidence(session,
+                                context.task().taskId(), context.attempt().attemptNo())) {
+                            return CandidateResults.failed(Code.STATE_CONFLICT,
+                                    "任务尝试或成功调用证据已变化");
+                        }
+                        boolean claimed = previousClaim == null
+                                ? repository.beginRemoteFetch(session,
+                                context.candidate().candidateId(), claim)
+                                : repository.takeOverRemoteFetch(session,
+                                context.candidate().candidateId(), previousClaim, claim);
+                        if (!claimed) {
+                            return CandidateResults.failed(Code.RESOURCE_BUSY,
+                                    "远程图片正在下载或领取状态已变化");
+                        }
+                        AttemptRecord attempt = repository.findAttempt(session,
+                                context.task().taskId(), context.attempt().attemptNo());
+                        TaskRecord task = repository.findTask(session, context.task().taskId());
+                        if (attempt == null || task == null
+                                || attempt.phase() == AttemptRecord.Phase.CLOSED
+                                || task.currentAttemptNo() != context.attempt().attemptNo()
+                                || task.state() != TaskState.RUNNING) {
+                            return CandidateResults.failed(Code.STATE_CONFLICT,
+                                    "任务尝试已结束或已不是当前运行尝试");
+                        }
+                        if (!repository.updateDelivery(session, context.task().taskId(),
+                                context.attempt().attemptNo(), attempt.phase(),
+                                AttemptRecord.Phase.DELIVERING,
+                                AttemptRecord.DeliveryState.RETRIEVING, null, null,
+                                "正在下载生成图片")) {
+                            throw new IllegalStateException("download attempt not updated");
+                        }
+                        if (!repository.updateTaskStatus(session, context.task().taskId(),
+                                task.state(), TaskState.RUNNING, clock.instant(),
+                                "正在下载生成图片")) {
+                            throw new IllegalStateException("download task not updated");
+                        }
+                        return CandidateResults.ok(Unit.DONE);
+                    }, result -> result.status() == Status.OK)
+                    .thenCompose(started -> {
+                        if (started.status() != Status.OK) {
+                            return completed(CandidateResults.copyFailure(started));
+                        }
+                        return fetch(session, context, claim);
+                    });
+        } catch (RuntimeException failure) {
+            activeClaims.remove(token);
+            throw failure;
+        }
+        return ended.whenComplete((result, failure) -> activeClaims.remove(token));
     }
 
     private CompletionStage<Result<CandidateRecord>> fetch(Session session,
@@ -143,7 +192,7 @@ public final class RemoteImageDownloadService {
             }
             RawImage image = result.value();
             return landing.land(session, context.task().taskId(),
-                            context.attempt().attemptNo(), List.of(image))
+                            context.attempt().attemptNo(), List.of(image), claim)
                     .thenCompose(landed -> finishAfterLanding(session,
                             context.candidate().candidateId(), claim, landed));
         });
