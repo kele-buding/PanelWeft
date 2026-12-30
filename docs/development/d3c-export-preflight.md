@@ -65,3 +65,14 @@
 - 没有 JavaFX 预览/确认页面、样稿标记与操作提示；也没有和真实 Core
   `freezeExport`、真实 `ResourceService.acquire(EXPORT)/releaseExport` 联验。
 - `sampleRequired` 与 range 的显示、覆盖目标确认和重新预览的用户交互未实现。
+
+## CI 重跑记录（2026-12-30）
+
+- PR #29 的 run 52700308286：Ubuntu verify success；Windows verify 在
+  “Verify modules on Windows” step 以 exit code 1 结束（annotation 只有该退出码）。
+  GitHub 匿名 API 的 job/step logs 返回 403（要求管理员），公开 job 页逐步日志也
+  要求登录，未能取得具体失败测试名。
+- 同一 `65e9aec` 已经包含在后续 stack 分支中：PR #30 的 8eb2385 / 3761392 与 PR #31
+  的 f58cf24 / 3c77c46 / cdc0148 的 Windows verify 均 success，说明当前树在 Windows
+  可以干净通过，PR29 该次失败更像 runner/偶发。该 docs-only 提交仅用于重跑 CI；
+  重跑后以 PR #29 的实际 checks 为准，不把上述推断写成已定位根因。
