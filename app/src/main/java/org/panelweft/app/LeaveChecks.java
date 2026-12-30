@@ -12,17 +12,29 @@ import org.panelweft.api.PendingOperation;
 import org.panelweft.api.Result;
 import org.panelweft.api.Status;
 import org.panelweft.ui.Leave;
+import org.panelweft.editor.ui.EditTab;
 import org.panelweft.ui.TabAction;
 import org.panelweft.ui.WorkspaceTab;
 
-/** Capture every choice before saving, save before discarding, never trust a stale answer. */
+/** Finish saves and collect all confirmations before any tab discards its input. */
 final class LeaveChecks {
     private final Executor ui;
     private final BooleanSupplier valid;
     private final Function<WorkspaceTab, CompletionStage<Result<Boolean>>> confirm;
+    enum EditorChoice { SAVE, KEEP, DISCARD, CANCEL }
+
+    private final Function<EditTab, CompletionStage<EditorChoice>> askEditor;
     private final Map<WorkspaceTab, Leave> choices = new IdentityHashMap<>();
+    private final Map<EditTab, Long> keep = new IdentityHashMap<>();
+    private final Map<EditTab, Long> discard = new IdentityHashMap<>();
 
     LeaveChecks(Executor ui, BooleanSupplier valid, Function<WorkspaceTab, CompletionStage<Result<Boolean>>> confirm) {
+        this(ui, valid, confirm, page -> CompletableFuture.completedFuture(EditorChoice.CANCEL));
+    }
+
+    LeaveChecks(Executor ui, BooleanSupplier valid, Function<WorkspaceTab, CompletionStage<Result<Boolean>>> confirm,
+                Function<EditTab, CompletionStage<EditorChoice>> askEditor) {
+        this.askEditor = askEditor;
         this.ui = ui;
         this.valid = valid;
         this.confirm = confirm;
@@ -31,6 +43,30 @@ final class LeaveChecks {
     static boolean settled(Result<List<PendingOperation>> pending) {
         return pending.status() == Status.OK
                 && pending.value().stream().noneMatch(item -> item.status() == Status.UNKNOWN);
+    }
+
+    // A retained draft is intentionally still dirty. A new keystroke or pending operation
+    // invalidates this permission, including during the last asynchronous inbox check.
+    boolean ready(WorkspaceTab page) {
+        if (page instanceof EditTab editor) {
+            if (editor.leaveBlocked()) return false;
+            if (keep.containsKey(editor)) return keep.get(editor) == editor.sequence();
+        }
+        return !page.dirty();
+    }
+
+    private CompletionStage<Boolean> choose(EditTab page) {
+        long approved = page.sequence();
+        return askEditor.apply(page).thenApplyAsync(choice -> {
+            if (!valid.getAsBoolean() || approved != page.sequence() || page.leaveBlocked()) return false;
+            switch (choice) {
+                case CANCEL -> { return false; }
+                case SAVE -> choices.put(page, Leave.SAVE);
+                case KEEP -> keep.put(page, approved);
+                case DISCARD -> discard.put(page, approved);
+            }
+            return true;
+        }, ui);
     }
 
     CompletionStage<Boolean> prepare(List<WorkspaceTab> pages) {
@@ -47,6 +83,11 @@ final class LeaveChecks {
                 }, ui);
             }, ui);
         }
+        for (var page : pages) {
+            if (!(page instanceof EditTab editor)) continue;
+            ready = ready.thenComposeAsync(ok -> ok && valid.getAsBoolean() && choices.get(editor) == Leave.DISCARD
+                    ? choose(editor) : CompletableFuture.completedFuture(ok), ui);
+        }
         for (var action : List.of(Leave.SAVE, Leave.DISCARD)) {
             for (var page : pages) {
                 ready = ready.thenComposeAsync(ok -> {
@@ -54,17 +95,39 @@ final class LeaveChecks {
                     if (choices.get(page) != action) return CompletableFuture.completedFuture(true);
                     if (action == Leave.SAVE) return page.execute(TabAction.SAVE).thenApplyAsync(result ->
                             valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
-                    return confirm.apply(page).thenComposeAsync(answer -> {
-                        if (!valid.getAsBoolean() || answer.status() != Status.OK || !answer.value()) {
-                            return CompletableFuture.completedFuture(false);
+                    if (page instanceof EditTab editor) {
+                        if (keep.containsKey(editor)) {
+                            if (!ready(editor)) return CompletableFuture.completedFuture(false);
+                            return editor.keepDraft().thenApplyAsync(result ->
+                                    valid.getAsBoolean() && result.status() == Status.OK && ready(editor), ui);
                         }
-                        return page.discardConfirmed().thenApplyAsync(result ->
-                                valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
-                    }, ui);
+                        return CompletableFuture.completedFuture(discard.containsKey(editor)
+                                && discard.get(editor) == editor.sequence() && !editor.leaveBlocked());
+                    }
+                    return confirm.apply(page).thenApplyAsync(answer ->
+                            valid.getAsBoolean() && answer.status() == Status.OK && answer.value(), ui);
                 }, ui);
             }
         }
-        return ready.thenApplyAsync(ok -> ok && valid.getAsBoolean() && pages.stream().noneMatch(WorkspaceTab::dirty), ui)
+        for (var page : pages) {
+            ready = ready.thenComposeAsync(ok -> {
+                if (!ok || !valid.getAsBoolean()) return CompletableFuture.completedFuture(false);
+                if (choices.get(page) != Leave.DISCARD || keep.containsKey(page)) return CompletableFuture.completedFuture(true);
+                return page.discardConfirmed().thenApplyAsync(result ->
+                        valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
+            }, ui);
+        }
+        // Session shutdown precedes disposal of the FX nodes. Retire untouched sequence-zero
+        // drafts while the owning session is still live, after all leave decisions have succeeded.
+        for (var page : pages) {
+            if (!(page instanceof EditTab editor)) continue;
+            ready = ready.thenComposeAsync(ok -> {
+                if (!ok || !valid.getAsBoolean() || !ready(editor)) return CompletableFuture.completedFuture(false);
+                return editor.cleanupPlaceholder().thenApplyAsync(result ->
+                        valid.getAsBoolean() && result.status() == Status.OK && ready(editor), ui);
+            }, ui);
+        }
+        return ready.thenApplyAsync(ok -> ok && valid.getAsBoolean() && pages.stream().allMatch(this::ready), ui)
                 .exceptionally(error -> false);
     }
 }

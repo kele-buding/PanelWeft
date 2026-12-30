@@ -27,20 +27,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ViewRegistryTest {
     private final ViewRegistry registry = new ViewRegistry();
     private final StartViews pages = new StartViews(null, null);
-    private final StartViews.Tools tools = new StartViews.Tools();
+    private final org.panelweft.ui.ToolPaneProvider tools = new EvidenceViews(null, null).panels().getFirst();
+
+    @Test void jointRegistrationRequiresAllModuleRoutesInAdditionToFiveCoreViews() {
+        var evidence = new EvidenceViews(null, null);
+        assertEquals(java.util.Set.of(View.TRACE, View.IMPACT, View.PLAN, View.COMPARE, View.HISTORY), evidence.views());
+        var error = assertThrows(IllegalArgumentException.class, () -> EvidenceViews.requireAllViews(List.of(evidence, pages)));
+        assertTrue(error.getMessage().contains("LIBRARY"));
+        assertTrue(error.getMessage().contains("CANDIDATE"));
+    }
+
+    @Test void planReusesOneTabAcrossStepFocusButNeverAcrossPlans() {
+        var scope = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var id = UUID.randomUUID();
+        var a = EvidenceViews.plan(scope, id, UUID.randomUUID());
+        var b = EvidenceViews.plan(scope, id, UUID.randomUUID());
+        assertTrue(ViewRegistry.sameTab(a, b));
+        assertNotEquals(ViewRegistry.identity(a), ViewRegistry.identity(EvidenceViews.plan(scope, UUID.randomUUID(), null)));
+    }
 
     @Test void installsNavigationAndProvidersInOrderExactlyOnce() {
         var entries = new ArrayList<>(StartViews.navigation());
         registry.register(entries, List.of(tools), List.of(pages));
         entries.clear();
-        assertEquals(List.of(StartViews.HOME, StartViews.SETTINGS),
+        assertEquals(List.of(StartViews.SETTINGS),
                 registry.entries().stream().map(entry -> entry.destination(Optional.empty())).toList());
         for (var entry : registry.entries()) {
             assertTrue(entry.visible(Optional.empty()));
             var target = entry.destination(Optional.empty());
             assertSame(pages, registry.provider(target.view()));
-            assertTrue(registry.panes().getFirst().supports(target));
+            org.junit.jupiter.api.Assertions.assertFalse(registry.panes().getFirst().supports(target));
         }
+        var opened = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var overview = StartViews.overview(opened);
+        assertTrue(registry.panes().getFirst().supports(overview));
+        assertSame(pages, registry.provider(overview.view()));
+        assertNotEquals(ViewRegistry.identity(overview), ViewRegistry.identity(StartViews.HOME));
         assertNull(registry.provider(View.GENERATE));
         assertThrows(IllegalStateException.class,
                 () -> registry.register(List.of(), List.of(), List.of()));

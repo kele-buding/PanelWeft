@@ -4,27 +4,17 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
-import javafx.geometry.Pos;
+import javafx.beans.value.ChangeListener;
 import javafx.scene.Node;
-import javafx.scene.control.Button;
-import javafx.scene.control.Label;
-import javafx.scene.layout.VBox;
-import javafx.scene.shape.SVGPath;
+import javafx.scene.control.*;
+import javafx.scene.layout.*;
 import org.panelweft.api.Code;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Unit;
-import org.panelweft.ui.Leave;
-import org.panelweft.ui.Location;
-import org.panelweft.ui.NavigationContribution;
-import org.panelweft.ui.PaneHandle;
-import org.panelweft.ui.TabAction;
-import org.panelweft.ui.TabProvider;
-import org.panelweft.ui.ToolPaneProvider;
-import org.panelweft.ui.View;
-import org.panelweft.ui.WorkspaceTab;
+import org.panelweft.ui.*;
 
-/** The app owns these global routes until the editor and platform providers register. */
+/** PROJECTS with a session is its overview. The global launcher has no tab. */
 final class StartViews implements TabProvider {
     static final Location HOME = location(View.PROJECTS);
     static final Location SETTINGS = location(View.SETTINGS);
@@ -40,9 +30,10 @@ final class StartViews implements TabProvider {
         return new Location(view, null, null, null, null, null, null, null, null, null, null, null);
     }
 
+    static Location overview(Session session) { return EvidenceViews.at(View.PROJECTS, session, null); }
+
     static List<NavigationContribution> navigation() {
-        return List.of(new Entry("app.projects", "项目", HOME),
-                new Entry("app.settings", "设置", SETTINGS));
+        return List.of(new Entry("app.settings", "设置", SETTINGS));
     }
 
     record Entry(String key, String label, Location target) implements NavigationContribution {
@@ -53,84 +44,92 @@ final class StartViews implements TabProvider {
     @Override public Set<View> views() { return Set.of(View.PROJECTS, View.SETTINGS); }
 
     @Override public WorkspaceTab create(Location target) {
-        if (target.view() == View.PROJECTS) return new ProjectsTab(runtime, workbench);
-        var title = label("服务设置", "headline");
-        var sub = label("模型配置与连接测试尚未接入", "subtitle");
-        var hint = label("当前版本不会读取密钥或调用外部服务。", "hint");
-        var content = new VBox(10, mark(), title, sub, hint);
-        content.setAlignment(Pos.CENTER);
-        content.getStyleClass().add("start");
-        return new StartTab(target, content);
+        if (target.view() == View.PROJECTS) return new OverviewTab(runtime, workbench, target);
+        return settings(workbench.themes(), workbench.desktop(), () -> {
+            workbench.resetLayout();
+            workbench.notifyUser("已恢复默认布局", Optional.empty());
+        });
     }
 
-    private record StartTab(Location location, Node content) implements WorkspaceTab {
+    static WorkspaceTab settings(ThemeManager themes, Desktop desktop, Runnable resetLayout) {
+        var light = new ToggleButton("浅色", Icon.SUN.node());
+        var dark = new ToggleButton("深色", Icon.MOON.node());
+        var group = new ToggleGroup();
+        group.getToggles().setAll(light, dark);
+        group.selectToggle(themes.current() == Theme.LIGHT ? light : dark);
+        group.selectedToggleProperty().addListener((p, old, selected) -> {
+            if (selected == null) group.selectToggle(old);
+            else {
+                var chosen = selected == dark ? Theme.DARK : Theme.LIGHT;
+                if (desktop != null) desktop.themeProperty().set(chosen);
+                else if (themes.current() != chosen) themes.set(chosen);
+            }
+        });
+        ChangeListener<Theme> reflect = (p, old, next) -> group.selectToggle(next == Theme.LIGHT ? light : dark);
+        themes.themeProperty().addListener(reflect);
+
+        var reset = Ui.button("恢复默认布局", Icon.LAYOUT, resetLayout);
+        var palette = Ui.row(8, label("界面主题", "section"), Ui.spacer(), light, dark);
+        var layout = Ui.row(8, label("面板布局", "section"), Ui.spacer(), reset);
+        var content = new VBox(16, label("应用设置", "headline"), new Separator(), palette);
+        var bindings = new java.util.ArrayList<Runnable>();
+        if (desktop != null) {
+            var compact = option("紧凑导航栏（仅图标）", "compact", desktop.compactProperty(), bindings);
+            var reduced = option("减少动效", "reduced", Motion.reducedProperty(), bindings);
+            var restore = option("重新打开项目时恢复上次工作区", "restore", desktop.restoreProperty(), bindings);
+            var welcome = new RadioButton("显示欢迎窗口");
+            var reopen = new RadioButton("重新打开最近项目");
+            reopen.setId("reopen");
+            var startup = new ToggleGroup();
+            startup.getToggles().setAll(welcome, reopen);
+            startup.selectToggle(desktop.reopenProperty().get() ? reopen : welcome);
+            startup.selectedToggleProperty().addListener((p, old, selected) -> {
+                if (selected != null) desktop.reopenProperty().set(selected == reopen);
+            });
+            ChangeListener<Boolean> update = (p, old, next) -> startup.selectToggle(next ? reopen : welcome);
+            desktop.reopenProperty().addListener(update);
+            bindings.add(() -> desktop.reopenProperty().removeListener(update));
+            content.getChildren().addAll(compact, reduced, layout, new Separator(),
+                    label("启动时", "section"), new FlowPane(16, 10, welcome, reopen), restore);
+        } else content.getChildren().add(layout);
+        content.getStyleClass().add("workspace-settings");
+        var scroll = new ScrollPane(content);
+        scroll.setFitToWidth(true);
+        return new StartTab(SETTINGS, scroll, () -> {
+            themes.themeProperty().removeListener(reflect);
+            bindings.forEach(Runnable::run);
+        });
+    }
+
+    private static CheckBox option(String text, String id, javafx.beans.property.BooleanProperty setting,
+                                   List<Runnable> bindings) {
+        var box = new CheckBox(text);
+        box.setId(id);
+        box.setWrapText(true);
+        box.selectedProperty().bindBidirectional(setting);
+        bindings.add(() -> box.selectedProperty().unbindBidirectional(setting));
+        return box;
+    }
+
+    private record StartTab(Location location, Node content, Runnable dispose) implements WorkspaceTab {
         @Override public void activate(Location target) {}
         @Override public void deactivate() {}
         @Override public boolean dirty() { return false; }
         @Override public Set<TabAction> enabled() { return Set.of(); }
         @Override public CompletionStage<Result<Unit>> execute(TabAction action) {
-            return FxWorkbench.failure(Code.STATE_CONFLICT, "只读页面无法编辑");
+            return FxWorkbench.failure(Code.STATE_CONFLICT, "设置页不支持此命令");
         }
         @Override public CompletionStage<Result<Leave>> requestLeave() {
             return FxWorkbench.success(Leave.CLEAN);
         }
         @Override public CompletionStage<Result<Unit>> discardConfirmed() {
-            return FxWorkbench.failure(Code.STATE_CONFLICT, "只读页面没有可放弃的编辑");
+            return FxWorkbench.failure(Code.STATE_CONFLICT, "没有可放弃的编辑");
         }
-        @Override public void close() {}
+        @Override public void close() { dispose.run(); }
     }
 
     static Label label(String name, String style) {
-        var label = new Label(name);
-        label.getStyleClass().add(style);
-        return label;
+        return Ui.label(name, style);
     }
 
-    static Node mark() {
-        // A small comic page with one diagonal gutter.
-        var image = new SVGPath();
-        image.setContent("M0 0 H54 L22 30 H0 Z M60 0 V30 H28 Z M0 35 H19 V58 H0 Z M24 35 H60 V58 H24 Z");
-        image.getStyleClass().add("mark");
-        return image;
-    }
-
-    static Button unavailable(String text) {
-        var button = new Button(text);
-        button.setDisable(true);
-        button.setMaxWidth(Double.MAX_VALUE);
-        return button;
-    }
-
-    static final class Tools implements ToolPaneProvider {
-        @Override public String key() { return "app.start-tools"; }
-        @Override public boolean supports(Location target) { return target.session() == null; }
-
-        @Override public PaneHandle create(Location target) {
-            var panel = new VBox(10);
-            panel.getStyleClass().add("tool-panel");
-            if (target.view() == View.PROJECTS) {
-                panel.getChildren().addAll(label("项目目录", "tool-title"),
-                        tip("创建项目时，请选择一个空文件夹。创建完成后可从最近项目中打开。"),
-                        label("打开已有项目", "section"),
-                        tip("选择包含 panelweft.sqlite 的文件夹。同名项目可以通过目录和编号区分。"),
-                        label("未收到保存结果", "section"),
-                        tip("点击右下角的「核对操作」，按原操作号查询。"));
-            } else {
-                panel.getChildren().addAll(label("服务设置", "tool-title"), unavailable("模型配置"),
-                        unavailable("连接测试"));
-            }
-            return new StartPane(panel);
-        }
-
-        private static Label tip(String text) {
-            var note = label(text, "muted");
-            note.setWrapText(true);
-            note.setMaxWidth(176);
-            return note;
-        }
-    }
-
-    private record StartPane(Node node) implements PaneHandle {
-        @Override public void close() {}
-    }
 }
