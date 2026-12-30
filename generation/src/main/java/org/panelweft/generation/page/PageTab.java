@@ -3,6 +3,7 @@ package org.panelweft.generation.page;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -89,7 +90,10 @@ public final class PageTab implements WorkspaceTab {
     private final Button draftButton = new Button("暂存草稿");
     private final Button saveButton = new Button("保存页稿");
     private final Button reconcileButton = new Button("核对原保存");
+    private final Button undoButton = new Button("撤销");
+    private final Button redoButton = new Button("重做");
     private final List<Button> slotButtons = new ArrayList<>();
+    private final PageEditHistory history = new PageEditHistory();
 
     private Location location;
     private PageEditing editing;
@@ -128,9 +132,11 @@ public final class PageTab implements WorkspaceTab {
         draftButton.setOnAction(event -> storeDraft());
         saveButton.setOnAction(event -> execute(TabAction.SAVE));
         reconcileButton.setOnAction(event -> reconcilePending());
+        undoButton.setOnAction(event -> execute(TabAction.UNDO));
+        redoButton.setOnAction(event -> execute(TabAction.REDO));
         draftButton.getStyleClass().add("primary");
         HBox bar = new HBox(8, new Label("页名"), nameField, new Label("版式"), layoutBox,
-                draftButton, saveButton, reconcileButton);
+                undoButton, redoButton, draftButton, saveButton, reconcileButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         HBox.setHgrow(nameField, Priority.ALWAYS);
 
@@ -166,6 +172,7 @@ public final class PageTab implements WorkspaceTab {
         long preview = ++previewGeneration;
         loading = true;
         editing = null;
+        history.clear();
         pendingOperation = null;
         pendingSubmitted = null;
         discarded = false;
@@ -244,6 +251,10 @@ public final class PageTab implements WorkspaceTab {
         boolean ready = editing != null && !loading && !disposed && !discarded;
         nameField.setDisable(!ready);
         layoutBox.setDisable(!ready);
+        undoButton.setDisable(!ready || saving || savingDraft || pendingOperation != null
+                || !history.canUndo());
+        redoButton.setDisable(!ready || saving || savingDraft || pendingOperation != null
+                || !history.canRedo());
         for (Button button : slotButtons) {
             button.setDisable(!ready);
         }
@@ -256,6 +267,7 @@ public final class PageTab implements WorkspaceTab {
 
     private void onNameChanged(String next) {
         if (updatingFields || editing == null || editing.name().equals(next)) return;
+        history.remember(editing);
         editing = editing.withName(next);
         markEdited();
     }
@@ -277,6 +289,7 @@ public final class PageTab implements WorkspaceTab {
         try {
             PageLayout nextLayout = PageLayoutModel.switchLayout(editing.layout(), target,
                     keep, null);
+            history.remember(editing);
             editing = editing.withLayout(nextLayout, keep);
         } catch (IllegalArgumentException rejected) {
             status.setText("无法切换版式：" + rejected.getMessage());
@@ -355,6 +368,7 @@ public final class PageTab implements WorkspaceTab {
         if (!positionExists) return;
         PageLayout nextLayout = PageLayoutModel.selectFrame(editing.layout(), position, frame);
         if (nextLayout.equals(editing.layout())) return;
+        history.remember(editing);
         editing = editing.withLayout(nextLayout, editing.keepFrom());
         markEdited();
         updateSlots();
@@ -519,6 +533,8 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Unit>> execute(TabAction action) {
+        if (action == TabAction.UNDO) return historyAction(true);
+        if (action == TabAction.REDO) return historyAction(false);
         if (action != TabAction.SAVE) {
             return completed(PageResults.failed(Code.INVALID_ARGUMENT, "页稿页签暂不支持该操作"));
         }
@@ -539,6 +555,40 @@ public final class PageTab implements WorkspaceTab {
             return completed(PageResults.ok(Unit.DONE));
         }
         return saveFormally();
+    }
+
+    private CompletionStage<Result<Unit>> historyAction(boolean undo) {
+        if (editing == null || disposed || discarded || editing.drafts().discarded()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "页稿尚未就绪"));
+        }
+        if (loading) {
+            return completed(PageResults.failed(Code.RESOURCE_BUSY, "页稿仍在读取"));
+        }
+        if (saving || savingDraft) {
+            return completed(PageResults.failed(Code.RESOURCE_BUSY, "页稿正在保存"));
+        }
+        if (pendingOperation != null) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT,
+                    "上次保存结果尚未确认，请先核对原操作号"));
+        }
+        Optional<PageEditing> restored = undo ? history.undo(editing) : history.redo(editing);
+        if (restored.isEmpty()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT,
+                    undo ? "没有可撤销的修改" : "没有可重做的修改"));
+        }
+        PageEditing next = restored.get();
+        try {
+            next.drafts().beginEdit();
+        } catch (IllegalStateException closed) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "草稿已放弃"));
+        }
+        editing = next;
+        applyFormFields();
+        updateSlots();
+        refreshPreview();
+        status.setText(undo ? "已撤销，未保存的正式修改" : "已重做，未保存的正式修改");
+        updateControls();
+        return completed(PageResults.ok(Unit.DONE));
     }
 
     private CompletionStage<Result<Unit>> saveFormally() {
@@ -736,6 +786,7 @@ public final class PageTab implements WorkspaceTab {
                     if (generation == loadGeneration && editing != null
                             && editing.drafts() == snapshot.drafts() && !disposed) {
                         discarded = true;
+                        history.clear();
                         status.setText("草稿已放弃");
                         updateControls();
                     }
@@ -772,7 +823,11 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public Set<TabAction> enabled() {
-        return editing == null || disposed ? Set.of() : Set.of(TabAction.SAVE);
+        if (editing == null || disposed) return Set.of();
+        var actions = EnumSet.of(TabAction.SAVE);
+        if (history.canUndo()) actions.add(TabAction.UNDO);
+        if (history.canRedo()) actions.add(TabAction.REDO);
+        return actions;
     }
 
     @Override
