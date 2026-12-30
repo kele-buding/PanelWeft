@@ -52,6 +52,11 @@
   `ImageHandle`，空槽跳过，不可读原图返回失败，不直接访问项目文件。
 - `PageDraftCoordinator.discard`：仅在明确放弃后调用 `DraftService.discard`，成功后会话
   进入终止态；之后 `beginEdit`/`store` 被拒绝，不能把旧稿重新写回。
+- `PageTab` / `PageTabProvider`：`View.PAGE` 的 JavaFX 页签工厂；包含页名、版式下拉
+  （单格→双格显式选择保留位置、有图缩格拒绝）、画格选择（FRAME + LAYOUT 当前版）、
+  等比预览、暂存草稿、正式保存、按原操作号核对、离开前保存/放弃/取消确认、确认后
+  `discardConfirmed`。所有异步查询/图像读取在 FX 线程外完成，结果按 load/preview
+  generation 丢弃迟到回包；图像解码在 `CompletableFuture` 工作线程完成后才回 FX 绑定。
 
 ## 本地测试证据
 
@@ -67,7 +72,7 @@
 不覆盖高序号、失败/UNKNOWN 不推进、恢复 seq7 后续写 seq8/9、正式保存成功时保留
 保存期间的新输入、`beginEdit` 先占号再做暂存、放弃草稿后拒绝继续写。
 
-`PageEditServiceTest` 11 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
+`PageEditServiceTest` 13 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
 身份与序列、新页保存使用 `Write.submitted` 与 `orderRevision` 且成功后才清 dirty、
 已有页保存使用 base/linkRevision、CHECK 不清稿、页名为空/缺槽/画格不可读时不调用
 `savePage`、按草稿列表恢复最新版式稿、列表读失败不新建稿、原键回执查回后推进正式下界、
@@ -81,14 +86,15 @@
 后续画格不可读时失败且前一张句柄已关闭。
 
 结果：`generation` 71 项、根工程 clean verify 172 项通过，失败/错误/跳过均为 0。
-测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
+`PageTab` 已编入 generation 并通过全量编译验证，但没有独立 UI 自动化测试；测试使用
+冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）
 
-- 页稿 JavaFX 界面/`PageTab` 未实现，尚无真实窗口截图或操作录屏。
-- 预览几何和真实图像加载已实现，但 JavaFX 等比显示控件、缓存策略与画格选取控件未接入。
+- `PageTabProvider` 尚未在冻结的 app 中注册，尚无真实窗口截图或操作录屏；
+  画格选择当前只提供每张画格的当前正式版，缓存/共享解码预算尚未接入。
 - 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
   或组长提供的页面写替身）。
 - 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
-- `reconcileSaved` 需要界面保留原 `OperationId` 与草稿标记后显式调用，离开时
-  `discardConfirmed` 的页面交互也尚未实现。
+- `PageTab` 尚无自动暂存定时器、撤销/重做快照栈，也尚未在真实 Core 项目上走完
+  打开→改版式→暂存→保存→关闭/恢复/放弃的手工联验流程。

@@ -322,11 +322,7 @@ public final class PageEditService {
             }
             PageEdit pageEdit;
             try {
-                pageEdit = editing.base() == null
-                        ? new PageEdit(null, name, editing.layout(), editing.orderRevision(),
-                        editing.keepFrom(), null, null, null)
-                        : new PageEdit(editing.base(), name, editing.layout(), null,
-                        editing.keepFrom(), editing.linkRevision(), null, null);
+                pageEdit = pageEdit(editing);
             } catch (RuntimeException invalid) {
                 return completed(PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
                         "页面保存基准不完整"));
@@ -365,6 +361,17 @@ public final class PageEditService {
                         return completed(PageResults.ok(new PageSaveOutcome(receipt, submitted)));
                     });
         });
+    }
+
+    /** Build the immutable edit value for a draft put or a formal save from the current form. */
+    public PageEdit pageEdit(PageEditing editing) {
+        Objects.requireNonNull(editing, "editing");
+        String name = editing.name().strip();
+        return editing.base() == null
+                ? new PageEdit(null, name, editing.layout(), editing.orderRevision(),
+                editing.keepFrom(), null, null, null)
+                : new PageEdit(editing.base(), name, editing.layout(), null,
+                editing.keepFrom(), editing.linkRevision(), null, null);
     }
 
     /**
