@@ -183,6 +183,20 @@ class PageOrderServiceTest {
         assertEquals(Code.STRUCTURE_CONFLICT, retry.problem().code());
         assertEquals(1, f.drafts.puts.size());
         assertEquals(0, f.structure.writes.size());
+
+        PageOrderEditing accepted = f.service.acceptCurrentOrder(reloaded).value();
+        assertEquals(reloaded.members(), accepted.local());
+        assertFalse(accepted.staged());
+        assertEquals(1, accepted.localSequence());
+        PageOrderEditing moved = await(f.service.move(accepted, 0, 3)).value();
+        assertEquals(2, moved.localSequence());
+        assertEquals(2, f.drafts.puts.size());
+        OperationId next = new OperationId(UUID.randomUUID());
+        f.structure.receipts.add(PageResults.ok(receipt(next, 9L)));
+        PageOrderSubmission submitted = await(f.service.submit(moved, next)).value();
+        assertEquals(9L, submitted.editing().revision());
+        assertEquals(8L, f.structure.pageOrders.getLast().revision());
+        assertEquals(moved.local(), f.structure.pageOrders.getLast().members());
     }
 
     @Test

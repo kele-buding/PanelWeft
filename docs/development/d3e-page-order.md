@@ -37,6 +37,8 @@
     `CHECK` 原样返回，`UNKNOWN`/key 错/无结构修订均不推进；
   - `reload(editing)`：只重读 `Order`，替换 revision/members，不改本地次序；
     保留旧 `local` 并清空 staged 标记，避免用冲突前的 mark 穿过确认。
+  - `acceptCurrentOrder(editing)`：仅由用户显式调用，接受重载后的当前完整成员集合并把
+    `local` 设为该集合（保留同 DraftId/coordinator，清 staged）；`reload` 本身绝不自动调用它。
 - `PageOrderSubmission`：成功后的下一编辑态（新 revision）与本次 Receipt。
 
 ## 本地测试证据
@@ -52,7 +54,8 @@
 - 已暂存后 `restore(session, draftId)` 恢复同一 DraftId、local、sequence1、revision5；
   再次 move 得到 seq2（不重置）；
 - reload 遇到成员集合多出新页：保留本地旧序列不变、不自动合并，`reorder(local)` 返回
-  CHECK/STRUCTURE_CONFLICT 且不 put、不调 reorderPages；
+  CHECK/STRUCTURE_CONFLICT 且不 put、不调 reorderPages；显式 `acceptCurrentOrder` 后
+  seq1 的 coordinator 继续用于新 move，seq2 暂存并按 revision8 提交成功（下一 revision9）；
 - 漏员、重复成员、无效 move 返回 CHECK/FAILED；未暂存 submit 返回 STATE_CONFLICT；
   上述都零 reorderPages；
 - submit 返回 UNKNOWN 或回执 key 不匹配：revision 仍 5、formalSequence 仍 0、原 staged
@@ -72,8 +75,8 @@ UI 编号列表/翻页预览的实窗测试。
 
 - 没有编号列表与上移/下移按钮的 JavaFX 绑定、选中页预览、冲突差异面板；本增量只有
   `PageOrderService` 状态层。
-- 没有把 `reload` 后的“成员变化”转换成用户可选的接受/放弃流程：目前保留本地但阻止提交；
-  UI 需要提示重新开始或重新确认。
+- 已有显式 `acceptCurrentOrder` 作为成员变化后的“接受当前页序”服务入口，但没有 JavaFX
+  差异面板/放弃入口，也没有与 `reload` 提示的绑定。
 - 未接 `PlanHandoffCoordinator`/TaskManager；没有真实 `StructureService.reorderPages` 的
   并发、重开和同号幂等联验，也未运行 B-DD-T17 的真 Core 部分。
 - 未改页面样式、页版、画格引用；这些应由 Core 的原子事务验证。

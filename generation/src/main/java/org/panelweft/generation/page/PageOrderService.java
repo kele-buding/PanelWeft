@@ -197,6 +197,17 @@ public final class PageOrderService {
         });
     }
 
+    /**
+     * Explicit user action after a reload whose member set changed: adopt the newly read complete
+     * order as the local basis. This is never called by reload itself, so no silent merge happens.
+     */
+    public Result<PageOrderEditing> acceptCurrentOrder(PageOrderEditing editing) {
+        Objects.requireNonNull(editing, "editing");
+        List<AssetId> current = List.copyOf(editing.members());
+        return PageResults.ok(new PageOrderEditing(editing.session(), editing.revision(),
+                current, current, editing.drafts(), -1, -1));
+    }
+
     private CompletionStage<Result<Order>> order(Session session) {
         CompletionStage<Result<Order>> order;
         try {
