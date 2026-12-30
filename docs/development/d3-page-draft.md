@@ -39,6 +39,9 @@
     `FAILED`、调用异常或未知结果不清稿，不推进正式下界。
   - `reconcileSaved` 按原 `OperationId` 查询 `AssetCommandService.receipt`：外层查询失败、
     查空或内层 `UNKNOWN` 保留正式下界和脏状态；只有匹配原键的 `OK` 回执才推进。
+  - `rebaseAfterSave` 以成功回执第一项 `Binding.saved` 作为新基准并重读页面；保存期间产生的
+    更高序号编辑保留本地名称/布局并继续 dirty，未更新时采用保存后的名称/布局，后续保存
+    不再提交旧 `orderRevision`。
 - `PageEditing`、`PageSaveOutcome`、`PageResults`：编辑表单、保存结果和统一结果工厂。
 - `PageRenderProfile`、`PagePreviewGeometry`：单格/双格内容框、页码带、等比缩放居中计算；
   采用 `s=(boxW/w, boxH/h)` 最小值，缺图槽保留框位但没有绘制矩形，不裁剪、不拉伸。
@@ -62,11 +65,12 @@
 已有页保存使用 base/linkRevision、CHECK 不清稿、页名为空/缺槽/画格不可读时不调用
 `savePage`、按草稿列表恢复最新版式稿、列表读失败不新建稿、原键回执查回后推进正式下界、
 查询失败或未决回执保持脏状态。
+另含保存绑定回写、保存期间新输入保留两项。
 
 `PagePreviewGeometryTest` 4 项：单格内容框与等比居中、双格上下框与间距、缺图草稿槽、
 错误渲染参数拒绝。
 
-结果：`generation` 64 项、根工程 clean verify 165 项通过，失败/错误/跳过均为 0。
+结果：`generation` 66 项、根工程 clean verify 167 项通过，失败/错误/跳过均为 0。
 测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）
@@ -76,5 +80,5 @@
 - 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
   或组长提供的页面写替身）。
 - 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
-- 尚未实现保存后 `Receipt` 的页绑定回写到编辑器表单；`reconcileSaved` 需要界面保留原
-  `OperationId` 与草稿标记后显式调用，离开时 `discardConfirmed` 的页面交互也尚未实现。
+- `reconcileSaved` 需要界面保留原 `OperationId` 与草稿标记后显式调用，离开时
+  `discardConfirmed` 的页面交互也尚未实现。

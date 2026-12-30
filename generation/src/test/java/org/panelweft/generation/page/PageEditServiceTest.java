@@ -19,6 +19,7 @@ import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
+import org.panelweft.api.Binding;
 import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
 import org.panelweft.api.Detail;
@@ -374,6 +375,75 @@ class PageEditServiceTest {
         assertEquals(0, commands.savePageCalls.get());
     }
 
+    @Test
+    void savedPageRebindsTheEditorToTheReturnedBinding() {
+        Ref savedRef = pageRef();
+        Ref frame = frameRef();
+        PageLayout savedLayout = PageLayoutModel.single(frame);
+        var queries = new QueryStub();
+        queries.details.put(frame, PageResults.ok(frameDetail(frame, Access.AVAILABLE, true)));
+        queries.details.put(savedRef,
+                PageResults.ok(pageDetail(savedRef, savedLayout, "第一页", 9L)));
+        var commands = new CommandStub();
+        OperationId operation = new OperationId(UUID.randomUUID());
+        var service = service(queries, new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), commands, new DraftStub());
+        PageEditing opened = await(service.open(newLocation())).value();
+        PageEditing editing = opened.withName("第一页").withLayout(savedLayout, null);
+        commands.response = PageResults.ok(receipt(operation, savedRef,
+                editing.drafts().draftId()));
+        PageSaveOutcome saved = await(service.save(editing, operation, null)).value();
+
+        var rebound = await(service.rebaseAfterSave(editing, saved));
+
+        assertEquals(Status.OK, rebound.status());
+        PageEditing next = rebound.value();
+        assertEquals(savedRef, next.base());
+        assertNull(next.orderRevision());
+        assertEquals(9L, next.linkRevision());
+        assertEquals("第一页", next.name());
+        assertEquals(savedLayout, next.layout());
+        assertEquals(editing.drafts().draftId(), next.drafts().draftId());
+    }
+
+    @Test
+    void rebaseAfterSaveKeepsEditsMadeWhileSavingAndLeavesThemDirty() {
+        Ref savedRef = pageRef();
+        Ref frame = frameRef();
+        PageLayout savedLayout = PageLayoutModel.single(frame);
+        var queries = new QueryStub();
+        queries.details.put(frame, PageResults.ok(frameDetail(frame, Access.AVAILABLE, true)));
+        queries.details.put(savedRef,
+                PageResults.ok(pageDetail(savedRef, savedLayout, "第一页", 9L)));
+        var commands = new CommandStub();
+        OperationId operation = new OperationId(UUID.randomUUID());
+        var service = service(queries, new StructureStub(new Order(OrderKind.PAGES, 5,
+                List.of())), commands, new DraftStub());
+        PageEditing opened = await(service.open(newLocation())).value();
+        PageEditing savedSnapshot = opened.withName("第一页").withLayout(savedLayout, null);
+        commands.response = PageResults.ok(receipt(operation, savedRef,
+                savedSnapshot.drafts().draftId()));
+        PageSaveOutcome saved = await(service.save(savedSnapshot, operation, null)).value();
+        PageEditing current = savedSnapshot.withName("第二页").withLayout(
+                PageLayoutModel.stacked(frame, frame), Position.BOTTOM);
+        assertEquals(Status.OK, await(current.drafts().store(SESSION,
+                new PageOrder(5, List.of()))).status());
+        assertTrue(current.drafts().dirty());
+
+        var rebound = await(service.rebaseAfterSave(current, saved));
+
+        assertEquals(Status.OK, rebound.status());
+        PageEditing next = rebound.value();
+        assertEquals(savedRef, next.base());
+        assertEquals(9L, next.linkRevision());
+        assertEquals("第二页", next.name());
+        assertEquals(PageLayoutModel.stacked(frame, frame), next.layout());
+        assertEquals(Position.BOTTOM, next.keepFrom());
+        assertTrue(next.drafts().dirty());
+        assertEquals(1, next.drafts().localSequence());
+        assertEquals(0, next.drafts().formalSequence());
+    }
+
     private PageEditService service(QueryStub queries, StructureStub structures,
                                     CommandStub commands, DraftStub drafts) {
         return new PageEditService(queries.proxy, structures.proxy, commands.proxy, drafts.proxy);
@@ -382,6 +452,12 @@ class PageEditServiceTest {
     private static Receipt receipt(OperationId operation) {
         return new Receipt(new OpKey(SESSION.project(), Action.SAVE_PAGE, operation), NOW,
                 List.of(), 5L, List.of(), 1, true, UUID.randomUUID());
+    }
+
+    private static Receipt receipt(OperationId operation, Ref saved, DraftId draft) {
+        return new Receipt(new OpKey(SESSION.project(), Action.SAVE_PAGE, operation), NOW,
+                List.of(new Binding(draft, saved, 1L)), 5L, List.of(), 1, true,
+                UUID.randomUUID());
     }
 
     private static Detail pageDetail(Ref page, PageLayout layout, String name, long linkRevision) {

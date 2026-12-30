@@ -15,6 +15,7 @@ import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Access;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.Batch;
+import org.panelweft.api.Binding;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
@@ -363,6 +364,65 @@ public final class PageEditService {
                         editing.drafts().formalSaveSucceeded(submitted);
                         return completed(PageResults.ok(new PageSaveOutcome(receipt, submitted)));
                     });
+        });
+    }
+
+    /**
+     * Bind a successful saved page back to the editor. The saved version is the authoritative
+     * new base; edits made while the save was in flight keep their higher local sequence and stay
+     * dirty. The caller must only invoke this after a verified OK receipt/outcome.
+     */
+    public CompletionStage<Result<PageEditing>> rebaseAfterSave(PageEditing current,
+                                                                 PageSaveOutcome outcome) {
+        Objects.requireNonNull(current, "current");
+        Objects.requireNonNull(outcome, "outcome");
+        Receipt receipt = outcome.receipt();
+        if (receipt.key() == null
+                || receipt.key().action() != Action.SAVE_PAGE
+                || !receipt.key().project().equals(current.session().project())
+                || !outcome.submitted().draft().equals(current.drafts().draftId())
+                || receipt.versions().isEmpty()) {
+            return completed(PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR,
+                    "页面保存回执不能绑定当前编辑器"));
+        }
+        Binding primary = receipt.versions().getFirst();
+        CompletionStage<Result<Detail>> detail;
+        try {
+            detail = queries.detail(new Query(current.session(), UUID.randomUUID()),
+                    primary.saved());
+            if (detail == null) {
+                detail = CompletableFuture.completedFuture(PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "保存后的页面读取没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            detail = CompletableFuture.completedFuture(PageResults.failed(
+                    org.panelweft.api.Code.PERSISTENCE_ERROR, "保存后的页面读取失败"));
+        }
+        return detail.thenApply(result -> {
+            if (result.status() != Status.OK) {
+                return PageResults.copyFailure(result);
+            }
+            Detail value = result.value();
+            if (value == null || value.kind() != Kind.PAGE
+                    || !(value.content() instanceof PageLayout savedLayout)
+                    || value.info().content() != Access.AVAILABLE
+                    || !value.info().ability().readable()) {
+                return PageResults.failed(org.panelweft.api.Code.RESOURCE_UNREADABLE,
+                        "保存后的页面不可读或不是页面布局");
+            }
+            boolean newerLocalEdits = current.drafts().localSequence()
+                    > outcome.submitted().sequence();
+            String name = newerLocalEdits ? current.name() : value.name();
+            PageLayout layout = newerLocalEdits ? current.layout() : savedLayout;
+            try {
+                PageLayoutModel.requireDraft(layout);
+            } catch (IllegalArgumentException invalid) {
+                return PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
+                        "保存后的页面布局无效");
+            }
+            return PageResults.ok(new PageEditing(current.session(), primary.saved(), null,
+                    value.linkRevision(), newerLocalEdits ? current.keepFrom() : null, name, layout,
+                    current.drafts()));
         });
     }
 
