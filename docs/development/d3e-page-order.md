@@ -41,7 +41,7 @@
 
 ## 本地测试证据
 
-`PageOrderServiceTest` 6 项（fake StructureService/DraftService）：
+`PageOrderServiceTest` 10 项（fake StructureService/DraftService）：
 
 - open 读 revision=5 的 [A,B,C]；`move(0,2)` 暂存完整 `PageOrder(5,[B,C,A])`
   seq1；submit 的 `Write.submitted` 恰好该 DraftId/seq1，Receipt.structureRevision=6，
@@ -57,8 +57,14 @@
   上述都零 reorderPages；
 - submit 返回 UNKNOWN 或回执 key 不匹配：revision 仍 5、formalSequence 仍 0、原 staged
   mark 可保留/核对，不把成功回执错认给本操作。
+- order 读取失败/返回 SHOTS 类型：open 返回 FAILED/PERSISTENCE_ERROR；
+- restore 未知 DraftId：FAILED/INVALID_ARGUMENT，且不读 StructureService；
+- reorderPages 抛异常：submit 返回 UNKNOWN，revision/formalSequence 不变；同 OperationId
+  再次提交可完成并收到 structureRevision=6，证实原 staged mark 未丢；
+- 成功提交后的 editing staged=false；不重新暂存立即再交返回 STATE_CONFLICT，零新 write；
+  move 后得到 seq2 的新暂存稿，再提交成功 revision=7。
 
-结果：`generation` **126 项**、根工程 clean verify **663 项**通过，失败/错误/跳过均为 0。
+结果：`generation` **130 项**、根工程 clean verify **667 项**通过，失败/错误/跳过均为 0。
 本测试只用 fake 端口，不是与真实 Core `StructureService.reorderPages` 的联验；也未跑
 UI 编号列表/翻页预览的实窗测试。
 

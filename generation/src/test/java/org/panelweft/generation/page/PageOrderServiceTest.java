@@ -236,6 +236,86 @@ class PageOrderServiceTest {
         assertEquals(2, f.structure.writes.size());
     }
 
+    @Test
+    void openPropagatesOrderFailureAndRejectsANonPageOrderKind() {
+        Fixture f = new Fixture();
+        f.structure.orderResult = PageResults.failed(Code.PERSISTENCE_ERROR, "order unavailable");
+
+        Result<PageOrderEditing> failed = await(f.service.open(SESSION));
+        assertEquals(Status.FAILED, failed.status());
+        assertEquals(Code.PERSISTENCE_ERROR, failed.problem().code());
+
+        f.structure.orderResult = PageResults.ok(new Order(OrderKind.SHOTS, 1L, List.of()));
+        Result<PageOrderEditing> wrongKind = await(f.service.open(SESSION));
+        assertEquals(Status.FAILED, wrongKind.status());
+        assertEquals(Code.PERSISTENCE_ERROR, wrongKind.problem().code());
+    }
+
+    @Test
+    void restoreOfAnUnknownDraftIsRejectedWithoutReadingStructure() {
+        Fixture f = new Fixture();
+
+        Result<PageOrderEditing> missing = await(f.service.restore(SESSION,
+                new DraftId(UUID.randomUUID())));
+
+        assertEquals(Status.FAILED, missing.status());
+        assertEquals(Code.INVALID_ARGUMENT, missing.problem().code());
+        assertEquals(0, f.structure.orderCalls);
+    }
+
+    @Test
+    void reorderExceptionIsUnknownAndRetryingTheSameOperationCanComplete() {
+        Fixture f = new Fixture();
+        PageOrderEditing editing = await(f.service.move(
+                await(f.service.open(SESSION)).value(), 0, 1)).value();
+        OperationId operation = new OperationId(UUID.randomUUID());
+        f.structure.throwOnReorder = true;
+
+        Result<PageOrderSubmission> lost = await(f.service.submit(editing, operation));
+
+        assertEquals(Status.UNKNOWN, lost.status());
+        assertEquals(5L, editing.revision());
+        assertEquals(0, editing.drafts().formalSequence());
+        assertTrue(editing.staged());
+        f.structure.throwOnReorder = false;
+        f.structure.receipts.add(PageResults.ok(receipt(operation, 6L)));
+
+        Result<PageOrderSubmission> retried = await(f.service.submit(editing, operation));
+
+        assertEquals(Status.OK, retried.status());
+        assertEquals(6L, retried.value().receipt().structureRevision());
+        assertEquals(operation, f.structure.writes.getLast().id());
+        assertEquals(1, f.structure.writes.getLast().submitted().sequence());
+    }
+
+    @Test
+    void successRequiresANewStageBeforeAnotherOrderSubmission() {
+        Fixture f = new Fixture();
+        PageOrderEditing editing = await(f.service.move(
+                await(f.service.open(SESSION)).value(), 0, 1)).value();
+        OperationId first = new OperationId(UUID.randomUUID());
+        f.structure.receipts.add(PageResults.ok(receipt(first, 6L)));
+        PageOrderSubmission submitted = await(f.service.submit(editing, first)).value();
+        PageOrderEditing next = submitted.editing();
+
+        assertFalse(next.staged());
+        assertFalse(next.drafts().dirty());
+        Result<PageOrderSubmission> again = await(f.service.submit(next,
+                new OperationId(UUID.randomUUID())));
+        assertEquals(Status.FAILED, again.status());
+        assertEquals(Code.STATE_CONFLICT, again.problem().code());
+        assertEquals(1, f.structure.writes.size());
+
+        PageOrderEditing restaged = await(f.service.move(next, 0, 1)).value();
+        assertEquals(2, restaged.stagedSequence());
+        assertEquals(2, f.drafts.puts.size());
+        OperationId second = new OperationId(UUID.randomUUID());
+        f.structure.receipts.add(PageResults.ok(receipt(second, 7L)));
+        PageOrderSubmission accepted = await(f.service.submit(restaged, second)).value();
+        assertEquals(7L, accepted.editing().revision());
+        assertEquals(2, f.structure.writes.size());
+    }
+
     private static Receipt receipt(OperationId operation, long structureRevision) {
         return new Receipt(new OpKey(SESSION.project(), Action.ORDER_PAGES, operation), NOW,
                 List.of(), structureRevision, List.of(), 0, true, UUID.randomUUID());
@@ -265,6 +345,8 @@ class PageOrderServiceTest {
         final List<Write> writes = new ArrayList<>();
         final List<PageOrder> pageOrders = new ArrayList<>();
         final StructureService proxy;
+        int orderCalls;
+        boolean throwOnReorder;
 
         StructureStub(Order initial) {
             this.orderResult = PageResults.ok(initial);
@@ -272,11 +354,15 @@ class PageOrderServiceTest {
                     StructureService.class.getClassLoader(),
                     new Class<?>[]{StructureService.class}, (self, method, args) -> {
                         if (method.getName().equals("order")) {
+                            orderCalls++;
                             return CompletableFuture.completedFuture(orderResult);
                         }
                         if (method.getName().equals("reorderPages")) {
                             writes.add((Write) args[0]);
                             pageOrders.add((PageOrder) args[1]);
+                            if (throwOnReorder) {
+                                throw new IllegalStateException("injected reorder failure");
+                            }
                             if (receipts.isEmpty()) {
                                 throw new IllegalStateException("no scripted reorder receipt");
                             }
