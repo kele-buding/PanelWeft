@@ -168,6 +168,11 @@ public final class SaveCoordinator implements AutoCloseable {
     public boolean closed() { return closed; }
     public PlanStepHandoff planStep() { return planStep; }
 
+    /** Panel and workbench saves stay consistent: a non-started or blocked plan step forbids both. */
+    public boolean planAllowsSave() {
+        return planStep == null || planStep.canSave();
+    }
+
     /** Attaches the manual plan-step context; a null handoff means ordinary editing. */
     public void attachPlanStep(PlanStepHandoff handoff) {
         if (!closed) this.planStep = handoff;

@@ -78,6 +78,7 @@ public final class EditTab implements WorkspaceTab {
     private final RequestToken dispatchToken = new RequestToken();
     private final LeaveCoordinator leave = new LeaveCoordinator();
     private PlanStepHandoff handoff;
+    private PlanContextBar planBar;
 
     private SettingsEditorController controller;
     private NovelEditorController novel;
@@ -464,6 +465,7 @@ public final class EditTab implements WorkspaceTab {
 
     private void onControllerChanged() {
         if (closed) return;
+        if (planBar != null) planBar.refresh();
         if (novelPane != null && novel != null) novelPane.refresh();
         else if (scriptPane != null && script != null) scriptPane.refresh();
         else if (shotPane != null && shot != null) shotPane.refresh();
@@ -475,6 +477,7 @@ public final class EditTab implements WorkspaceTab {
     private void onEvent(Event event) {
         if (closed) return;
         if (event.topic() == Topic.STEP_CHANGED && handoff != null && handoff.planContext()
+                && handoff.mode() != PlanMode.EXITED
                 && event.subject() != null && event.subject().equals(handoff.stepId()) && !handoff.busy()) {
             handoff.reloadPlan().whenComplete((result, error) -> ui.run(this::onControllerChanged));
         }
@@ -496,6 +499,7 @@ public final class EditTab implements WorkspaceTab {
             script.refreshFromCurrent(ownedElsewhere);
             return;
         }
+        if (planBar != null) planBar.refresh();
         if (novel != null) {
             if (event.topic() == Topic.CURRENT_CHANGED && event.version() != null
                     && event.version().asset().equals(novel.assetId())) {
@@ -580,6 +584,10 @@ public final class EditTab implements WorkspaceTab {
 
     private void render() {
         if (root == null || closed) return;
+        if (handoff != null && planBar == null) {
+            planBar = new PlanContextBar(services, workbench, ui, handoff, this::leaveBlocked,
+                    this::onControllerChanged);
+        }
         if (!loaded) {
             if (scanFailed) {
                 placeholder.setText("无法核对上次保存结果。草稿已保留，请重试后继续编辑。");
@@ -596,12 +604,12 @@ public final class EditTab implements WorkspaceTab {
             if (novel.loadProblem() != null && !novel.loaded()) {
                 placeholder.setText("加载失败：" + EditorText.describe(novel.loadProblem()));
                 placeholder.getStyleClass().setAll("error");
-                root.getChildren().setAll(placeholder);
+                show(placeholder);
                 return;
             }
             if (novelPane == null) {
                 novelPane = new NovelEditorPane(novel, workbench);
-                root.getChildren().setAll(EditorLayout.scroll(novelPane));
+                show(EditorLayout.scroll(novelPane));
             }
             novelPane.refresh();
             return;
@@ -610,12 +618,12 @@ public final class EditTab implements WorkspaceTab {
             if (script.loadProblem() != null && !script.loaded()) {
                 placeholder.setText("加载失败：" + EditorText.describe(script.loadProblem()));
                 placeholder.getStyleClass().setAll("error");
-                root.getChildren().setAll(placeholder);
+                show(placeholder);
                 return;
             }
             if (scriptPane == null) {
                 scriptPane = new ScriptEditorPane(script, workbench, previews);
-                root.getChildren().setAll(EditorLayout.scroll(scriptPane));
+                show(EditorLayout.scroll(scriptPane));
             }
             scriptPane.refresh();
             return;
@@ -624,12 +632,12 @@ public final class EditTab implements WorkspaceTab {
             if (shot.loadProblem() != null && !shot.loaded()) {
                 placeholder.setText("加载失败：" + EditorText.describe(shot.loadProblem()));
                 placeholder.getStyleClass().setAll("error");
-                root.getChildren().setAll(placeholder);
+                show(placeholder);
                 return;
             }
             if (shotPane == null) {
                 shotPane = new ShotEditorPane(shot, workbench, previews);
-                root.getChildren().setAll(EditorLayout.scroll(shotPane));
+                show(EditorLayout.scroll(shotPane));
             }
             shotPane.refresh();
             return;
@@ -637,19 +645,19 @@ public final class EditTab implements WorkspaceTab {
         if (controller == null) {
             placeholder.setText("编辑页尚未就绪。");
             placeholder.getStyleClass().setAll("muted");
-            root.getChildren().setAll(placeholder);
+            show(placeholder);
             return;
         }
         Kind kind = controller.kind();
         if (kind != null && NewDraftIntentCache.isSettings(kind)) {
             if (pane == null) {
                 pane = new SettingsEditorPane(controller, workbench, previews);
-                root.getChildren().setAll(EditorLayout.scroll(pane));
+                show(EditorLayout.scroll(pane));
             }
             pane.refresh();
             return;
         }
-        root.getChildren().setAll(placeholder);
+        show(placeholder);
         if (controller.loadProblem() != null) {
             placeholder.setText("编辑页加载失败：" + EditorText.describe(controller.loadProblem()));
             placeholder.getStyleClass().setAll("error");
@@ -660,6 +668,16 @@ public final class EditTab implements WorkspaceTab {
         } else {
             placeholder.setText("该类型（" + EditorText.kind(kind) + "）编辑页将在后续阶段接入。");
             placeholder.getStyleClass().setAll("hint");
+        }
+    }
+
+    /** Each loaded editor page shares the same plan context bar when a plan step is bound. */
+    private void show(Node page) {
+        if (planBar != null) {
+            planBar.refresh();
+            root.getChildren().setAll(planBar, page);
+        } else {
+            root.getChildren().setAll(page);
         }
     }
 
@@ -934,6 +952,7 @@ public final class EditTab implements WorkspaceTab {
         ownedElsewhere = ref -> false;
         dispatchToken.invalidate();
         router.close();
+        if (planBar != null) planBar.close();
         if (pane != null) pane.dispose();
         if (previews != null) previews.close();
         if (controller != null) controller.close();

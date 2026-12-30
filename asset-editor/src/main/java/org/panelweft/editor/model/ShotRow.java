@@ -20,7 +20,7 @@ import org.panelweft.api.Use;
 public record ShotRow(DraftId local, DraftId contentDraftId, AssetId assetId, Ref base, Ref copiedFrom,
                       String name, String description, String action, String dialogue,
                       Ref scriptRef, List<LinkSlot> references, boolean newOrCopied, boolean dirty,
-                      boolean detailLoaded, Long baseLinkRevision) {
+                      boolean detailLoaded, Long baseLinkRevision, Link scriptLink) {
     public ShotRow {
         Objects.requireNonNull(local, "local");
         contentDraftId = contentDraftId == null ? local : contentDraftId;
@@ -36,64 +36,71 @@ public record ShotRow(DraftId local, DraftId contentDraftId, AssetId assetId, Re
 
     public static ShotRow existing(DraftId contentDraftId, AssetId assetId, Ref base, String name) {
         return new ShotRow(contentDraftId, contentDraftId, assetId, base, null, name, "", "", "",
-                null, List.of(), false, false, false, null);
+                null, List.of(), false, false, false, null, null);
     }
 
     public static ShotRow fresh(DraftId local, Ref copiedFrom, String name) {
         return new ShotRow(local, local, null, null, copiedFrom, name, "", "", "",
-                null, List.of(), true, true, true, null);
+                null, List.of(), true, true, true, null, null);
     }
 
     public ShotRow withName(String value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, value, description, action,
-                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withDescription(String value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, value, action,
-                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withAction(String value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, description, value,
-                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withDialogue(String value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, description, action,
-                value, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision);
+                value, scriptRef, references, newOrCopied, true, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withScriptRef(Ref value) {
+        Link link = value == null ? null
+                : value.equals(scriptRef) && scriptLink != null && value.equals(scriptLink.input()) ? scriptLink
+                : new Link(value, Use.SCRIPT, "script", null, null, null);
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, description, action,
-                dialogue, value, references, newOrCopied, true, detailLoaded, baseLinkRevision);
+                dialogue, value, references, newOrCopied, true, detailLoaded, baseLinkRevision, link);
     }
 
     public ShotRow withReferences(List<LinkSlot> value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, description, action,
-                dialogue, scriptRef, List.copyOf(value), newOrCopied, true, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, List.copyOf(value), newOrCopied, true, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withDetail(String detailName, String desc, String actionText, String dialogueText,
-                              Ref script, List<LinkSlot> refs, long linkRevision) {
+                              Ref script, Link scriptSource, List<LinkSlot> refs, long linkRevision) {
+        Link link = script == null ? null
+                : scriptSource != null && script.equals(scriptSource.input()) ? scriptSource
+                : script.equals(scriptRef) && scriptLink != null && script.equals(scriptLink.input()) ? scriptLink
+                : new Link(script, Use.SCRIPT, "script", null, null, null);
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom,
                 detailName == null ? name : detailName, desc, actionText, dialogueText, script, refs,
-                newOrCopied, dirty, true, linkRevision);
+                newOrCopied, dirty, true, linkRevision, link);
     }
 
     public ShotRow withDirty(boolean value) {
         return new ShotRow(local, contentDraftId, assetId, base, copiedFrom, name, description, action,
-                dialogue, scriptRef, references, newOrCopied, value, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, references, newOrCopied, value, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow withBase(Ref value) {
         return new ShotRow(local, contentDraftId, assetId, value, copiedFrom, name, description, action,
-                dialogue, scriptRef, references, newOrCopied, dirty, detailLoaded, baseLinkRevision);
+                dialogue, scriptRef, references, newOrCopied, dirty, detailLoaded, baseLinkRevision, scriptLink);
     }
 
     public ShotRow bound(AssetId savedAsset, Ref savedRef, DraftId reboundLocal) {
         return new ShotRow(reboundLocal, reboundLocal, savedAsset, savedRef, copiedFrom, name, description,
-                action, dialogue, scriptRef, references, false, false, true, baseLinkRevision);
+                action, dialogue, scriptRef, references, false, false, true, baseLinkRevision, scriptLink);
     }
 
     public boolean blank() {
@@ -107,9 +114,10 @@ public record ShotRow(DraftId local, DraftId contentDraftId, AssetId assetId, Re
     /** Builds the complete link list: optional SCRIPT association first, then references. */
     public List<Link> links() {
         var links = new ArrayList<Link>();
-        if (scriptRef != null) {
-            links.add(new Link(scriptRef, Use.SCRIPT, "script", null, null, null));
-        }
+        if (scriptRef != null) links.add(scriptLink != null && scriptRef.equals(scriptLink.input())
+                ? new Link(scriptRef, Use.SCRIPT, scriptLink.position(), scriptLink.note(),
+                scriptLink.sourceNovel(), scriptLink.chapterIndex())
+                : new Link(scriptRef, Use.SCRIPT, "script", null, null, null));
         for (LinkSlot slot : references) {
             if (!slot.removalPending()) links.add(slot.toLink());
         }

@@ -189,7 +189,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
 
     public boolean canSave() {
         return !closed && state.loaded() && dirty() && !state.readOnly() && !hasPendingUnknown()
-                && pendingCheck() == null && !saving() && !drafts.conflict();
+                && pendingCheck() == null && !saving() && !drafts.conflict() && saves.planAllowsSave();
     }
 
     public boolean fieldsEditable() {

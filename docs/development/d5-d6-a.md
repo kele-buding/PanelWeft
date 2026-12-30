@@ -72,3 +72,31 @@ Windows 11 x86-64、JDK 25 运行（`--release 21`）、Maven Wrapper：
 - 同步的 main SHA：`f703384`（Merge pull request #23 from kele-buding/feature/B-S2-01）。
 - `./mvnw -o -B -ntp clean verify`：9 个模块全部 SUCCESS；共 634 项通过（core-api 12、persistence 12、test-support 25、core 77、ui-common 11、asset-editor 251、generation 55、app 191），失败/错误/跳过 0；`app/target/panelweft.jar --smoke` 通过。
 - 未覆盖/受限：原生文件选择框未做真实点击（以选择边界注入，同既有探针）；真实 Windows DPI/多屏缩放下布局未逐档截图；与 B/组长的同版三方联合联测仍由组长安排；P1 复制/安全移除、撤销重做、自动分章仍未纳入。
+
+
+## 2026-12-30 第二轮复审：A25-01 / A25-02 / A25-03
+
+按组长复审（`b5063c8`）整改。前一轮仅处理了合并与普通编辑验证，未把计划步骤的开始/退出操作和对应实测范围写清，本节同步更正。
+
+### 修改内容
+
+- **计划内手动编辑的真实界面（A25-01/A25-03）**：新增 `PlanContextModel` 与 `PlanContextBar`，在 `EditTab` 的设置、小说、剧本、分镜页上方共用一条紧凑上下文区，显示步骤类型、目标资产、计划修订、执行状态与阻断原因。打开步骤只定位（`LOCATED`），绝不自动发 `STARTED`；仅在 `READY` 且步骤可开始时显示「开始执行」，由用户点击后经复验、发送 `STARTED`、读回 `RUNNING` 才进入 `ACTIVE` 可保存状态。另提供「重读计划」「退出计划编辑」、反馈结果未知时的「核对原操作」。
+- **退出后旧上下文不可复活**：`PlanStepHandoff.exitPlanContext` 清除授权并失效全部在途 token；`reloadPlan`/`start`/`onSaveCommitted`/`afterFeedbackOk`/`revalidate` 在 `EXITED` 后拒绝绑定或忽略迟到结果；`reloadPlan` 发现步骤目标变化也会阻断。退出后独立保存 `Write.step == null`，不推进任何步骤。
+- **面板与工作台保存一致**：`SaveCoordinator.planAllowsSave()` 纳入四个 controller 的 `canSave()`，未开始、被阻断、反馈待核对或保存前复验失败时，编辑器内「保存」与工作台「编辑→保存」同时禁用；`SaveCoordinator.revalidate` 继续做计划修订、目标、前置与稿件复验，不放宽 `canSave()` 或 Core 规则。
+- **计划反馈确认重试（A25-02）**：`PlanStepHandoff` 保留已提交反馈的原 `OpKey` 与状态（`pendingAcknowledgements`），确认失败时 `ackProblem` 与可执行的 `retryAcknowledge()` 一致；重试只重发原 `acknowledge`，不生成新操作号、不重发反馈、不增加计划修订，确认成功后清空提示；上下文区显示「计划反馈已处理，交付确认失败待重试」与「重试确认交付」按钮。
+- **分镜脚本引用位置修复**：`ShotRow` 保留原脚本 `Link`（含位置/备注），修复编辑分镜描述时脚本链接位置从 `"剧本"` 被改写成 `"script"`、导致 Core 计划保存 `exactInputs` 复验返回 `STATE_CONFLICT` 的问题。
+
+### 验证
+
+- 单元/控制器测试：`PlanStepHandoffTest` 17 项通过（新增 6 项：面板/工作台保存同步门控、反馈确认失败只重试原键且不重发反馈/不涨修订、前置未完成阻断、退出后迟到重读不能重绑且独立保存无 step、`PlanContextModel` 各状态、原有用例回归）；asset-editor 256 项全部通过。
+- 正式工作台探针：新增 `app/src/test/java/org/panelweft/app/PlanStepProbe.java`，通过真实 JavaFX 控件完成 4 段：
+  1. 在计划页选中手动步骤点击「前往编辑」→ 未开始「保存」按钮与工作台保存均禁用 → 修改描述 → 点「开始执行」→ 工作台「编辑→保存」→ 步骤 `DONE` 且结果关联新版本 → 返回计划页看到「已完成 / 查看正式结果」。
+  2. 显式「退出计划编辑」后独立保存：步骤不推进（`Write.step` 为空）、计划修订不变；切页保留未保存输入；前置未完成的步骤在计划页不可进入，路由也拒绝打开编辑页。
+  3. 外部计划反馈推进修订后，旧上下文提交被拦截（版本不变、保存按钮禁用），点「重读计划」后按新修订保存并推进 `DONE`。
+  4. 历史版本只读且不带计划上下文栏。
+- 截图：`docs/development/d5-d6-a/plan-active.png`、`plan-saved.png`、`plan-exited.png`、`plan-stale.png`。
+- `./mvnw -o -B -ntp clean verify`：9 个模块全部 SUCCESS；共 639 项通过（core-api 12、persistence 12、test-support 25、core 77、ui-common 11、asset-editor 256、generation 55、app 191），失败/错误/跳过 0。
+
+### 本轮未覆盖
+
+- 反馈结果 `UNKNOWN` 与反馈确认失败只在 `PlanStepHandoffTest` 中用测试替身验证（真实 SQLite 探针不注入服务故障），`PlanStepProbe` 覆盖开始/保存/重读/退出/反馈修订等真实控件路径。

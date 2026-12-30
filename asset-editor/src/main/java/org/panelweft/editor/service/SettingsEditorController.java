@@ -193,7 +193,8 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     public boolean canSave() {
         return !closed && dirty() && !state.readOnly() && !hasPendingUnknown()
                 && pendingCheck() == null && !saving() && state.kind() != null
-                && NewDraftIntentCache.isSettings(state.kind()) && !drafts.conflict();
+                && NewDraftIntentCache.isSettings(state.kind()) && !drafts.conflict()
+                    && saves.planAllowsSave();
     }
 
     /** Editable-form permission: read-only history and closed state block input; saving/UNKNOWN do not. */

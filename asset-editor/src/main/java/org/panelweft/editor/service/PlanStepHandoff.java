@@ -1,8 +1,11 @@
 package org.panelweft.editor.service;
 
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -94,6 +97,9 @@ public final class PlanStepHandoff implements AutoCloseable {
     private Fact activeFeedbackFact;
     private PlanMode activeFeedbackPhase;
     private Problem ackProblem;
+    /** Already applied feedback results whose delivery acknowledgement still needs the original key. */
+    private final Map<OpKey, Status> pendingAcks = new LinkedHashMap<>();
+    private final Set<OpKey> ackInFlight = new java.util.HashSet<>();
     private boolean closed;
 
     public PlanStepHandoff(Session session, UpdatePlanService plans, ProjectService projects,
@@ -121,6 +127,8 @@ public final class PlanStepHandoff implements AutoCloseable {
     public boolean feedbackUnknown() { return mode == PlanMode.FEEDBACK_UNKNOWN; }
     public OpKey activeFeedbackKey() { return activeFeedbackKey; }
     public Problem ackProblem() { return ackProblem; }
+    public Set<OpKey> pendingAcknowledgements() { return Set.copyOf(pendingAcks.keySet()); }
+    public boolean acknowledging() { return !ackInFlight.isEmpty(); }
     public boolean closed() { return closed; }
 
     /** True when Location carried a plan or step identity (complete or incomplete). */
@@ -309,6 +317,9 @@ public final class PlanStepHandoff implements AutoCloseable {
     /** User-confirmed start: re-reads the plan, sends STARTED, then re-reads RUNNING. */
     public CompletionStage<Result<Step>> start() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (mode == PlanMode.EXITED) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "已退出计划编辑，不能开始旧步骤"));
+        }
         if (mode != PlanMode.LOCATED || step == null || step.state() != StepState.READY) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前步骤不能开始"));
         }
@@ -318,7 +329,8 @@ public final class PlanStepHandoff implements AutoCloseable {
         problem = null;
         changed();
         return fetchPlan().thenCompose(read -> ui.deliver(() -> {
-            if (!live() || !startToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            if (!live() || !startToken.accepts(token) || mode == PlanMode.EXITED)
+                return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (read.status() != Status.OK) {
                 block("计划读取失败，请重读计划", read.problem());
                 changed();
@@ -397,7 +409,7 @@ public final class PlanStepHandoff implements AutoCloseable {
     private CompletionStage<Result<Step>> afterFeedbackOk(Fact fact, PlanMode phase) {
         long token = recoveryToken.next();
         return fetchPlan().thenCompose(read -> ui.<Result<Step>>deliver(() -> {
-            if (!live() || !recoveryToken.accepts(token)) {
+            if (!live() || !recoveryToken.accepts(token) || mode == PlanMode.EXITED) {
                 return EditorResults.completed(new Result<Step>(Status.FAILED, null,
                         EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null)));
             }
@@ -484,7 +496,8 @@ public final class PlanStepHandoff implements AutoCloseable {
         }
         long token = recoveryToken.next();
         return fetchPlan().thenCompose(read -> ui.deliver(() -> {
-            if (!live() || !recoveryToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            if (!live() || !recoveryToken.accepts(token) || mode == PlanMode.EXITED)
+                return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (read.status() != Status.OK) {
                 block("计划复验失败，请重读计划", read.problem());
                 changed();
@@ -552,7 +565,8 @@ public final class PlanStepHandoff implements AutoCloseable {
 
     /** Called on the UI thread after a stepped save was applied OK. Core already made it DONE. */
     public void onSaveCommitted(SaveAttempt attempt) {
-        if (attempt == null || attempt.write().step() == null || !planContext() || !live()) return;
+        if (attempt == null || attempt.write().step() == null || !planContext() || !live()
+                || mode == PlanMode.EXITED) return;
         mode = PlanMode.BLOCKED;
         blockReason = "已提交，正在核对步骤与正式结果";
         activeStepId = null;
@@ -561,7 +575,7 @@ public final class PlanStepHandoff implements AutoCloseable {
         changed();
         long token = readToken.next();
         fetchPlan().thenAccept(read -> ui.run(() -> {
-            if (!live() || !readToken.accepts(token)) return;
+            if (!live() || !readToken.accepts(token) || mode == PlanMode.EXITED) return;
             if (read.status() != Status.OK) {
                 block("保存已提交，计划重读失败，请重读计划核对", read.problem());
                 changed();
@@ -777,12 +791,16 @@ public final class PlanStepHandoff implements AutoCloseable {
     public CompletionStage<Result<Step>> reloadPlan() {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         if (!planContext()) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有计划上下文"));
+        if (mode == PlanMode.EXITED) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "已退出计划编辑，不能重新绑定旧步骤"));
+        }
         if (mode == PlanMode.STARTING || mode == PlanMode.RESTORING || mode == PlanMode.FEEDBACK_UNKNOWN) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "有在途或待核对的计划反馈"));
         }
         long token = reloadToken.next();
         return fetchPlan().thenCompose(read -> ui.deliver(() -> {
-            if (!live() || !reloadToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            if (!live() || !reloadToken.accepts(token) || mode == PlanMode.EXITED)
+                return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (read.status() != Status.OK) {
                 block("计划读取失败，请重读计划", read.problem());
                 changed();
@@ -791,27 +809,31 @@ public final class PlanStepHandoff implements AutoCloseable {
             Plan plan = read.value();
             expectedRevision = plan.revision();
             Step found = findStep(plan);
-            step = found;
             if (found == null) {
                 block("步骤不存在", null);
                 changed();
                 return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "步骤不存在"));
             }
-            targetBase = found.spec().base();
             inputs = found.spec().inputs();
-            if (found.spec().work() != Work.MANUAL) {
+            step = found;
+            if (targetBase != null && !targetBase.equals(found.spec().base())) {
+                block("步骤目标已变化，请从计划重新进入", null);
+            } else if (found.spec().work() != Work.MANUAL) {
                 block("不是手动更新步骤", null);
             } else if (!inputsSatisfied(plan, found.spec())) {
                 block("前置步骤尚未完成", null);
             } else if (found.state() == StepState.READY) {
+                targetBase = found.spec().base();
                 mode = PlanMode.LOCATED;
                 blockReason = null;
                 problem = null;
             } else if (found.state() == StepState.RUNNING) {
+                targetBase = found.spec().base();
                 mode = PlanMode.ACTIVE;
                 blockReason = null;
                 problem = null;
             } else if (found.state() == StepState.AWAITING_ACCEPTANCE && retrySource != null) {
+                targetBase = found.spec().base();
                 mode = PlanMode.ACTIVE;
                 blockReason = null;
                 problem = null;
@@ -847,40 +869,109 @@ public final class PlanStepHandoff implements AutoCloseable {
         activeFeedbackPhase = null;
         blockReason = null;
         problem = null;
+        loadToken.invalidate();
+        startToken.invalidate();
+        reloadToken.invalidate();
+        recoveryToken.invalidate();
+        verifyToken.invalidate();
+        readToken.invalidate();
         changed();
         return EditorResults.ok(Unit.DONE);
     }
 
     private void acknowledge(OpKey key, Status status) {
         if (key == null) return;
+        pendingAcks.put(key, status);
+        ackInFlight.add(key);
         try {
             EditorResults.guard(projects.acknowledge(Optional.of(session), key, status))
                     .whenComplete((result, error) -> ui.run(() -> {
                         if (!live()) return;
-                        if (result == null || result.status() != Status.OK) {
-                            ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
-                            changed();
+                        ackInFlight.remove(key);
+                        if (error == null && result != null && result.status() == Status.OK) {
+                            ackSucceeded(key, status);
                         } else {
-                            ackProblem = null;
+                            ackFailed();
                         }
                     }));
         } catch (RuntimeException failure) {
-            ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
+            ackInFlight.remove(key);
+            ackFailed();
         }
+    }
+
+    private void ackSucceeded(OpKey key, Status status) {
+        pendingAcks.remove(key, status);
+        if (pendingAcks.isEmpty()) ackProblem = null;
+        changed();
+    }
+
+    private void ackFailed() {
+        ackProblem = EditorResults.problem(Code.PENDING,
+                "计划反馈已处理，交付确认失败，请重试确认交付", null);
+        changed();
     }
 
     /** Re-sends only the acknowledgement of already applied plan feedback results. */
     public CompletionStage<Result<Unit>> retryAcknowledge() {
-        if (ackProblem == null) return EditorResults.completed(EditorResults.ok(Unit.DONE));
-        // The original key is not retained after a successful terminal apply; reopening or the
-        // project-level pending list is the authoritative retry path. Surface a local conflict.
-        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有可重试的确认"));
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (pendingAcks.isEmpty()) {
+            ackProblem = null;
+            return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        }
+        return ui.deliver(() -> {
+            if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            var entries = pendingAcks.entrySet().stream()
+                    .filter(entry -> !ackInFlight.contains(entry.getKey()))
+                    .map(entry -> Map.entry(entry.getKey(), entry.getValue())).toList();
+            if (entries.isEmpty()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+            CompletionStage<Result<Unit>> chain = EditorResults.completed(EditorResults.ok(Unit.DONE));
+            for (var entry : entries) {
+                chain = chain.thenCompose(previous -> previous.status() == Status.OK
+                        ? retryOneAck(entry.getKey(), entry.getValue())
+                        : EditorResults.completed(previous));
+            }
+            return chain;
+        });
+    }
+
+    private CompletionStage<Result<Unit>> retryOneAck(OpKey key, Status status) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!pendingAcks.containsKey(key) || ackInFlight.contains(key)) {
+            return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        }
+        ackInFlight.add(key);
+        CompletionStage<Result<Unit>> stage;
+        try {
+            stage = EditorResults.guard(projects.acknowledge(Optional.of(session), key, status));
+        } catch (RuntimeException failure) {
+            stage = EditorResults.completedFailure(Code.PENDING);
+        }
+        var answer = new CompletableFuture<Result<Unit>>();
+        stage.whenComplete((result, error) -> ui.run(() -> {
+            if (!live()) {
+                ackInFlight.remove(key);
+                answer.complete(EditorResults.failed(Code.SESSION_INVALID));
+                return;
+            }
+            ackInFlight.remove(key);
+            if (error == null && result != null && result.status() == Status.OK) {
+                ackSucceeded(key, status);
+                answer.complete(EditorResults.ok(Unit.DONE));
+            } else {
+                ackFailed();
+                answer.complete(EditorResults.failed(Code.PENDING, "计划反馈交付确认失败，请重试确认交付"));
+            }
+        }));
+        return answer;
     }
 
     @Override
     public void close() {
         if (closed) return;
         closed = true;
+        pendingAcks.clear();
+        ackInFlight.clear();
         loadToken.invalidate();
         startToken.invalidate();
         reloadToken.invalidate();
