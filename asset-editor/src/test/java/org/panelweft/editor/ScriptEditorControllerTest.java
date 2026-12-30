@@ -81,6 +81,8 @@ class ScriptEditorControllerTest {
         assertEquals(chapters.get(1).chapter(), source.chapterRef());
         assertEquals(1, source.chapterIndex());
         assertEquals("第二章 旧站", source.chapterTitle());
+        assertTrue(controller.state().sourceVerified());
+        assertEquals("长夜将明", controller.state().source().novelName(), "来源显示精确原文名称与版本");
 
         var saved = join(controller.save());
         assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
@@ -103,9 +105,49 @@ class ScriptEditorControllerTest {
         assertEquals(chapters.get(1).chapter(), reopened.state().source().chapterRef());
         assertEquals(1, reopened.state().source().chapterIndex());
         assertEquals("第二章 旧站", reopened.state().source().chapterTitle());
+        assertEquals("长夜将明", reopened.state().source().novelName(),
+                "重开历史脚本仍定位到原书版及章节");
+        assertTrue(reopened.state().sourceVerified());
         assertFalse(reopened.dirty());
         assertEquals(writesBeforeReopen, flows.writes.size(), "重开不产生写入");
         reopened.close();
+    }
+
+    @Test
+    void storedSourceChapterMissingOrWrongIndexBlocksSaveWithoutWrites() {
+        Ref missingChapter = new Ref(new org.panelweft.api.AssetId(UUID.randomUUID()),
+                new org.panelweft.api.VersionId(UUID.randomUUID()));
+        Link missingLink = new Link(missingChapter, Use.SOURCE, "source", null, novelV1, 0);
+        Ref missingScript = flows.seedScript("缺章脚本", "旧剧情", "", "", List.of(missingLink));
+        var missing = open(missingScript);
+        assertEquals(SourceSelection.Mode.CHAPTER, missing.state().source().mode());
+        assertFalse(missing.state().sourceVerified(), "章节不存在时不得视为已核对");
+        missing.onPlotChanged("保留的新剧情");
+        int writesBefore = flows.writes.size();
+        var blocked = join(missing.save());
+        assertEquals(Status.FAILED, blocked.status());
+        assertEquals(Code.INVALID_ARGUMENT, blocked.problem().code());
+        assertEquals("source", blocked.problem().location());
+        assertEquals(writesBefore, flows.writes.size(), "来源无效零提交");
+        assertEquals("保留的新剧情", missing.state().plot());
+        missing.close();
+
+        // The chapter exists in the old book version but at a different zero-based position.
+        Link wrongIndex = new Link(chapters.get(1).chapter(), Use.SOURCE, "source", null, novelV1, 0);
+        Ref wrongScript = flows.seedScript("错序脚本", "旧剧情", "", "", List.of(wrongIndex));
+        var wrong = open(wrongScript);
+        assertFalse(wrong.state().sourceVerified(), "章序不匹配按无效来源阻止");
+        var wrongSave = join(wrong.save());
+        assertEquals(Status.FAILED, wrongSave.status());
+        assertEquals("source", wrongSave.problem().location());
+        assertEquals(writesBefore, flows.writes.size());
+        // Re-selecting the exact chapter restores the verified position and allows saving.
+        assertEquals(Status.OK, join(wrong.chooseChapter(novelV1,
+                chapters.get(1).chapter())).status());
+        assertTrue(wrong.state().sourceVerified());
+        assertEquals("长夜将明", wrong.state().source().novelName());
+        assertEquals(Status.OK, join(wrong.save()).status());
+        wrong.close();
     }
 
     @Test

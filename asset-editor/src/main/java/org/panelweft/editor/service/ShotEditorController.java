@@ -1096,6 +1096,60 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         changed();
     }
 
+    /**
+     * Leaves the read-only filter, re-reads the authoritative SHOTS revision and shows the
+     * full order again. Local edits and selection are preserved; no write is submitted and
+     * an explicit move/save is still required before anything changes formally.
+     */
+    public CompletionStage<Result<Order>> returnToFullOrder() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!state.loaded()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "尚未加载"));
+        }
+        if (saving() || hasPendingUnknown()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对，暂不能重读顺序"));
+        }
+        clearFilter();
+        return reloadOrderInternal(false, false);
+    }
+
+    /**
+     * Re-reads the order revision and recomputes the current read-only script filter without
+     * touching drafts or submitting anything. Used after a stale match or failed read.
+     */
+    public CompletionStage<Result<ShotFilterMatch>> retryFilter() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!state.loaded()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "尚未加载"));
+        }
+        Ref script = state.filterScript();
+        if (script == null) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前没有筛选"));
+        }
+        if (saving() || hasPendingUnknown()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对，暂不能重读顺序"));
+        }
+        state.filterMatch(null);
+        state.filterProblem(null);
+        state.filterLoading(true);
+        changed();
+        return reloadOrderInternal(false, false).thenCompose(reloaded -> {
+            if (reloaded.status() != Status.OK) {
+                if (live() && script.equals(state.filterScript())) {
+                    state.filterLoading(false);
+                    state.filterProblem(reloaded.problem());
+                    changed();
+                }
+                return EditorResults.completed(new Result<ShotFilterMatch>(reloaded.status(), null,
+                        reloaded.problem()));
+            }
+            if (!live() || !script.equals(state.filterScript())) {
+                return EditorResults.completedFailure(Code.SESSION_INVALID);
+            }
+            return setFilterScript(script);
+        });
+    }
+
     /** Events invalidate any filter match; the local full order and edits are preserved. */
     public boolean onExternalEvent(org.panelweft.api.Topic topic, Ref version) {
         if (closed || !state.loaded()) return false;
@@ -1161,6 +1215,10 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     private CompletionStage<Result<Order>> reloadOrderInternal(boolean replaceRows) {
+        return reloadOrderInternal(replaceRows, true);
+    }
+
+    private CompletionStage<Result<Order>> reloadOrderInternal(boolean replaceRows, boolean reapplyFilter) {
         long token = loadToken.next();
         ShotRow selected = state.selectedRow();
         return ui.<Result<LoadedOrder>>deliver(() -> loadOrderData()).thenCompose(loaded ->
@@ -1221,7 +1279,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             saves.cancelCheck();
             state.pendingProblem(null);
             state.saveStatus(saves.status());
-            if (state.filterActive()) {
+            if (reapplyFilter && state.filterActive()) {
                 Ref script = state.filterScript();
                 clearFilter();
                 if (script != null) setFilterScript(script);

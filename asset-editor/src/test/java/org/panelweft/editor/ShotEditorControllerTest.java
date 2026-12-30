@@ -477,6 +477,74 @@ class ShotEditorControllerTest {
     }
 
     @Test
+    void retryFilterAndReturnToFullOrderRereadRevisionWithZeroWrites() {
+        Ref script = flows.seedScript("第一话", "剧情", "", "", List.of());
+        Ref other = flows.seedScript("第二话", "剧情", "", "", List.of());
+        Ref s1 = seedShot("甲", "一", "", "甲", List.of(scriptLink(script)));
+        Ref s2 = seedShot("乙", "二", "", "乙", List.of(scriptLink(other)));
+        Ref s3 = seedShot("丙", "三", "", "丙", List.of(scriptLink(script)));
+        Ref s4 = seedShot("丁", "四", "", "丁", List.of());
+        Ref s5 = seedShot("戊", "五", "", "戊", List.of(scriptLink(script)));
+        Ref s6 = seedShot("己", "六", "", "己", List.of());
+        flows.setShotOrder(List.of(s1, s2, s3, s4));
+        var controller = open(s1);
+        assertEquals(Status.OK, join(controller.setFilterScript(script)).status());
+        assertEquals(List.of("甲", "丙"),
+                controller.state().visibleRows().stream().map(ShotRow::name).toList());
+        int writesBefore = flows.writes.size();
+
+        // Another writer appends a matching shot and advances the order revision.
+        flows.setShotOrder(List.of(s1, s2, s3, s4, s5, s6));
+        long newRevision = flows.shotOrder().revision();
+        controller.onExternalEvent(Topic.ORDER_CHANGED, null);
+        assertNull(controller.state().filterMatch());
+        assertEquals(Code.STALE_QUERY, controller.state().filterProblem().code());
+        int writesBeforeRetry = flows.writes.size();
+        var retried = join(controller.retryFilter());
+        assertEquals(Status.OK, retried.status(), String.valueOf(retried.problem()));
+        assertEquals(newRevision, retried.value().orderRevision(), "重试筛选重读修订");
+        assertEquals(List.of(s1.asset(), s3.asset(), s5.asset()), retried.value().matches());
+        assertEquals(List.of("甲", "丙", "戊"),
+                controller.state().visibleRows().stream().map(ShotRow::name).toList());
+        assertNull(controller.state().filterProblem());
+        assertFalse(controller.state().stale());
+        assertEquals(writesBefore, flows.writes.size(), "筛选重试零写入");
+        assertEquals(writesBeforeRetry, flows.writes.size());
+        assertNull(drafts.stored(controller.orderDraftId()), "筛选重试不生成草稿");
+
+        // Leave the filtered view: re-read the latest revision and keep every other shot.
+        flows.setShotOrder(List.of(s1, s2, s3, s4, s5, s6, seedShot("庚", "七", "", "庚", List.of())));
+        long latestRevision = flows.shotOrder().revision();
+        controller.onExternalEvent(Topic.ORDER_CHANGED, null);
+        var full = join(controller.returnToFullOrder());
+        assertEquals(Status.OK, full.status(), String.valueOf(full.problem()));
+        assertFalse(controller.state().filterActive());
+        assertEquals(latestRevision, controller.state().orderRevision(), "回全序重读最新修订");
+        assertEquals(List.of("甲", "乙", "丙", "丁", "戊", "己", "庚"),
+                controller.state().rows().stream().map(ShotRow::name).toList(), "全序保留其他分镜");
+        assertEquals(7, controller.state().visibleRows().size());
+        assertEquals(controller.state().rows().getFirst().local(), controller.state().selectedLocal(),
+                "回全序保持选中");
+        assertEquals(writesBefore, flows.writes.size(), "回全序与重读零写入");
+        assertNull(drafts.stored(controller.orderDraftId()));
+
+        // Only an explicit move and save submit the complete order with filterScript=null.
+        DraftId row3 = controller.state().rows().get(2).local();
+        controller.selectRow(row3);
+        assertEquals(Status.OK, controller.moveUp(row3).status());
+        assertEquals(Status.OK, controller.moveUp(row3).status());
+        var saved = join(controller.save());
+        assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
+        ShotOrder submitted = flows.shotOrders.getLast();
+        assertEquals(latestRevision, submitted.revision(), "保存使用重读后的新修订");
+        assertNull(submitted.filterScript());
+        assertEquals(7, submitted.members().size());
+        assertEquals(List.of(s3.asset(), s1.asset(), s2.asset(), s4.asset(), s5.asset(),
+                s6.asset(), submitted.members().get(6).base().asset()), flows.shotOrder().members());
+        controller.close();
+    }
+
+    @Test
     void orderAndContentDraftsRestoreAndDiscardWithoutFormalVersions() {
         Ref s1 = seedShot("进站", "闸机", "", "一", List.of());
         Ref s2 = seedShot("检票", "检票口", "", "二", List.of());

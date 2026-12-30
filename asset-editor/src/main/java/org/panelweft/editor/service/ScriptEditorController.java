@@ -77,6 +77,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
     private final ScriptEditState state = new ScriptEditState();
     private final RequestToken loadToken = new RequestToken();
     private final RequestToken referenceToken = new RequestToken();
+    private final RequestToken sourceToken = new RequestToken();
     private final CompletableFuture<Void> loadDone = new CompletableFuture<>();
 
     private boolean closed;
@@ -313,6 +314,8 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                 if (link.sourceNovel() != null) {
                     state.source(SourceSelection.chapter(link.sourceNovel(), link.input(), link.chapterIndex(),
                             "", link.note() == null ? "" : link.note()));
+                    // The chapter must still exist at its recorded zero-based position in that exact book version.
+                    state.sourceVerified(false);
                 } else {
                     state.source(SourceSelection.whole(link.input(), link.note() == null ? "" : link.note()));
                 }
@@ -321,26 +324,80 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                         "", 0, link));
             }
         }
-        if (state.source().mode() == SourceSelection.Mode.CHAPTER) resolveChapterTitle();
+        if (!state.source().isNone()) resolveSourceLocation(true);
     }
 
-    private void resolveChapterTitle() {
+    private record SourceLookup(Result<List<ChapterEntry>> chapters, Result<Detail> novel) { }
+
+    /**
+     * Resolves the exact source for display and (when asked) verifies that a chapter source is
+     * still present at its recorded zero-based position in the referenced historical book
+     * version. Stored links are never silently rewritten to a newer book version.
+     */
+    private void resolveSourceLocation(boolean validateChapter) {
         SourceSelection source = state.source();
-        if (source.mode() != SourceSelection.Mode.CHAPTER || structures == null) return;
-        long token = loadToken.current();
-        EditorResults.guard(structures.chapters(new Query(session, UUID.randomUUID()), source.novelRef()))
-                .whenComplete((chapters, error) -> ui.run(() -> {
-                    if (!live() || !loadToken.accepts(token)) return;
-                    if (chapters == null || chapters.status() != Status.OK) return;
-                    for (ChapterEntry entry : chapters.value()) {
-                        if (entry.chapter().equals(source.chapterRef())) {
-                            state.source(SourceSelection.chapter(source.novelRef(), source.chapterRef(),
-                                    source.chapterIndex(), source.novelName(), entry.title()));
-                            changed();
-                            return;
-                        }
-                    }
-                }));
+        if (source.isNone() || source.novelRef() == null) return;
+        long token = sourceToken.next();
+        if (validateChapter && source.mode() == SourceSelection.Mode.CHAPTER) {
+            state.sourceVerified(false);
+        }
+        CompletionStage<Result<List<ChapterEntry>>> chapterStage;
+        if (source.mode() == SourceSelection.Mode.CHAPTER) {
+            chapterStage = ui.deliver(() -> {
+                if (structures == null) {
+                    return CompletableFuture.completedFuture(
+                            EditorResults.<List<ChapterEntry>>failed(Code.STATE_CONFLICT, "缺少章节服务"));
+                }
+                return EditorResults.guard(structures.chapters(new Query(session, UUID.randomUUID()),
+                        source.novelRef()));
+            });
+        } else {
+            chapterStage = CompletableFuture.completedFuture(EditorResults.ok(List.of()));
+        }
+        CompletionStage<Result<Detail>> novelStage = ui.deliver(() ->
+                EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), source.novelRef())));
+        chapterStage.thenCombine(novelStage, SourceLookup::new).whenComplete((lookup, error) -> ui.run(() -> {
+            if (!live() || !sourceToken.accepts(token) || lookup == null) return;
+            SourceSelection current = state.source();
+            if (current.mode() != source.mode() || !source.novelRef().equals(current.novelRef())) return;
+            if (source.mode() == SourceSelection.Mode.CHAPTER
+                    && !source.chapterRef().equals(current.chapterRef())) return;
+            applySourceLocation(current, source, lookup, validateChapter);
+            changed();
+        }));
+    }
+
+    private void applySourceLocation(SourceSelection current, SourceSelection captured, SourceLookup lookup,
+                                     boolean validateChapter) {
+        String novelName = current.novelName();
+        Result<Detail> novel = lookup.novel();
+        if (novel != null && novel.status() == Status.OK && novel.value() != null
+                && novel.value().kind() == Kind.NOVEL && captured.novelRef().equals(novel.value().info().ref())) {
+            novelName = novel.value().name();
+        }
+        if (current.mode() == SourceSelection.Mode.WHOLE_NOVEL) {
+            state.source(SourceSelection.whole(current.novelRef(), novelName));
+            if (validateChapter) state.sourceVerified(true);
+            return;
+        }
+        boolean found = false;
+        String chapterTitle = current.chapterTitle();
+        Result<List<ChapterEntry>> chapters = lookup.chapters();
+        if (current.mode() == SourceSelection.Mode.CHAPTER
+                && chapters != null && chapters.status() == Status.OK && chapters.value() != null) {
+            List<ChapterEntry> entries = chapters.value();
+            int index = current.chapterIndex();
+            if (index >= 0 && index < entries.size()) {
+                ChapterEntry entry = entries.get(index);
+                if (entry.chapter().equals(current.chapterRef())) {
+                    found = true;
+                    chapterTitle = entry.title();
+                }
+            }
+        }
+        state.source(SourceSelection.chapter(current.novelRef(), current.chapterRef(), current.chapterIndex(),
+                novelName, chapterTitle));
+        if (validateChapter) state.sourceVerified(found);
     }
 
     private void loadDraft() {
@@ -484,7 +541,8 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                     state.source(selection);
                     state.sourceVerified(true);
                     edited();
-                    return EditorResults.completed(EditorResults.ok(selection));
+                    resolveSourceLocation(false);
+                    return EditorResults.completed(EditorResults.ok(state.source()));
                 }));
     }
 
@@ -523,7 +581,8 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                     state.source(selection);
                     state.sourceVerified(true);
                     edited();
-                    return EditorResults.completed(EditorResults.ok(selection));
+                    resolveSourceLocation(false);
+                    return EditorResults.completed(EditorResults.ok(state.source()));
                 }));
     }
 
@@ -553,7 +612,8 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                     state.source(selection);
                     state.sourceVerified(true);
                     edited();
-                    return EditorResults.completed(EditorResults.ok(selection));
+                    resolveSourceLocation(false);
+                    return EditorResults.completed(EditorResults.ok(state.source()));
                 }));
     }
 
@@ -1088,6 +1148,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
         closed = true;
         loadToken.invalidate();
         referenceToken.invalidate();
+        sourceToken.invalidate();
         saves.close();
         drafts.close();
     }

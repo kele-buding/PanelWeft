@@ -52,6 +52,7 @@ public final class ShotEditorPane extends VBox {
     private final ListView<LinkSlot> references = new ListView<>();
     private final Button filterSelected = Ui.button("按所选脚本筛选", Icon.FILTER, this::filterBySelectedScript);
     private final Button clearFilter;
+    private final Button retryFilter = Ui.button("重试筛选", Icon.REFRESH, this::retryFilter);
     private final Button moveUp = Ui.button("上移", Icon.UP, () -> move(-1));
     private final Button moveDown = Ui.button("下移", Icon.DOWN, () -> move(1));
     private final Button cancelReorder = Ui.button("取消调序", Icon.UNDO, this::cancelReorder);
@@ -79,10 +80,7 @@ public final class ShotEditorPane extends VBox {
         this.controller = controller;
         this.workbench = workbench;
         this.previews = previews;
-        clearFilter = Ui.button("清除筛选", Icon.CLOSE, () -> {
-            controller.clearFilter();
-            refresh();
-        });
+        clearFilter = Ui.button("返回全序并重读", Icon.CLOSE, this::returnToFullOrder);
         clearScript = Ui.button("清除脚本关联", Icon.CLOSE,
                 () -> run(controller.setScriptRef(selectedLocal(), null)));
         save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
@@ -164,7 +162,8 @@ public final class ShotEditorPane extends VBox {
                         + (item.removalPending() ? " · 待移除" : ""));
             }
         });
-        var filterBar = Ui.toolbar(Ui.label("筛选脚本：", "section"), filterLabel, filterSelected, clearFilter);
+        var filterBar = Ui.toolbar(Ui.label("筛选脚本：", "section"), filterLabel, filterSelected, retryFilter,
+                clearFilter);
         var orderActions = Ui.toolbar(moveUp, moveDown, cancelReorder, addShot);
         var left = new VBox(4, Ui.label("分镜顺序（选中保持；筛选后只读）", "section"), rows, orderActions);
         var right = new VBox(4, Ui.row(8, Ui.label("名称*", "section"), nameField),
@@ -218,6 +217,30 @@ public final class ShotEditorPane extends VBox {
         var stage = controller.setFilterScript(row.scriptRef());
         stage.whenComplete((result, error) -> controller.onUi(() -> {
             if (result != null && result.status() != Status.OK) notify(result.problem());
+            refresh();
+        }));
+        refresh();
+    }
+
+    private void retryFilter() {
+        controller.retryFilter().whenComplete((result, error) -> controller.onUi(() -> {
+            if (error != null || result == null) {
+                workbench.notifyUser("筛选重读未完成，请稍后重试", Optional.empty());
+            } else if (result.status() != Status.OK) {
+                notify(result.problem());
+            }
+            refresh();
+        }));
+        refresh();
+    }
+
+    private void returnToFullOrder() {
+        controller.returnToFullOrder().whenComplete((result, error) -> controller.onUi(() -> {
+            if (error != null || result == null) {
+                workbench.notifyUser("重读顺序未完成，请稍后重试", Optional.empty());
+            } else if (result.status() != Status.OK) {
+                notify(result.problem());
+            }
             refresh();
         }));
         refresh();
@@ -337,6 +360,9 @@ public final class ShotEditorPane extends VBox {
             addShot.setDisable(!editable);
             filterSelected.setDisable(state.selectedRow() == null || state.selectedRow().scriptRef() == null
                     || state.filterLoading());
+            retryFilter.setVisible(state.filterActive() && state.filterProblem() != null);
+            retryFilter.setManaged(retryFilter.isVisible());
+            retryFilter.setDisable(state.filterLoading() || !state.filterActive());
             clearFilter.setDisable(!state.filterActive());
             filterLabel.setText(state.filterActive()
                     ? "脚本 @ " + EditorText.shortId(state.filterScript().version().value())
@@ -354,6 +380,17 @@ public final class ShotEditorPane extends VBox {
             conflict.setText(conflictText(check, state));
             conflict.setVisible(!conflictText(check, state).isEmpty());
             save.setDisable(!controller.canSave());
+            // Filtered view is read-only: hide write entries; the command layer also refuses them.
+            save.setVisible(!state.filterActive());
+            save.setManaged(!state.filterActive());
+            moveUp.setVisible(!state.filterActive());
+            moveUp.setManaged(!state.filterActive());
+            moveDown.setVisible(!state.filterActive());
+            moveDown.setManaged(!state.filterActive());
+            cancelReorder.setVisible(!state.filterActive());
+            cancelReorder.setManaged(!state.filterActive());
+            addShot.setVisible(!state.filterActive());
+            addShot.setManaged(!state.filterActive());
             confirmDuplicate.setVisible(check != null && check.problem().code() == Code.DUPLICATE_NAME);
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             boolean structureConflict = check != null && (check.problem().code() == Code.STRUCTURE_CONFLICT

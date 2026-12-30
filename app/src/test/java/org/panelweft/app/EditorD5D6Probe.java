@@ -630,6 +630,7 @@ public final class EditorD5D6Probe {
 
         var scriptTab = openFromTree(SCRIPT);
         check(scriptTab.scriptController() != null && scriptTab.scriptController().loaded(), "重启后剧本无法重新打开");
+        until(() -> fieldByPrompt("脚本名称") != null);
         check(fx(() -> SCRIPT.equals(fieldByPrompt("脚本名称").getText())
                 && editableAreas().get(0).getText().equals("雨夜抵达旧站")), "重启后剧本内容不符");
 

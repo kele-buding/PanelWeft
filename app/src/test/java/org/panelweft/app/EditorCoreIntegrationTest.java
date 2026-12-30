@@ -24,12 +24,14 @@ import org.panelweft.editor.model.ImportPhase;
 import org.panelweft.editor.model.PlanMode;
 import org.panelweft.editor.model.SaveStatus;
 import org.panelweft.editor.model.ShotRow;
+import org.panelweft.editor.model.SourceSelection;
 import org.panelweft.editor.runtime.UiScheduler;
 import org.panelweft.editor.service.EditorResults;
 import org.panelweft.editor.service.HandEditController;
 import org.panelweft.editor.service.ImageImportController;
 import org.panelweft.editor.service.NovelEditorController;
 import org.panelweft.editor.service.PlanStepHandoff;
+import org.panelweft.editor.service.ScriptEditorController;
 import org.panelweft.editor.service.SettingsEditorController;
 import org.panelweft.editor.service.ShotEditorController;
 import org.panelweft.ui.Location;
@@ -225,6 +227,25 @@ class EditorCoreIntegrationTest {
         assertEquals("终章正文",
                 ((TextContent) ok(runtime.queries().detail(query(), newChapter)).content()).text());
         assertTrue(ok(runtime.queries().summary(query(), novel.asset())).versionCount() >= 3);
+
+        // Opening the old script still locates its exact historical book version and chapter.
+        var scriptEditor = ScriptEditorController.open(session, script, runtime.queries(), runtime.structures(),
+                runtime.commands(), runtime.drafts(), runtime.projects(), ui, () -> true, null);
+        scriptEditor.loading().toCompletableFuture().join();
+        assertTrue(scriptEditor.loaded());
+        await(() -> scriptEditor.state().sourceVerified()
+                && !scriptEditor.state().source().novelName().isEmpty());
+        assertEquals(SourceSelection.Mode.CHAPTER, scriptEditor.state().source().mode());
+        assertEquals(sourceLink.sourceNovel(), scriptEditor.state().source().novelRef());
+        assertEquals(sourceLink.input(), scriptEditor.state().source().chapterRef());
+        assertEquals(sourceLink.chapterIndex(), scriptEditor.state().source().chapterIndex());
+        assertEquals("潮汐邮局", scriptEditor.state().source().novelName());
+        assertEquals("退潮前后", scriptEditor.state().name());
+        var historicalChapters = ((NovelContent) ok(runtime.queries().detail(query(),
+                sourceLink.sourceNovel())).content()).chapters();
+        assertEquals(historicalChapters.get(sourceLink.chapterIndex()).title(),
+                scriptEditor.state().source().chapterTitle(), "历史脚本出处仍定位到原书版章节");
+        scriptEditor.close();
         controller.close();
     }
 

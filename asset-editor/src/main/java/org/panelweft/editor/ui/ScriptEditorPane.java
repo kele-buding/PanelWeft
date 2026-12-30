@@ -334,7 +334,9 @@ public final class ScriptEditorPane extends VBox {
             case NONE -> "未选来源";
             case WHOLE_NOVEL -> "整部原文 " + (selection.novelName().isBlank() ? ""
                     : "《" + selection.novelName() + "》") + " @ " + EditorText.shortId(selection.novelRef().version().value());
-            case CHAPTER -> "原文 @ " + EditorText.shortId(selection.novelRef().version().value())
+            case CHAPTER -> "原文 " + (selection.novelName().isBlank() ? ""
+                    : "《" + selection.novelName() + "》") + " @ "
+                    + EditorText.shortId(selection.novelRef().version().value())
                     + " / 第 " + (selection.chapterIndex() + 1) + " 章 "
                     + (selection.chapterTitle().isBlank() ? "" : selection.chapterTitle())
                     + " @ " + EditorText.shortId(selection.chapterRef().version().value());
@@ -362,6 +364,9 @@ public final class ScriptEditorPane extends VBox {
 
     private String messageText(ScriptEditState state) {
         if (controller.saves().hasPendingAck()) return "结果已应用，确认交付失败，请重试确认。";
+        if (state.source().mode() == SourceSelection.Mode.CHAPTER && !state.sourceVerified()) {
+            return "来源章节不存在于所选原文版本（或章序不匹配），请重新选择来源后再保存。";
+        }
         if (state.baseChanged()) return "起始版本已变，保存需对照重定基准，不自动跟随当前版。";
         if (state.pendingProblem() != null && state.saveStatus() == SaveStatus.FAILED) {
             return EditorText.describe(state.pendingProblem());
