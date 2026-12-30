@@ -45,6 +45,9 @@
 - `PageEditing`、`PageSaveOutcome`、`PageResults`：编辑表单、保存结果和统一结果工厂。
 - `PageRenderProfile`、`PagePreviewGeometry`：单格/双格内容框、页码带、等比缩放居中计算；
   采用 `s=(boxW/w, boxH/h)` 最小值，缺图槽保留框位但没有绘制矩形，不裁剪、不拉伸。
+- `PagePreviewLoader`：通过 `AssetQueryService.detail` 找到 `FRAME` 的 `ImageContent`，再用
+  `ResourceService.acquire(ReadUse.PREVIEW)` 读取图像字节与 `ImageInfo`；每张图立即关闭
+  `ImageHandle`，空槽跳过，不可读原图返回失败，不直接访问项目文件。
 
 ## 本地测试证据
 
@@ -70,13 +73,16 @@
 `PagePreviewGeometryTest` 4 项：单格内容框与等比居中、双格上下框与间距、缺图草稿槽、
 错误渲染参数拒绝。
 
-结果：`generation` 66 项、根工程 clean verify 167 项通过，失败/错误/跳过均为 0。
+`PagePreviewLoaderTest` 3 项：双格经预览端口读取并关闭句柄、空槽不查询也不读取、
+后续画格不可读时失败且前一张句柄已关闭。
+
+结果：`generation` 69 项、根工程 clean verify 170 项通过，失败/错误/跳过均为 0。
 测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）
 
 - 页稿 JavaFX 界面/`PageTab` 未实现，尚无真实窗口截图或操作录屏。
-- 预览几何已经实现，但实际图像读取/缓存、等比显示控件与画格选取控件未接入。
+- 预览几何和真实图像加载已实现，但 JavaFX 等比显示控件、缓存策略与画格选取控件未接入。
 - 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
   或组长提供的页面写替身）。
 - 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
