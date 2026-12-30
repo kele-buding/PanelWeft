@@ -355,6 +355,136 @@ public final class GenerationRepository {
                 session.project().value().toString(), expected.name()) == 1;
     }
 
+    /** Update local delivery state without rewriting the remote-outcome/call evidence. */
+    public boolean updateDelivery(Session session, TaskId taskId, int attemptNo,
+                                  AttemptRecord.Phase expectedPhase, AttemptRecord.Phase phase,
+                                  AttemptRecord.DeliveryState deliveryState, Instant finishedAt,
+                                  String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expectedPhase, "expectedPhase");
+        Objects.requireNonNull(phase, "phase");
+        Objects.requireNonNull(deliveryState, "deliveryState");
+        return sql().update("""
+                UPDATE gen_attempt SET phase=?,delivery_state=?,finished_at=?,error_code=?,message=?
+                 WHERE task_id=? AND attempt_no=? AND phase=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, phase.name(), deliveryState.name(), instant(finishedAt), errorCode, message,
+                taskId.value().toString(), attemptNo, expectedPhase.name(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean beginCandidateDownload(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='DOWNLOADING',fetch_attempt_count=fetch_attempt_count+1,
+                       last_fetch_error=NULL,revision=revision+1
+                 WHERE candidate_id=? AND state='EXPECTED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+    }
+
+    public boolean recordCandidateBytes(Session session, CandidateId candidateId, String tempRef,
+                                        String sha256, long byteSize) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(tempRef, "tempRef");
+        Objects.requireNonNull(sha256, "sha256");
+        if (byteSize < 0) {
+            throw new IllegalArgumentException("negative byte size");
+        }
+        return sql().update("""
+                UPDATE gen_candidate SET temp_ref=?,downloaded_sha256=?,byte_size=?,revision=revision+1
+                 WHERE candidate_id=? AND state='DOWNLOADING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, tempRef, sha256, byteSize, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateTempReady(Session session, CandidateId candidateId,
+                                          String tempRef, String sha256, long byteSize,
+                                          String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY',temp_ref=?,downloaded_sha256=?,
+                       byte_size=?,message=?,last_fetch_error=NULL,revision=revision+1
+                 WHERE candidate_id=? AND state='DOWNLOADING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, tempRef, sha256, byteSize, message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePreparing(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='PREPARING',revision=revision+1
+                 WHERE candidate_id=? AND state='TEMP_READY'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePrepared(Session session, CandidateId candidateId,
+                                         PreparationId preparationId, ResourceId resourceId,
+                                         Media media, int width, int height, Access access,
+                                         String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(preparationId, "preparationId");
+        Objects.requireNonNull(resourceId, "resourceId");
+        Objects.requireNonNull(media, "media");
+        Objects.requireNonNull(access, "access");
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("invalid image dimensions");
+        }
+        return sql().update("""
+                UPDATE gen_candidate SET state='RETAIN_PENDING',preparation_id=?,resource_id=?,
+                       media=?,width=?,height=?,access=?,message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='PREPARING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, preparationId.value().toString(), resourceId.value().toString(), media.name(),
+                width, height, access.name(), message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePrepareFailed(Session session, CandidateId candidateId,
+                                              boolean unreadable, String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        String next = unreadable ? "UNREADABLE" : "TEMP_READY";
+        return sql().update("""
+                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='PREPARING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, next, errorCode, message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateUnreadable(Session session, CandidateRecord expected,
+                                           String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(expected, "expected");
+        return sql().update("""
+                UPDATE gen_candidate SET state='UNREADABLE',last_fetch_error=?,message=?,
+                       revision=revision+1
+                 WHERE candidate_id=? AND task_id=? AND attempt_no=? AND state=? AND revision=?
+                   AND state IN ('EXPECTED','DOWNLOADING','TEMP_READY')
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, errorCode, message, expected.candidateId().value().toString(),
+                expected.taskId().value().toString(), expected.attemptNo(), expected.state().name(),
+                expected.revision(), session.project().value().toString()) == 1;
+    }
+
     public boolean insertCall(Session session, CallRecord call) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(call, "call");
@@ -397,6 +527,33 @@ public final class GenerationRepository {
                 """, GenerationRepository::readCall, session.project().value().toString(),
                 intentId.toString());
         return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    /** The current attempt has confirmed-sent evidence and a successful call. */
+    public boolean hasSuccessfulResponseEvidence(Session session, TaskId taskId, int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<Integer> rows = sql().query("""
+                SELECT 1
+                  FROM gen_task t
+                  JOIN gen_attempt a ON a.task_id=t.task_id AND a.attempt_no=?
+                  JOIN gen_send_intent i ON i.task_id=a.task_id AND i.attempt_no=a.attempt_no
+                  JOIN gen_call c ON c.intent_id=i.intent_id AND c.task_id=i.task_id
+                                AND c.attempt_no=i.attempt_no AND c.call_no=i.call_no
+                 WHERE t.task_id=? AND t.current_attempt_no=? AND t.project_id=?
+                   AND t.state='RUNNING' AND a.phase IN ('RESPONSE_RECEIVED','DELIVERING')
+                   AND a.remote_outcome='SUCCEEDED'
+                   AND i.mode=t.endpoint_mode AND i.endpoint_id=t.endpoint_id
+                   AND i.model=t.endpoint_model AND i.config_revision=t.config_revision
+                   AND c.mode=i.mode AND c.endpoint_id=i.endpoint_id AND c.model=i.model
+                   AND i.state='CONFIRMED_SENT'
+                   AND i.send_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                   AND c.remote_outcome='SUCCEEDED'
+                   AND c.sent_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                 LIMIT 1
+                """, row -> 1, attemptNo, taskId.value().toString(), attemptNo,
+                session.project().value().toString());
+        return !rows.isEmpty();
     }
 
     public boolean insertCandidate(Session session, CandidateRecord candidate) {
