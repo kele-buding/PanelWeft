@@ -1,8 +1,11 @@
 package org.panelweft.editor.service;
 
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -94,6 +97,8 @@ public final class PlanStepHandoff implements AutoCloseable {
     private Fact activeFeedbackFact;
     private PlanMode activeFeedbackPhase;
     private Problem ackProblem;
+    /** Applied feedback results whose delivery acknowledgement still needs the original key. */
+    private final Map<OpKey, Status> pendingAcks = new LinkedHashMap<>();
     private boolean closed;
 
     public PlanStepHandoff(Session session, UpdatePlanService plans, ProjectService projects,
@@ -121,6 +126,7 @@ public final class PlanStepHandoff implements AutoCloseable {
     public boolean feedbackUnknown() { return mode == PlanMode.FEEDBACK_UNKNOWN; }
     public OpKey activeFeedbackKey() { return activeFeedbackKey; }
     public Problem ackProblem() { return ackProblem; }
+    public Set<OpKey> pendingAcknowledgements() { return Set.copyOf(pendingAcks.keySet()); }
     public boolean closed() { return closed; }
 
     /** True when Location carried a plan or step identity (complete or incomplete). */
@@ -853,28 +859,72 @@ public final class PlanStepHandoff implements AutoCloseable {
 
     private void acknowledge(OpKey key, Status status) {
         if (key == null) return;
+        pendingAcks.put(key, status);
         try {
             EditorResults.guard(projects.acknowledge(Optional.of(session), key, status))
                     .whenComplete((result, error) -> ui.run(() -> {
                         if (!live()) return;
-                        if (result == null || result.status() != Status.OK) {
-                            ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
-                            changed();
+                        if (error == null && result != null && result.status() == Status.OK) {
+                            ackSucceeded(key, status);
                         } else {
-                            ackProblem = null;
+                            ackFailed();
                         }
                     }));
         } catch (RuntimeException failure) {
-            ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
+            ackFailed();
         }
+    }
+
+    private void ackSucceeded(OpKey key, Status status) {
+        pendingAcks.remove(key, status);
+        if (pendingAcks.isEmpty()) ackProblem = null;
+        changed();
+    }
+
+    private void ackFailed() {
+        ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
+        changed();
     }
 
     /** Re-sends only the acknowledgement of already applied plan feedback results. */
     public CompletionStage<Result<Unit>> retryAcknowledge() {
-        if (ackProblem == null) return EditorResults.completed(EditorResults.ok(Unit.DONE));
-        // The original key is not retained after a successful terminal apply; reopening or the
-        // project-level pending list is the authoritative retry path. Surface a local conflict.
-        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有可重试的确认"));
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (pendingAcks.isEmpty()) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        return ui.deliver(() -> {
+            if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+            var entries = List.copyOf(pendingAcks.entrySet());
+            CompletionStage<Result<Unit>> chain = EditorResults.completed(EditorResults.ok(Unit.DONE));
+            for (var entry : entries) {
+                chain = chain.thenCompose(previous -> previous.status() == Status.OK
+                        ? retryOneAck(entry.getKey(), entry.getValue()) : EditorResults.completed(previous));
+            }
+            return chain;
+        });
+    }
+
+    private CompletionStage<Result<Unit>> retryOneAck(OpKey key, Status status) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!pendingAcks.containsKey(key)) return EditorResults.completed(EditorResults.ok(Unit.DONE));
+        CompletionStage<Boolean> stage;
+        try {
+            stage = projects.acknowledge(Optional.of(session), key, status)
+                    .thenApply(reply -> reply != null && reply.status() == Status.OK);
+        } catch (RuntimeException failure) {
+            stage = CompletableFuture.completedFuture(false);
+        }
+        var answer = new CompletableFuture<Result<Unit>>();
+        stage.whenComplete((ok, error) -> ui.run(() -> {
+            if (!live()) {
+                answer.complete(EditorResults.failed(Code.SESSION_INVALID));
+            } else if (error == null && Boolean.TRUE.equals(ok)) {
+                ackSucceeded(key, status);
+                answer.complete(EditorResults.ok(Unit.DONE));
+            } else {
+                ackFailed();
+                answer.complete(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
+            }
+        }));
+        return answer;
     }
 
     @Override
@@ -887,5 +937,6 @@ public final class PlanStepHandoff implements AutoCloseable {
         recoveryToken.invalidate();
         verifyToken.invalidate();
         readToken.invalidate();
+        pendingAcks.clear();
     }
 }

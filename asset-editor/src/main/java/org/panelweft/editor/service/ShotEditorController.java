@@ -1319,12 +1319,23 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     private CompletionStage<Void> applyBindingsAndReload(Map<DraftId, Binding> bindings, long newRevision,
                                                          SaveAttempt attempt) {
+        Map<DraftId, ShotMember> submittedMembers = new LinkedHashMap<>();
+        if (attempt.snapshot() instanceof ShotOrder submitted) {
+            for (ShotMember member : submitted.members()) submittedMembers.put(member.local(), member);
+        }
         var boundRows = new ArrayList<ShotRow>();
         for (ShotRow row : state.rows()) {
             Binding binding = bindings.get(row.local());
             if (binding == null) binding = bindings.get(row.contentDraftId());
             if (binding == null) continue;
             ShotRow updated = row.bound(binding.saved().asset(), binding.saved(), row.local());
+            // Inputs typed while the save was in flight must stay dirty under the new formal base.
+            ShotMember frozen = submittedMembers.get(updated.local());
+            if (attempt.snapshot() instanceof ShotOrder && !sameSubmittedContent(updated, frozen)) {
+                updated = updated.withDirty(true);
+            } else if (attempt.snapshot() == null && row.dirty()) {
+                updated = updated.withDirty(true);
+            }
             state.replaceRow(updated);
             boundRows.add(updated);
         }
@@ -1389,6 +1400,22 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             }
             return all.thenAccept(x -> changed());
         }));
+    }
+
+    /** Compares a row's current local content with the frozen member snapshot submitted to Core. */
+    private static boolean sameSubmittedContent(ShotRow row, ShotMember frozenMember) {
+        if (frozenMember == null) return !row.dirty();
+        AssetEdit frozen = frozenMember.edit();
+        if (frozen == null) return !row.dirty();
+        if (!(frozen.content() instanceof TextContent text)) return false;
+        return frozen.kind() == Kind.SHOT
+                && row.name().strip().equals(frozen.name().strip())
+                && row.description().equals(text.text())
+                && row.action().equals(text.action())
+                && row.dialogue().equals(text.dialogue())
+                && row.links().equals(frozen.inputs())
+                && frozen.sourceNote() == null
+                && frozen.changeNote() == null;
     }
 
     private void rebuildBaseOrder(long revision) {

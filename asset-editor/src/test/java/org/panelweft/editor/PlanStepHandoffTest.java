@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.panelweft.api.Action;
 import org.panelweft.api.Change;
 import org.panelweft.api.Code;
 import org.panelweft.api.DraftId;
@@ -432,5 +433,31 @@ class PlanStepHandoffTest {
         var saved = join(w.controller().save());
         assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
         assertNull(w.saves().saveWrites.getLast().step());
+    }
+
+    @Test
+    void failedFeedbackAckKeepsOriginalKeyAndRetriesWithoutResending() {
+        var w = open(true);
+        w.controller().onDescriptionChanged("方形");
+        w.projects().ackResults.add(ProjectFlowDouble.fail(Code.PERSISTENCE_ERROR));
+        var started = join(w.handoff().start());
+        assertEquals(Status.OK, started.status(), String.valueOf(started.problem()));
+        assertEquals(PlanMode.ACTIVE, w.handoff().mode());
+        OpKey original = new OpKey(w.session().project(), Action.FEEDBACK,
+                w.plan().writes.getFirst().id());
+        assertNotNull(w.handoff().ackProblem(), "交付确认失败需保留待重试状态");
+        assertTrue(w.handoff().pendingAcknowledgements().contains(original), "失败后保留反馈原键");
+        assertEquals(1, w.plan().feedbacks.size(), "反馈只发送一次");
+
+        var retry = join(w.handoff().retryAcknowledge());
+        assertEquals(Status.OK, retry.status(), String.valueOf(retry.problem()));
+        assertNull(w.handoff().ackProblem());
+        assertTrue(w.handoff().pendingAcknowledgements().isEmpty());
+        assertEquals(2, w.projects().acknowledgements.size());
+        assertEquals(original, w.projects().acknowledgements.getLast().key());
+        assertEquals(Status.OK, w.projects().acknowledgements.getLast().seen());
+        assertEquals(1, w.plan().feedbacks.size(), "重试确认不重发反馈");
+        assertEquals(PlanMode.ACTIVE, w.handoff().mode());
+        w.controller().close();
     }
 }
