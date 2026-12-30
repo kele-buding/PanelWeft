@@ -2,6 +2,7 @@ package org.panelweft.generation.candidate;
 
 import java.time.Clock;
 import java.util.Objects;
+import java.util.function.BiPredicate;
 
 import org.panelweft.api.Access;
 import org.panelweft.api.CandidateCommand;
@@ -10,6 +11,7 @@ import org.panelweft.api.Cleanup;
 import org.panelweft.api.Code;
 import org.panelweft.api.Incoming;
 import org.panelweft.api.Ref;
+import org.panelweft.api.ResourceId;
 import org.panelweft.api.Result;
 import org.panelweft.api.Unit;
 import org.panelweft.api.Write;
@@ -29,12 +31,19 @@ public final class CandidateParticipantImpl
     private final GenerationRepository repository;
     private final CandidateViewAssembler views;
     private final Clock clock;
+    private final BiPredicate<ResourceId, String> matchesImage;
 
     public CandidateParticipantImpl(GenerationRepository repository) {
         this(repository, Clock.systemUTC());
     }
 
     public CandidateParticipantImpl(GenerationRepository repository, Clock clock) {
+        this(repository, clock, null);
+    }
+
+    public CandidateParticipantImpl(GenerationRepository repository, Clock clock,
+                                    BiPredicate<ResourceId, String> matchesImage) {
+        this.matchesImage = matchesImage;
         this.repository = Objects.requireNonNull(repository, "repository");
         this.views = new CandidateViewAssembler(repository);
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -70,6 +79,9 @@ public final class CandidateParticipantImpl
             }
             if (candidate.access() != Access.AVAILABLE) {
                 return CandidateResults.failed(Code.STATE_CONFLICT, "候选原图当前不可读");
+            }
+            if (matchesImage != null && !matchesImage.test(item.image(), candidate.downloadedSha256())) {
+                return CandidateResults.failed(Code.RESOURCE_UNREADABLE, "准备的原图与已保存的响应摘要不一致");
             }
             AttemptRecord attempt = repository.findAttempt(write.session(), item.task(),
                     item.attempt());

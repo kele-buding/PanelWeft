@@ -66,7 +66,15 @@ public final class CandidateTransactions implements CoreParticipant {
             CandidateCommand command, Function<CoreParticipant, Result<Receipt>> stage,
             Function<Receipt, Result<Unit>> associate) {
         var joint = new CandidateTransactions(write, command, stage, associate);
-        return writes.execute(write, joint.key.action(), joint.asset, command, joint::perform, joint);
+        // A caller abandoning its wait must not cancel the coordinator's submitting-- callback.
+        return writes.execute(write, joint.key.action(), joint.asset, command, joint::perform, joint)
+                .toCompletableFuture().minimalCompletionStage();
+    }
+
+    /** Synchronous check inside attach, before either participant commits. */
+    public static boolean matchesImage(ResourceId image, String expectedDigest) {
+        var stored = ResourceLedger.find(image);
+        return stored != null && stored.digest().equals(expectedDigest);
     }
 
     /** Recovery is read-only. PendingOperation does not expose the original preparation or ordinal. */
@@ -76,6 +84,22 @@ public final class CandidateTransactions implements CoreParticipant {
             var entry = OperationRepository.find(joint.key);
             return ok(entry != null && entry.digest().equals(joint.digest(joint.prepareBasis())));
         }).thenApply(result -> result.status() == Status.OK && result.value());
+    }
+
+    /**
+     * A PREPARING row has no preparation id. Never guess a token by hash. Exclusive recovery
+     * has already retired unlocked older preparations. Fail closed on conflicting effects or locks.
+     */
+    public static boolean canRestartPreparation(WriteCoordinator writes, Session session,
+            CandidateId candidate, TaskId task, int attempt, String digest) {
+        return writes.pausedFor(session) && sql().query("""
+                SELECT 1 FROM operation WHERE candidate_id=? OR
+                    (action='RETAIN' AND subject_id=? AND candidate_attempt=?)
+                UNION ALL SELECT 1 FROM resource_hold WHERE purpose='CANDIDATE' AND holder=?
+                UNION ALL SELECT 1 FROM preparation p JOIN resource r ON r.id=p.resource_id
+                    WHERE p.session_id<>? AND p.state='HELD' AND r.sha256=?
+                LIMIT 1""", r -> true, candidate.value().toString(), task.value().toString(), attempt,
+                candidate.value().toString(), session.id().value().toString(), digest).isEmpty();
     }
 
     public enum Recovery { RECONCILE, CONTINUE, UNVERIFIED }

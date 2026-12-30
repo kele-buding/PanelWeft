@@ -181,8 +181,14 @@ final class PendingPanel extends ScrollPane {
                 }
                 generation.get().applyRetain(scope.get(), operation, result).thenAcceptAsync(applied -> {
                     if (!valid(scope, ticket)) return;
-                    if (applied) display(result, scope, ticket, detail, button);
-                    else detail.setText("候选登记或准备占用尚未核实，请重新核对。");
+                    if (!applied) {
+                        detail.setText("候选登记或准备占用尚未核实，请重新核对。");
+                        return;
+                    }
+                    display(result, scope, ticket, detail, button);
+                    if (result.status() == Status.FAILED) {
+                        detail.setText("候选未登记，已保留原图和调用记录，可继续生成");
+                    }
                 }, Platform::runLater);
                 return;
             }

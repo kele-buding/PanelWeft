@@ -116,12 +116,26 @@ public final class LocalGeneration {
         var task = response.view();
         return transactions.read(session, () -> repository.findCandidate(session, task.task(), task.attempt(), 1))
                 .handle((row, error) -> {
-                    if (row != null && switch (row.state()) {
-                        case EXPECTED, DOWNLOADING -> false;
-                        default -> true;
-                    }) pendingResponse.compareAndSet(response, null);
+                    if (stored(row)) pendingResponse.compareAndSet(response, null);
                     return result;
                 });
+    }
+
+    private static boolean stored(CandidateRecord row) {
+        return row != null && switch (row.state()) {
+            case EXPECTED, DOWNLOADING -> false;
+            default -> true;
+        };
+    }
+
+    /** Called on the refreshed writer before any recovery mutation, while new work is paused.
+     * A lost connection may have prevented handoff from reading an already durable response. */
+    public boolean confirmStoredResponse() {
+        var response = pendingResponse.get();
+        if (response == null) return true;
+        var task = response.view();
+        var row = repository.findCandidate(session, task.task(), task.attempt(), 1);
+        return stored(row) && pendingResponse.compareAndSet(response, null);
     }
 
     /** Explicit local recovery only. An existing operation must be reconciled, never replaced. */

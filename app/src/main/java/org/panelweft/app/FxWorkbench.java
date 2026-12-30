@@ -372,8 +372,13 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             root.setDisable(false);
             if (!session.get().equals(Optional.of(expected))) return;
             tasks.resume();
-            status.setText(error == null && result.status() == Status.OK
-                    ? "已重新读取操作记录，请核对结果" : "暂时无法核实，请保留输入并稍后核对");
+            if (error == null && result.status() == Status.OK) {
+                status.setText("已重新读取操作记录，请核对结果");
+            } else if (error == null && result.problem().code() == Code.RESOURCE_UNREADABLE) {
+                status.setText("生成原图缺失或无法核实，本次任务已结束，可继续生成");
+            } else {
+                status.setText("暂时无法核实，请保留输入并稍后核对，准备结果未送达时请重开项目再核对");
+            }
             refreshPending();
         }, Platform::runLater);
     }

@@ -440,54 +440,64 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePreparing(Session session, CandidateId candidateId) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
+    public boolean markCandidatePreparing(Session session, CandidateRecord expected) {
         return sql().update("""
-                UPDATE gen_candidate SET state='PREPARING',revision=revision+1
-                 WHERE candidate_id=? AND state='TEMP_READY'
+                UPDATE gen_candidate SET state='PREPARING',preparation_session=?,revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='TEMP_READY'
+                   AND task_id=? AND attempt_no=? AND ordinal=1
+                   AND preparation_id IS NULL AND resource_id IS NULL AND retain_operation_id IS NULL
+                   AND temp_ref=? AND downloaded_sha256=? AND byte_size=?
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+                """, session.id().value().toString(), expected.candidateId().value().toString(),
+                expected.revision(), expected.taskId().value().toString(), expected.attemptNo(),
+                expected.tempRef(), expected.downloadedSha256(), expected.byteSize(),
+                session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePrepared(Session session, CandidateId candidateId,
+    /** Only the exclusive recovery coordinator may retire an interrupted claim from an earlier open. */
+    public boolean retirePreparationClaim(Session session, CandidateRecord expected) {
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY',preparation_session=NULL,revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='PREPARING'
+                   AND (preparation_session IS NULL OR preparation_session<>?)
+                   AND preparation_id IS NULL AND resource_id IS NULL AND retain_operation_id IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, expected.candidateId().value().toString(), expected.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
+    }
+
+    private static final String CLAIM = """
+                 WHERE candidate_id=? AND task_id=? AND attempt_no=? AND revision=? AND state='PREPARING'
+                   AND preparation_session=? AND preparation_id IS NULL AND retain_operation_id IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """;
+
+    public boolean markCandidatePrepared(Session session, CandidateRecord claim,
                                          PreparationId preparationId, ResourceId resourceId,
                                          Media media, int width, int height, Access access,
                                          String message) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
-        Objects.requireNonNull(preparationId, "preparationId");
-        Objects.requireNonNull(resourceId, "resourceId");
-        Objects.requireNonNull(media, "media");
-        Objects.requireNonNull(access, "access");
-        if (width <= 0 || height <= 0) {
-            throw new IllegalArgumentException("invalid image dimensions");
-        }
+        if (width <= 0 || height <= 0) throw new IllegalArgumentException("invalid image dimensions");
         return sql().update("""
                 UPDATE gen_candidate SET state='RETAIN_PENDING',preparation_id=?,resource_id=?,
-                       media=?,width=?,height=?,access=?,message=?,preparation_session=?,revision=revision+1
-                 WHERE candidate_id=? AND state='PREPARING'
-                   AND EXISTS(SELECT 1 FROM gen_task t
-                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, preparationId.value().toString(), resourceId.value().toString(), media.name(),
-                width, height, access.name(), message, session.id().value().toString(),
-                candidateId.value().toString(),
-                session.project().value().toString()) == 1;
+                       media=?,width=?,height=?,access=?,message=?,revision=revision+1
+                """ + CLAIM, preparationId.value().toString(), resourceId.value().toString(), media.name(),
+                width, height, access.name(), message, claim.candidateId().value().toString(),
+                claim.taskId().value().toString(), claim.attemptNo(), claim.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePrepareFailed(Session session, CandidateId candidateId,
+    public boolean markCandidatePrepareFailed(Session session, CandidateRecord claim,
                                               boolean unreadable, String errorCode, String message) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
         String next = unreadable ? "UNREADABLE" : "TEMP_READY";
         return sql().update("""
-                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1
-                 WHERE candidate_id=? AND state='PREPARING'
-                   AND EXISTS(SELECT 1 FROM gen_task t
-                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, next, errorCode, message, candidateId.value().toString(),
-                session.project().value().toString()) == 1;
+                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1,
+                       preparation_session=NULL
+                """ + CLAIM, next, errorCode, message, claim.candidateId().value().toString(),
+                claim.taskId().value().toString(), claim.attemptNo(), claim.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
     }
 
     public boolean markCandidateUnreadable(Session session, CandidateRecord expected,
@@ -650,7 +660,7 @@ public final class GenerationRepository {
                 SELECT c.* FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
                     JOIN gen_attempt a ON a.task_id=c.task_id AND a.attempt_no=c.attempt_no
                 WHERE t.project_id=? AND t.current_attempt_no=c.attempt_no AND c.ordinal=1
-                  AND a.phase='DELIVERING' AND c.state='RETAIN_PENDING' AND c.retain_operation_id IS NOT NULL
+                  AND a.phase='DELIVERING' AND c.state IN ('TEMP_READY','PREPARING','RETAIN_PENDING')
                 LIMIT 2""", GenerationRepository::readCandidate, session.project().value().toString());
         if (rows.size() > 1) throw new IllegalStateException("Multiple interrupted deliveries");
         return rows.isEmpty() ? null : rows.getFirst();

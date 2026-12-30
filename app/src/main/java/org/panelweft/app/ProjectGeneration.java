@@ -26,7 +26,8 @@ import static org.panelweft.core.Results.*;
 /** One per runtime. The synchronous participant is available before the service it calls back into. */
 final class ProjectGeneration implements GenerationModule, GenerationPort {
     private final GenerationRepository repository = new GenerationRepository();
-    private final CandidateParticipant participant = new CandidateParticipantImpl(repository);
+    private final CandidateParticipant participant = new CandidateParticipantImpl(repository,
+            java.time.Clock.systemUTC(), CandidateTransactions::matchesImage);
     private Services services;
     private ProjectTxSupport transactions;
     private LocalGeneration active;
@@ -75,7 +76,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     /** Manual Core recovery keeps this session and all its preview identities. */
     synchronized boolean pauseIfIdle() {
-        if (paused || running != 0 || active != null && active.hasPendingResponse()) return false;
+        // Keep any unconfirmed response in memory through refresh. Closing still requires handoff.
+        if (paused || running != 0) return false;
         paused = true;
         return true;
     }
@@ -143,11 +145,25 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     synchronized Result<Recovery> planRecovery(Session session, WriteCoordinator writes) {
         var local = active;
         if (!paused || local == null || !local.session().equals(session)) return fail(Code.SESSION_INVALID);
+        if (!local.confirmStoredResponse()) return fail(Code.RESOURCE_BUSY);
         var row = repository.interruptedDelivery(session);
         if (row == null) return ok(Recovery.NONE);
         if (!repository.hasSuccessfulResponseEvidence(session, row.taskId(), row.attemptNo())) {
             return fail(Code.PENDING);
         }
+        if (row.retainOperationId() == null) {
+            if (!CandidateTransactions.canRestartPreparation(writes, session, row.candidateId(),
+                    row.taskId(), row.attemptNo(), row.downloadedSha256())) return fail(Code.PENDING);
+            if (row.state() == CandidateRecord.State.PREPARING
+                    && !session.id().value().equals(repository.preparationOwner(session, row))
+                    && !repository.retirePreparationClaim(session, row)) return fail(Code.PENDING);
+            return ok(() -> local.recoverPreparation(row.taskId(), row.attemptNo()).thenCompose(prepared -> {
+                if (prepared.status() != Status.OK) return recoveryResult(session, row, prepared);
+                if (!prepared.value().candidateId().equals(row.candidateId())) return completedFuture(fail(Code.PENDING));
+                return local.retain(row.candidateId()).thenCompose(result -> recoveryResult(session, row, result));
+            }));
+        }
+        if (row.state() != CandidateRecord.State.RETAIN_PENDING) return fail(Code.PENDING);
         var attempt = repository.findAttempt(session, row.taskId(), row.attemptNo());
         if (attempt.deliveryState() != AttemptRecord.DeliveryState.READY || row.access() != Access.AVAILABLE
                 || row.preparationId() == null || row.resourceId() == null
@@ -178,8 +194,12 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         return transactions.read(session, () -> {
             var candidate = repository.findCandidate(session, row.candidateId());
             var attempt = repository.findAttempt(session, row.taskId(), row.attemptNo());
-            return candidate.state() == CandidateRecord.State.RETAIN_FAILED
-                    && attempt.phase() == AttemptRecord.Phase.CLOSED ? ok(Unit.DONE) : fail(Code.PENDING);
+            if (attempt.phase() != AttemptRecord.Phase.CLOSED) return fail(Code.PENDING);
+            return switch (candidate.state()) {
+                case RETAIN_FAILED -> ok(Unit.DONE);
+                case UNREADABLE -> fail(Code.RESOURCE_UNREADABLE);
+                default -> fail(Code.PENDING);
+            };
         });
     }
 
