@@ -2,7 +2,15 @@
 
 2026-12-28 · 张赵翔（角色 B） · 分支 `feature/B-S3-01` · 基线 `feature/B-S2-01@3d70bca`
 
-## 本轮实现
+## PR #20 组长集成复验 · 2026-12-30
+
+[真实联合验收](b20-integration.md)已补齐 B20-03。服务装配见 `555a831`，联测及修复见 `ad26cb8`。正式应用通过 GenerationModule 注入真实参与端、受限项目事务、原回执查询、请求摘要核验及准备服务。下文保留 B 作者的原始基线和单模块证据。
+
+- B20-01 在联合事务复验 DELIVERING/READY 和当前成功调用证据，attach 写三行，Core 随后写占用和回执。新登记成功后只读验证。V2 缺失联合写入时禁止补写成功。
+- B20-02 工作台展示原号结果前核对候选、任务、资源和登记号。未决及查空继续保护。核实错误准备的失败回执也不能收尾当前候选。交付确认失败可单独重试。
+- B20-04 核实原键、请求和诊断后才收尾。已登记失败可再核对准备释放，保留远端成功和原件。V2 追加准备所属会话，旧准备不复用。
+
+## B 作者原始实现
 
 - `CandidateViewAssembler`：只读 B 的任务、尝试和 `gen_task_input` 快照，生成冻结的
   `CandidateView(GenerationSource, ResourceId, revision)`；不读取当前资产版本，不写正式稿。
@@ -16,11 +24,11 @@
   任一步失败随外层事务回滚。它不另开事务、不等待未来、不直接写 Core；异常统一转成失败结果。
 - `CandidateWorkflow`：
   - `retain` 先把随机 `OperationId` 持久化为 `retain_operation_id`，再调用
-    `CandidateService.retain(new Write(...), Incoming)`；同候选用同一操作号重试。
-  - 正常新登记时，联合事务内的 `attach` 已写入候选和任务成功结果，`finishRetain` 只做幂等核对
+    `CandidateService.retain(new Write(...), Incoming)`；正式装配对已分配操作号的候选优先核对原键。
+  - 正常新登记时，联合事务内的 `attach` 已写入候选和任务成功结果，后续 `verifyCommitted` 只做幂等核对
     与视图装配，不再以独立事务补救成功状态。
   - `UNKNOWN` 保留原操作号和 `RETAIN_PENDING`；Core 回执与原操作不匹配时不强行成功。
-    `OK` 后本地状态写入失败返回本地待核对，不丢原操作号。
+    `OK` 后本地读取失败返回待核对，保留原操作号。
   - `reconcileRetained` 提供给 app 的对账入口：通过冻结的 `AssetCommandService.receipt`
     按原 `OpKey` 查询，查到成功回执则幂等落实到 B，仍为 `PENDING/UNKNOWN` 时保留原操作号；
     确定失败则走失败收尾。查询失败或查空不会换号重提。
@@ -30,7 +38,7 @@
     来源、历史与任务成功记录，不调用 Core，不改正式稿。
   - `lock`、`link` 和 `markCleaned` 在 B-S3-02/B-S3-03 接入前明确失败，避免误采用或误清理。
 
-## 本地测试证据
+## B 原分支测试证据（19892ff）
 
 `generation/src/test/java/org/panelweft/generation/candidate/CandidateWorkflowTest.java` 新增 8 项：
 
@@ -54,15 +62,12 @@ SQLite B 表、真实 B 仓储和记录型 `CandidateService`/`AssetCommandServi
 供应商发起请求。替身按“Core 返回非 OK 则回滚 `attach` 写入”的方式模拟联合事务，不代表真实
 app/Core 联合测试已经通过。
 
-## 尚未完成
+## 原分支交接时的缺口及当前状态
 
-- 本分支已合并 B-S2-01 评审修复，但真实 app/Core 联合装配（B20-03）仍需组长在 app 侧用真实
-  `CandidateParticipantImpl`、`CandidateCoordinator` 和故障注入复验 normal/rollback/replay/
-  callback-loss/restart 路径；需要传入 `AssetCommandService`（回执对账）和
-  `ResourceService`（失败后释放准备占用）。本文件的测试不声称 T05/T10 的真实 Core 部分已通过。
+- B20-03 已完成。从保存的分镜到可用候选均使用真实服务，仅模型边界使用 MockImageProvider。工作台可交付登记回执。完整生成工作区和真实服务仍由 B 后续接入。
 - B-S3-02 的 `lock`（采纳前双重过期与锁定）和 B-S3-03 的 `link`（正式采用关联）尚未接入，
   当前会对采用明确拒绝。
-- 没有候选浏览/放大预览页面、没有 app `GenerationModule` 装配，也未实现 `GenerationPort`。
+- 没有候选浏览或放大预览页。已接入 GenerationPort 的本地状态、登记核对及会话交接，远端未决恢复仍待接入。
 - 没有主动清理入口；`markCleaned` 返回失败，候选和原件不删除。
 - B 的任务输入表未保留 `sourceNovel/chapterIndex`；如需在候选来源中保存小说章节归因，
   需要后续 B 迁移和与 Core 的确认。

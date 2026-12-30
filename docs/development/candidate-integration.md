@@ -1,10 +1,10 @@
 # INT-S3-02 · 候选登记、采纳及原件保护
 
-依据[冻结契约 §6](../design/public-interface-contract-v1.0.md#6-生成与联合操作)、[组长详细设计 §4](../detailed-design/core/detailed-design.md)和[首版任务书](development-acceptance-plan.md#int-s3-02)，覆盖 C11、C12、B07、B08、B13 与 PI-25～27。组长侧已实现，B 的真实候选参与端及用户审核界面待接入。INT-S3-05 保持待验。
+依据[冻结契约 §6](../design/public-interface-contract-v1.0.md#6-生成与联合操作)、[组长详细设计 §4](../detailed-design/core/detailed-design.md)和[首版任务书](development-acceptance-plan.md#int-s3-02)，覆盖 C11、C12、B07、B08、B13 与 PI-25～27。[PR #20 真实联合验收](b20-integration.md)已覆盖登记、回滚、重放、重启和交付。B 的采纳参与方法与用户审核界面仍待接入。INT-S3-05 保持待验。
 
 ## 责任与接入顺序
 
-核对了 B 的 [5abedf7](https://github.com/kele-buding/PanelWeft/tree/5abedf74d72a9dd7f86219f1e66ff804434fc1ef/generation)。该提交以 f479f70 为共同祖先。B 已有六张 gen_* 表及 GenerationRepository，能按候选号或任务、尝试、序号读取预登记行。ContextDraftService 可以预览精确分镜及选中文字，TaskCoordinator 配合 SendIntentCoordinator 先登记意图和 EXPECTED 候选，再经 ImageProviderAdapter 派发。MockImageProvider 的图片只返回到内存。查到 EXPECTED 时还没有可读的正式候选。
+以下保留初次组合测试基线。当时核对了 B 的 [5abedf7](https://github.com/kele-buding/PanelWeft/tree/5abedf74d72a9dd7f86219f1e66ff804434fc1ef/generation)。该提交以 f479f70 为共同祖先。B 已有六张 gen_* 表及 GenerationRepository，能按候选号或任务、尝试、序号读取预登记行。ContextDraftService 可以预览精确分镜及选中文字，TaskCoordinator 配合 SendIntentCoordinator 先登记意图和 EXPECTED 候选，再经 ImageProviderAdapter 派发。MockImageProvider 的图片只返回到内存。查到 EXPECTED 时还没有可读的正式候选。
 
 | 环节 | 本轮交付 | B 还需实现或核对 |
 | --- | --- | --- |
@@ -14,9 +14,9 @@
 | 未决与重开 | pending 持久定位任务、候选、资源与原操作，receipt 查询原结论 | 按持久化调用依据实现 status、reconcile、quiesce、resume，确认未知结果不能自动重发。核实后再向 UI 交付并 acknowledge |
 | 清理 | 首版 CLEAN 只核对历史原键，新请求 FAILED / STATE_CONFLICT，无占用变化 | “不采用”仅登记审核事实。无需接入 markCleaned，禁止主动删除、隔离、再取回 |
 
-B 不依赖 app 或 core。组长在 app 写一个 GenerationModule 实现。migrations() 返回 GenerationSchema.migrations()，participant() 先按仓储构造参与端，connect(services) 通过 new ProjectTxSupport(services.transactions()) 接入当前项目事务并取得候选服务。生产装配无测试替身，缺参与端时仍能查历史原键，拒绝新登记和采纳。普通页面不会收到仓储或事务执行器。
+B 不依赖 app 或 core。组长已在 app 通过 [ProjectGeneration](../../app/src/main/java/org/panelweft/app/ProjectGeneration.java) 实现 GenerationModule。migrations() 返回 GenerationSchema.migrations()，participant() 先按仓储构造参与端，connect(services) 通过 new ProjectTxSupport(services.transactions()) 接入当前项目事务并取得候选服务。生产装配无测试替身，缺参与端时仍能查历史原键，拒绝新登记和采纳。普通页面不会收到仓储或事务执行器。
 
-[可执行的离线接入示例](combination/BCompatibilityTest.java)演示了从 B 已有任务入口接到 Core 的路径。实际接线时用 B 业务服务代替样例中的设置、生命周期和候选替身。下列调用在上一步明确成功后才进行，每阶段使用独立的操作号。
+[可执行的离线接入示例](combination/BCompatibilityTest.java)演示了从 B 已有任务入口接到 Core 的路径。PR #20 正式接线及验证见 [b20-integration](b20-integration.md)。下例的采用段仍属后续交接。下列调用在上一步明确成功后才进行，每阶段使用独立的操作号。
 
 ```java
 Incoming item = new Incoming(source.task(), source.attempt(), 1, source.candidate(),
