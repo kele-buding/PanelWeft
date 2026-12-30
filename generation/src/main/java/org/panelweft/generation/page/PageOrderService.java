@@ -1,6 +1,7 @@
 package org.panelweft.generation.page;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -12,12 +13,14 @@ import java.util.concurrent.CompletionStage;
 
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetId;
+import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
 import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
+import org.panelweft.api.Kind;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.Order;
@@ -30,6 +33,7 @@ import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
+import org.panelweft.api.Window;
 import org.panelweft.api.Write;
 
 /**
@@ -94,6 +98,76 @@ public final class PageOrderService {
                     return PageResults.ok(new PageOrderEditing(session, order.revision(),
                             order.members(), order.members(), coordinator, order.revision(),
                             draft.head().sequence()));
+                });
+    }
+
+    /**
+     * Read-only discovery for reopening the page-order editor without remembering a DraftId in the
+     * view. Drafts stay Core-owned; only the newest readable PageOrder draft is returned.
+     */
+    public CompletionStage<Result<Optional<DraftHead>>> latestPageOrderDraft(Session session) {
+        Objects.requireNonNull(session, "session");
+        Window window = new Window(new Query(session, UUID.randomUUID()), 0, 100, null);
+        CompletionStage<Result<Batch<DraftHead>>> listed;
+        try {
+            listed = drafts.list(window, null);
+            if (listed == null) {
+                listed = CompletableFuture.completedFuture(PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序草稿列表没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            listed = CompletableFuture.completedFuture(PageResults.failed(
+                    Code.PERSISTENCE_ERROR, "页序草稿列表读取失败"));
+        }
+        return listed.exceptionally(failure -> PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序草稿列表读取失败"))
+                .thenCompose(result -> {
+                    if (result.status() != Status.OK) {
+                        return completed(PageResults.<Optional<DraftHead>>copyFailure(result));
+                    }
+                    Batch<DraftHead> batch = result.value();
+                    if (batch == null || batch.items() == null) {
+                        return completed(PageResults.failed(Code.PERSISTENCE_ERROR,
+                                "页序草稿列表结果无效"));
+                    }
+                    List<DraftHead> heads = new ArrayList<>(batch.items());
+                    heads.sort(Comparator.comparing(DraftHead::savedAt).reversed());
+                    return newestPageOrderDraft(session, heads, 0);
+                });
+    }
+
+    private CompletionStage<Result<Optional<DraftHead>>> newestPageOrderDraft(
+            Session session, List<DraftHead> heads, int index) {
+        if (index >= heads.size()) {
+            return completed(PageResults.ok(Optional.empty()));
+        }
+        DraftHead head = heads.get(index);
+        if (head == null || head.kind() != Kind.PAGE) {
+            return newestPageOrderDraft(session, heads, index + 1);
+        }
+        CompletionStage<Result<Optional<Draft>>> read;
+        try {
+            read = drafts.read(new Query(session, UUID.randomUUID()), head.id());
+            if (read == null) {
+                read = CompletableFuture.completedFuture(PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序草稿读取没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            read = CompletableFuture.completedFuture(PageResults.failed(
+                    Code.PERSISTENCE_ERROR, "页序草稿读取失败"));
+        }
+        return read.exceptionally(failure -> PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序草稿读取失败"))
+                .thenCompose(result -> {
+                    if (result.status() != Status.OK) {
+                        return completed(PageResults.<Optional<DraftHead>>copyFailure(result));
+                    }
+                    Optional<Draft> found = result.value();
+                    if (found != null && found.isPresent()
+                            && found.get().edit() instanceof PageOrder) {
+                        return completed(PageResults.ok(Optional.of(head)));
+                    }
+                    return newestPageOrderDraft(session, heads, index + 1);
                 });
     }
 

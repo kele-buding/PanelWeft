@@ -28,6 +28,9 @@
   - `open(session)`：读 PAGES `Order`，新建稳定 DraftId 的 coordinator，local=members；
   - `restore(session, draftId)`：`DraftService.read` 读回整序草稿，用原 DraftId 和
     DraftHead.sequence 重建 coordinator，local=草稿成员并视为 staged；
+  - `latestPageOrderDraft(session)`：通过 `DraftService.list(Window,null)` 后逐条
+    `read`，只读查找最近可读的 `PageOrder` 草稿（按 savedAt 倒序），返回其 DraftHead
+    供重开 UI 找到同一 DraftId；空列表返回 `OK(Optional.empty())`，不写任何状态；
   - `move(editing, from, to)`、`reorder(editing, local)`：完整置换校验后 `beginEdit` +
     暂存 PageOrder，成功时返回 staged=`stagedRevision=revision, stagedSequence=mark.sequence`；
   - `submit(editing, operationId)`：未 staged/序号不匹配/已放弃不调用 Core；
@@ -43,7 +46,7 @@
 
 ## 本地测试证据
 
-`PageOrderServiceTest` 10 项（fake StructureService/DraftService）：
+`PageOrderServiceTest` 11 项（fake StructureService/DraftService）：
 
 - open 读 revision=5 的 [A,B,C]；`move(0,2)` 暂存完整 `PageOrder(5,[B,C,A])`
   seq1；submit 的 `Write.submitted` 恰好该 DraftId/seq1，Receipt.structureRevision=6，
@@ -66,8 +69,10 @@
   再次提交可完成并收到 structureRevision=6，证实原 staged mark 未丢；
 - 成功提交后的 editing staged=false；不重新暂存立即再交返回 STATE_CONFLICT，零新 write；
   move 后得到 seq2 的新暂存稿，再提交成功 revision=7。
+- `latestPageOrderDraft` 空列表返回 Optional.empty；已暂存 PageOrder 后返回同
+  DraftId/sequence1 的 DraftHead（供重开找回，之后用 restore 继续）。
 
-结果：`generation` **130 项**、根工程 clean verify **667 项**通过，失败/错误/跳过均为 0。
+结果：`generation` **131 项**、根工程 clean verify **668 项**通过，失败/错误/跳过均为 0。
 本测试只用 fake 端口，不是与真实 Core `StructureService.reorderPages` 的联验；也未跑
 UI 编号列表/翻页预览的实窗测试。
 

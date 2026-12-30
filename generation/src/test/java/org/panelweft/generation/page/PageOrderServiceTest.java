@@ -16,6 +16,7 @@ import java.util.concurrent.CompletionStage;
 import org.junit.jupiter.api.Test;
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetId;
+import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
 import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
@@ -39,6 +40,7 @@ import org.panelweft.api.SessionId;
 import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
 import org.panelweft.api.Write;
+import org.panelweft.api.Window;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -330,6 +332,23 @@ class PageOrderServiceTest {
         assertEquals(2, f.structure.writes.size());
     }
 
+    @Test
+    void latestDraftFindsThePageOrderByIdAndReturnsEmptyWhenNoDraftExists() {
+        Fixture f = new Fixture();
+        Result<Optional<DraftHead>> none = await(f.service.latestPageOrderDraft(SESSION));
+        assertEquals(Status.OK, none.status());
+        assertTrue(none.value().isEmpty());
+
+        PageOrderEditing editing = await(f.service.move(
+                await(f.service.open(SESSION)).value(), 0, 1)).value();
+        Result<Optional<DraftHead>> latest = await(f.service.latestPageOrderDraft(SESSION));
+
+        assertEquals(Status.OK, latest.status());
+        assertTrue(latest.value().isPresent());
+        assertEquals(editing.draftId(), latest.value().get().id());
+        assertEquals(1, latest.value().get().sequence());
+    }
+
     private static Receipt receipt(OperationId operation, long structureRevision) {
         return new Receipt(new OpKey(SESSION.project(), Action.ORDER_PAGES, operation), NOW,
                 List.of(), structureRevision, List.of(), 0, true, UUID.randomUUID());
@@ -413,6 +432,13 @@ class PageOrderServiceTest {
                         DraftId id = (DraftId) args[1];
                         return CompletableFuture.completedFuture(PageResults.ok(
                                 Optional.ofNullable(saved.get(id))));
+                    }
+                    if (method.getName().equals("list")) {
+                        Window window = (Window) args[0];
+                        List<DraftHead> heads = saved.values().stream()
+                                .map(Draft::head).toList();
+                        return CompletableFuture.completedFuture(PageResults.ok(
+                                new Batch<>(window.query(), heads, null, 0L)));
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });
