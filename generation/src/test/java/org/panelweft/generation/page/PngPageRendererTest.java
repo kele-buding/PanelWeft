@@ -17,6 +17,9 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.metadata.IIOMetadataNode;
+import javax.imageio.stream.ImageInputStream;
 
 import org.junit.jupiter.api.Test;
 import org.panelweft.api.Access;
@@ -158,6 +161,38 @@ class PngPageRendererTest {
         assertEquals(9, found.value().number());
         assertEquals(Status.FAILED, missing.status());
         assertEquals(Code.INVALID_ARGUMENT, missing.problem().code());
+    }
+
+    @Test
+    void pngContainsTheProfileDpiAsPhysMetadata() throws Exception {
+        ResourceStub resources = new ResourceStub();
+        ResourceId resource = new ResourceId(UUID.randomUUID());
+        resources.add(resource, png(8, 8, Color.RED), 8, 8, Access.AVAILABLE);
+        ExportPage page = new ExportPage(1, ref(), PageLayoutModel.single(ref()),
+                List.of(resource), List.of());
+        ExportSnapshot snapshot = new ExportSnapshot(UUID.randomUUID(), SESSION, 1L,
+                List.of(page), false);
+        var rendered = await(new PngPageRenderer(resources).render(SESSION, snapshot, page,
+                PROFILE)).value();
+        ImageInputStream input = ImageIO.createImageInputStream(
+                new ByteArrayInputStream(rendered.bytes()));
+        assertNotNull(input);
+        ImageReader reader = ImageIO.getImageReaders(input).next();
+        try {
+            reader.setInput(input);
+            var root = (IIOMetadataNode) reader.getImageMetadata(0)
+                    .getAsTree("javax_imageio_png_1.0");
+            var physical = (IIOMetadataNode) root.getElementsByTagName("pHYs").item(0);
+            assertNotNull(physical);
+            assertEquals(String.valueOf(Math.round(PROFILE.dpi() / 0.0254)),
+                    physical.getAttribute("pixelsPerUnitXAxis"));
+            assertEquals(String.valueOf(Math.round(PROFILE.dpi() / 0.0254)),
+                    physical.getAttribute("pixelsPerUnitYAxis"));
+            assertEquals("meter", physical.getAttribute("unitSpecifier"));
+        } finally {
+            reader.dispose();
+            input.close();
+        }
     }
 
     private static int centerX(PngPageRenderer.RenderedPng rendered, int slot) {

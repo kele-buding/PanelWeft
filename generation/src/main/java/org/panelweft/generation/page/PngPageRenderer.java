@@ -13,7 +13,14 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageTypeSpecifier;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.metadata.IIOMetadata;
+import javax.imageio.metadata.IIOMetadataNode;
+import javax.imageio.stream.ImageOutputStream;
 
 import org.panelweft.api.Access;
 import org.panelweft.api.Code;
@@ -149,16 +156,13 @@ public final class PngPageRenderer {
                                                          Map<Position, BufferedImage> images) {
         try {
             BufferedImage canvas = PageRenderer.render(profile, page.layout(), page.number(), images);
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            if (!ImageIO.write(canvas, "png", output)) {
-                return completed(PageResults.failed(Code.PERSISTENCE_ERROR, "没有可用 PNG 编码器"));
-            }
+            byte[] png = encodePng(canvas, profile.dpi());
             PagePreviewGeometry.ImageSize sizes = new PagePreviewGeometry.ImageSize(
                     canvas.getWidth(), canvas.getHeight());
             PagePreviewGeometry.PagePreview geometry = PagePreviewGeometry.calculate(profile,
                     page.layout(), imageSizes(images));
             return completed(PageResults.ok(new RenderedPng(page.number(), sizes.width(),
-                    sizes.height(), geometry, output.toByteArray())));
+                    sizes.height(), geometry, png)));
         } catch (IOException | RuntimeException failure) {
             return completed(PageResults.failed(Code.PERSISTENCE_ERROR, "PNG 页面渲染失败"));
         }
@@ -171,6 +175,35 @@ public final class PngPageRenderer {
         images.forEach((position, image) -> sizes.put(position,
                 new PagePreviewGeometry.ImageSize(image.getWidth(), image.getHeight())));
         return sizes;
+    }
+
+    private static byte[] encodePng(BufferedImage canvas, int dpi) throws IOException {
+        var writers = ImageIO.getImageWritersByFormatName("png");
+        if (!writers.hasNext()) throw new IOException("no PNG writer");
+        ImageWriter writer = writers.next();
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream();
+             ImageOutputStream imageOutput = ImageIO.createImageOutputStream(output)) {
+            if (imageOutput == null) throw new IOException("no PNG output");
+            ImageWriteParam parameters = writer.getDefaultWriteParam();
+            IIOMetadata metadata = writer.getDefaultImageMetadata(
+                    new ImageTypeSpecifier(canvas), parameters);
+            var root = (IIOMetadataNode) metadata.getAsTree("javax_imageio_png_1.0");
+            var physical = (IIOMetadataNode) root.getElementsByTagName("pHYs").item(0);
+            if (physical == null) {
+                physical = new IIOMetadataNode("pHYs");
+                root.appendChild(physical);
+            }
+            int pixelsPerMeter = (int) Math.round(dpi / 0.0254);
+            physical.setAttribute("pixelsPerUnitXAxis", Integer.toString(pixelsPerMeter));
+            physical.setAttribute("pixelsPerUnitYAxis", Integer.toString(pixelsPerMeter));
+            physical.setAttribute("unitSpecifier", "meter");
+            metadata.mergeTree("javax_imageio_png_1.0", root);
+            writer.setOutput(imageOutput);
+            writer.write(null, new IIOImage(canvas, null, metadata), parameters);
+            return output.toByteArray();
+        } finally {
+            writer.dispose();
+        }
     }
 
     private static Result<BufferedImage> decode(ImageHandle handle, ExportPage page,

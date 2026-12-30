@@ -45,7 +45,7 @@
   可重复输出，换页码→输出不同；
 - 草稿缺下格或 pageNumber=0 拒绝，不补缺槽。
 
-`PngPageRendererTest` 4 项：
+`PngPageRendererTest` 5 项：
 
 - 双格从 snapshot 的 originals 以 `ReadUse.EXPORT` + lease acquire（非 PREVIEW），解码
   PNG 回读 300×400，中心像素分别来自上/下格；两个句柄都关闭，渲染器不调用 releaseExport；
@@ -53,6 +53,7 @@
 - 上格成功、下格 missing：返回错误含“下格”，上格句柄已关闭、只创建 1 个句柄；传出不在
   snapshot 的页面时返回 `INVALID_ARGUMENT` 且不 acquire；
 - 按 page.number 查 9 成功，查 1 失败；确认页码不取列表下标。
+- PNG `pHYs` 元数据：150 DPI 写为每米 5906 像素、unitSpecifier=meter，回读可验证。
 
 渲染增量验证时：`generation` **109 项**、根工程 clean verify **646 项**通过，失败/错误/跳过
 均为 0。测试使用 `ResourceService`/`ImageHandle` 替身和小型合成 PNG，不是真实 Core 导出联验。
@@ -82,12 +83,15 @@
   - 第二页 publish 失败时停止：此前 PUBLISHED、当前 FAILED/UNKNOWN、后面 NOT_PUBLISHED
     逐文件列出；明确 FAILED 的当前页和后面页调用 abandon，已发布文件不撤销，lease 在
     所有出口 finally 释放；UNKNOWN/PENDING 不废弃原 seen 临时，留待原份核对；
+  - 协作取消：带 `BooleanSupplier` 的 publish 重载只在整页渲染前/每次 publish 前检查，
+    不打断进行中的 publish；取消后前面已发布文件保留、当前及之后 NOT_PUBLISHED 并 abandon，
+    返回 CANCELLED 并释放 lease；
   - `cancel`：授权尚未返回时对所有 target 调用 abandon 并释放 lease。
   - 导出目录/文件名仅是 B 内部建议规则；最终授权仍由 `PlatformService.inspectOutput` 判断。
 
 ### 本轮测试
 
-`ExportServiceTest` 8 项：
+`ExportServiceTest` 10 项：
 
 - inspectDefault + publish：两张 300×400 PNG 发布到建议路径，逐文件 PUBLISHED，
   leaseReleased=true，逐页临时文件已被平台发布移走，release 恰好一次；
@@ -101,9 +105,12 @@
 - 第 2 页 publish UNKNOWN：第 1 页 PUBLISHED、第 2 页 UNKNOWN、临时保留待核对，
   lease 释放；
 - cancel：所有临时删除并释放 lease；
-- inspect 第 2 页被拒：第 1 页已得 grant 被 abandon、无残留 grant、lease 释放。
+- inspect 第 2 页被拒：第 1 页已得 grant 被 abandon、无残留 grant、lease 释放；
+- 起始前已取消：全部 NOT_PUBLISHED、零 publish 调用、所有临时 abandon、lease 释放；
+- 第 1 页 publish 成功后取消：第 1 页 PUBLISHED 保留，第 2/3 页 NOT_PUBLISHED，
+  后续未 publish、临时清理、lease 释放。
 
-`ExportServiceTest` 8 项通过后：`generation` **117 项**，根工程 clean verify **654 项**通过，
+上述增量全部合入后：`generation` **120 项**，根工程 clean verify **657 项**通过，
 失败/错误/跳过均为 0。测试使用 `PlatformService`/`ResourceService` 替身与临时目录，不替代
 app 的 `OutputPlatform` 真件验证。
 
@@ -111,8 +118,8 @@ app 的 `OutputPlatform` 真件验证。
 
 - 没有把 `PageRenderer` 接入 PageTab 预览：现有预览仍用 JavaFX ImageView + 同一
   PagePreviewGeometry；字号/字体/背景/页码函数尚未真正同一实现。
-- 没有写 PNG `pHYs`/DPI 元数据，`PageRenderProfile.dpi` 仍未消费。
-- 没有 TaskManager/取消令牌/导出标签页与逐步进度；`ExportService` 的 cancel 仅提供内部入口。
+- 没有 TaskManager/导出标签页与逐步进度；`ExportService` 已提供布尔取消检查与整单 cancel，
+  但还没有与 UI 按钮/TaskManager 的取消令牌对接。
 - 没有针对 UNKNOWN publish 的“按原 OutputTarget 重新核对/重试”编排；当前保留临时与 grant，
   需上层按平台凭据处理，不能换新号绕过。
 - 未与真实 Core `freezeExport`、真实 `ResourceService.acquire(EXPORT)` 及 app

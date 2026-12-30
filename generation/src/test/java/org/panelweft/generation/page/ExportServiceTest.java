@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.imageio.ImageIO;
 
@@ -202,6 +203,51 @@ class ExportServiceTest {
     }
 
     @Test
+    void cancelledBeforePublishAbandonsAllTemporariesWithoutCallingPublish() throws Exception {
+        Fixture f = fixture(2);
+        ExportPlan plan = await(f.service.inspectDefault(SESSION, f.confirmation, PROFILE)).value();
+
+        ExportBatch batch = await(f.service.publish(SESSION, plan, java.util.Set.of(), () -> true));
+
+        assertFalse(batch.allPublished());
+        assertEquals(Code.CANCELLED, batch.failure().code());
+        assertEquals(List.of(ExportBatch.FileState.NOT_PUBLISHED,
+                        ExportBatch.FileState.NOT_PUBLISHED),
+                batch.files().stream().map(ExportBatch.FileOutcome::state).toList());
+        assertTrue(f.platform.attempted.isEmpty());
+        assertEquals(2, f.platform.abandoned.size());
+        assertTrue(plan.targets().stream().noneMatch(target ->
+                Files.exists(target.seen().temporary())));
+        assertTrue(batch.leaseReleased());
+        assertEquals(List.of(f.snapshot.lease()), f.resources.releasedLeases);
+    }
+
+    @Test
+    void cancelAfterFirstPublishKeepsThatFileAndAbandonsOnlyRemainingTemporaries()
+            throws Exception {
+        Fixture f = fixture(3);
+        ExportPlan plan = await(f.service.inspectDefault(SESSION, f.confirmation, PROFILE)).value();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        f.platform.afterPublishSuccess = () -> cancelled.set(true);
+
+        ExportBatch batch = await(f.service.publish(SESSION, plan, java.util.Set.of(),
+                cancelled::get));
+
+        assertFalse(batch.allPublished());
+        assertEquals(Code.CANCELLED, batch.failure().code());
+        assertEquals(List.of(ExportBatch.FileState.PUBLISHED, ExportBatch.FileState.NOT_PUBLISHED,
+                        ExportBatch.FileState.NOT_PUBLISHED),
+                batch.files().stream().map(ExportBatch.FileOutcome::state).toList());
+        assertEquals(1, f.platform.attempted.size());
+        assertTrue(Files.exists(plan.targets().get(0).path()));
+        assertFalse(Files.exists(plan.targets().get(1).path()));
+        assertFalse(Files.exists(plan.targets().get(2).path()));
+        assertEquals(2, f.platform.abandoned.size());
+        assertTrue(batch.leaseReleased());
+        assertEquals(List.of(f.snapshot.lease()), f.resources.releasedLeases);
+    }
+
+    @Test
     void cancelAbandonsEveryTemporaryAndReleasesTheLease() throws Exception {
         Fixture f = fixture(2);
         ExportPlan plan = await(f.service.inspectDefault(SESSION, f.confirmation, PROFILE)).value();
@@ -352,6 +398,7 @@ class ExportServiceTest {
         final List<Path> attempted = new ArrayList<>();
         final List<Path> abandoned = new ArrayList<>();
         final List<Boolean> publishOverwriteFlags = new ArrayList<>();
+        Runnable afterPublishSuccess = () -> {};
         int inspectCalls;
         int failInspectAt = -1;
 
@@ -405,6 +452,7 @@ class ExportServiceTest {
                     Files.move(temporary, seen.path());
                 }
                 grants.remove(seen.stamp());
+                afterPublishSuccess.run();
                 return CompletableFuture.completedFuture(PageResults.ok(Unit.DONE));
             } catch (IOException failure) {
                 return CompletableFuture.completedFuture(PageResults.failed(

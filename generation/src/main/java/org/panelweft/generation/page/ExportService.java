@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 
 import javax.imageio.ImageIO;
 
@@ -170,27 +171,47 @@ public final class ExportService {
      */
     public CompletionStage<ExportBatch> publish(Session session, ExportPlan plan,
                                                  Set<UUID> overwriteConfirmedStamps) {
+        return publish(session, plan, overwriteConfirmedStamps, () -> false);
+    }
+
+    /**
+     * Cooperative cancellation is checked only between whole publish calls, never during a
+     * publish already in flight. Published files stay; not-attempted files are abandoned.
+     */
+    public CompletionStage<ExportBatch> publish(Session session, ExportPlan plan,
+                                                 Set<UUID> overwriteConfirmedStamps,
+                                                 BooleanSupplier cancelled) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(plan, "plan");
         if (!session.equals(plan.session())) {
             return completed(batch(plan, -1, problem(Code.SESSION_INVALID,
                     "导出计划不属于当前会话"), false));
         }
+        Objects.requireNonNull(cancelled, "cancelled");
         Set<UUID> confirmed = overwriteConfirmedStamps == null
                 ? Set.of() : Set.copyOf(overwriteConfirmedStamps);
+        if (cancelled.getAsBoolean()) {
+            return abortBeforePublish(session, plan, -1,
+                    problem(Code.CANCELLED, "导出已取消，未开始发布"));
+        }
         for (ExportPlan.Target target : plan.targets()) {
             if (target.seen().exists() && !confirmed.contains(target.seen().stamp())) {
                 return abortBeforePublish(session, plan, -1, problem(Code.FORBIDDEN,
                         "目标已存在且未确认覆盖，整批未写入"));
             }
         }
-        return renderNext(session, plan, 0);
+        return renderNext(session, plan, 0, cancelled);
     }
 
-    private CompletionStage<ExportBatch> renderNext(Session session, ExportPlan plan, int index) {
+    private CompletionStage<ExportBatch> renderNext(Session session, ExportPlan plan, int index,
+                                                     BooleanSupplier cancelled) {
         List<ExportPlan.Target> targets = plan.targets();
+        if (cancelled.getAsBoolean()) {
+            return abortBeforePublish(session, plan, -1,
+                    problem(Code.CANCELLED, "导出已取消，未开始发布"));
+        }
         if (index == targets.size()) {
-            return publishNext(session, plan, 0, new ArrayList<>());
+            return publishNext(session, plan, 0, new ArrayList<>(), cancelled);
         }
         ExportPlan.Target target = targets.get(index);
         CompletionStage<Result<PngPageRenderer.RenderedPng>> rendered;
@@ -215,7 +236,7 @@ public final class ExportService {
                                 Code.PERSISTENCE_ERROR, "第" + target.page().number()
                                         + "页临时 PNG 写入或回读失败"));
                     }
-                    return renderNext(session, plan, index + 1);
+                    return renderNext(session, plan, index + 1, cancelled);
                 });
     }
 
@@ -235,13 +256,17 @@ public final class ExportService {
     }
 
     private CompletionStage<ExportBatch> publishNext(Session session, ExportPlan plan, int index,
-                                                      List<ExportBatch.FileOutcome> published) {
+                                                      List<ExportBatch.FileOutcome> published,
+                                                      BooleanSupplier cancelled) {
         List<ExportPlan.Target> targets = plan.targets();
         if (index == targets.size()) {
             return releaseLease(session, plan.confirmation().snapshot().lease())
                     .thenApply(released -> new ExportBatch(published,
                             released.status() == Status.OK ? null : released.problem(),
                             released.status() == Status.OK));
+        }
+        if (cancelled.getAsBoolean()) {
+            return cancelRemaining(session, plan, index, published);
         }
         ExportPlan.Target target = targets.get(index);
         CompletionStage<Result<Unit>> publishing;
@@ -263,7 +288,7 @@ public final class ExportService {
                         List<ExportBatch.FileOutcome> next = new ArrayList<>(published);
                         next.add(new ExportBatch.FileOutcome(target.page().number(),
                                 target.path(), ExportBatch.FileState.PUBLISHED, null));
-                        return publishNext(session, plan, index + 1, next);
+                        return publishNext(session, plan, index + 1, next, cancelled);
                     }
                     List<ExportBatch.FileOutcome> outcomes = new ArrayList<>(published);
                     ExportBatch.FileState failedState = result.status() == Status.FAILED
@@ -286,6 +311,25 @@ public final class ExportService {
                             .thenApply(released -> new ExportBatch(outcomes, result.problem(),
                                     released.status() == Status.OK));
                 });
+    }
+
+    private CompletionStage<ExportBatch> cancelRemaining(Session session, ExportPlan plan,
+                                                          int index,
+                                                          List<ExportBatch.FileOutcome> published) {
+        List<ExportBatch.FileOutcome> outcomes = new ArrayList<>(published);
+        List<OutputTarget> toAbandon = new ArrayList<>();
+        Problem cancelled = problem(Code.CANCELLED, "导出已取消，未发布");
+        for (int later = index; later < plan.targets().size(); later++) {
+            ExportPlan.Target target = plan.targets().get(later);
+            outcomes.add(new ExportBatch.FileOutcome(target.page().number(), target.path(),
+                    ExportBatch.FileState.NOT_PUBLISHED, cancelled));
+            toAbandon.add(target.seen());
+        }
+        return abandonAll(session, toAbandon)
+                .thenCompose(ignored -> releaseLease(session,
+                        plan.confirmation().snapshot().lease()))
+                .thenApply(released -> new ExportBatch(outcomes, cancelled,
+                        released.status() == Status.OK));
     }
 
     private CompletionStage<ExportBatch> abortBeforePublish(Session session, ExportPlan plan,
