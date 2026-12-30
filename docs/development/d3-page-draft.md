@@ -1,6 +1,6 @@
 # B-S2-02 版式与页稿保存（后台增量）
 
-2026-12-29 · 张赵翔（角色 B） · 分支 `feature/B-S2-02` · 基线 `feature/B-S2-01`
+2026-12-29～30 · 张赵翔（角色 B） · 分支 `feature/B-S2-02` · 基线 `feature/B-S2-01`
 
 ## 代码框架与工程知识点
 
@@ -88,6 +88,18 @@
 结果：`generation` 71 项、根工程 clean verify 172 项通过，失败/错误/跳过均为 0。
 `PageTab` 已编入 generation 并通过全量编译验证，但没有独立 UI 自动化测试；测试使用
 冻结接口的替身，不代表真实 Core 页面实现已联验。
+
+### 真实窗口冒烟（假端口替身，不等于验收）
+
+用临时 JavaFX 启动器把 `PageTabProvider` 生成的页签放入真实 Stage，使用一个只实现
+`StructureService.order(PAGES)` 的替身服务。结果是：真实窗口显示空白单格页、未选择画格
+占位和“单格等比预览”，状态“页稿已打开”；通过 UIA 把页名改为“测试页”后，状态变为
+“有未保存的正式修改”，暂存草稿/保存页稿按钮从 disabled 变为 enabled。
+
+![B-S2-02 PageTab real-window smoke with fake ports](assets/b2-02-page-tab-smoke.png)
+
+该冒烟只证明真实 JavaFX 窗口的初始加载与页名编辑事件驱动，不验证实际画格选图、预览
+解码、暂存、正式保存、离开确认或真实 Core。临时启动器未提交，窗口已关闭。
 
 ## 尚未完成（B-S2-02 仍未验收）
 
