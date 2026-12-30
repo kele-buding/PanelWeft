@@ -5,10 +5,10 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import javafx.application.Platform;
-import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -20,28 +20,61 @@ import org.panelweft.api.Receipt;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
+import org.panelweft.ui.Icon;
+import org.panelweft.ui.Ui;
 import org.panelweft.ui.LatestRequest;
 import org.panelweft.ui.ReceiptDelivery;
+import org.panelweft.ui.Location;
+import org.panelweft.ui.View;
 
 /** Rebuild the inbox from persisted keys. Never call a business command while recovering. */
 final class PendingPanel extends ScrollPane {
     private final ProjectRuntime runtime;
     private final Predicate<PendingOperation> hasEditor;
+    private final Runnable delivered;
     private final VBox rows = new VBox(4);
     private long generation;
 
-    PendingPanel(ProjectRuntime runtime, Predicate<PendingOperation> hasEditor) {
+    private final Consumer<Location> recover;
+    private final javafx.animation.PauseTransition recheck =
+            new javafx.animation.PauseTransition(javafx.util.Duration.millis(180));
+    private final java.util.Set<PendingOperation> claimed = new java.util.HashSet<>();
+
+    PendingPanel(ProjectRuntime runtime, Predicate<PendingOperation> hasEditor,
+                 Consumer<Location> recover, Runnable delivered) {
+        this.recover = recover;
+        recheck.setOnFinished(e -> {
+            if (claimed.stream().anyMatch(op -> !hasEditor.test(op))) {
+                refresh();
+                delivered.run();
+            }
+        });
         this.runtime = runtime;
         this.hasEditor = hasEditor;
-        setContent(rows);
+        this.delivered = delivered;
+        var heading = Ui.label("待核对操作", "tool-title");
+        heading.setGraphic(Icon.HISTORY.node());
+        var body = new VBox(4, heading, rows);
+        body.setMinWidth(0);
+        body.getStyleClass().add("pending-inbox");
+        setContent(body);
         setFitToWidth(true);
-        setMaxHeight(128);
+        setHbarPolicy(ScrollBarPolicy.NEVER);
+        setMaxHeight(152);
+        setMinHeight(76);
         setVisible(false);
         managedProperty().bind(visibleProperty());
+        rows.setMinWidth(0);
         rows.getStyleClass().add("pending");
     }
 
+    void editorChanged() {
+        if (!claimed.isEmpty()) recheck.playFromStart();
+    }
+
     void clear() {
+        recheck.stop();
+        claimed.clear();
         generation++;
         rows.getChildren().clear();
         setVisible(false);
@@ -55,9 +88,8 @@ final class PendingPanel extends ScrollPane {
         clear();
         long ticket = generation;
         var session = runtime.session();
-        var loading = load(Optional.empty(), ticket, unresolved);
-        if (session.isPresent()) loading = loading.thenCombine(load(session, ticket, unresolved), (a, b) -> null);
-        loading.thenRun(() -> {
+        // Creation receipts belong to the launcher. A project can only deliver its own results.
+        load(session, ticket, unresolved).thenRun(() -> {
             if (valid(session, ticket) && rows.getChildren().isEmpty()) empty.run();
         });
     }
@@ -71,7 +103,10 @@ final class PendingPanel extends ScrollPane {
             if (!valid(scope, ticket)) return null;
             boolean failed = error != null || pending.status() != Status.OK;
             if (failed) {
-                rows.getChildren().add(new Label("未能读取待交付操作，请稍后重新核对。"));
+                var message = Ui.label("无法读取操作记录，请稍后重新核对。", "error");
+                message.setGraphic(Icon.WARNING.node());
+                message.setWrapText(true);
+                rows.getChildren().add(message);
             } else {
                 for (var operation : pending.value()) show(scope, operation, ticket);
             }
@@ -92,18 +127,38 @@ final class PendingPanel extends ScrollPane {
             case SET_ACTIVE -> "调整启停";
             case SWITCH_VERSION -> "切换版本";
             case RESTORE_VERSION -> "恢复版本";
-            default -> key.action().name();
+            case IMPORT_IMAGE -> "导入图片";
+            case SAVE_NOVEL -> "保存原文";
+            case SAVE_SHOTS -> "保存分镜";
+            case ORDER_PAGES -> "调整页序";
+            case REPLACE_SLOTS -> "替换格图";
+            case CORRECT -> "更正引用";
+            case REVIEW -> "处理影响";
+            case RECHECK -> "复查问题";
+            case CREATE_PLAN -> "新建计划";
+            case FEEDBACK -> "反馈执行结果";
+            case RETAIN -> "保留候选";
+            case ADOPT -> "采纳候选";
+            case CLEAN -> "清理候选";
         };
-        label += " · " + key.id().value().toString().substring(0, 8);
-        if (operation.submitted() != null) label += " · 第 " + operation.submitted().sequence() + " 次编辑";
+        label += " · " + java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm")
+                .withZone(java.time.ZoneId.systemDefault()).format(operation.recorded());
         var title = new Label(label);
-        var detail = new Label("正在核对原操作…");
+        title.setMinWidth(0);
+        title.setTooltip(new Tooltip(label + "  /  " + key.id().value()));
+        var detail = Ui.label("正在核对原操作…", "muted");
+        detail.setMinWidth(0);
         detail.setMaxWidth(Double.MAX_VALUE);
+        var description = new Tooltip();
+        description.textProperty().bind(detail.textProperty());
+        detail.setTooltip(description);
         HBox.setHgrow(detail, Priority.ALWAYS);
-        var button = new Button("我已核对");
+        var button = new Button("我已核对", Icon.CHECK.node());
+        button.setMinWidth(Button.USE_PREF_SIZE);
         button.setDisable(true);
-        var row = new HBox(12, title, detail, button);
-        row.setAlignment(Pos.CENTER_LEFT);
+        var row = Ui.row(12, title, detail, button);
+        row.getStyleClass().add("pending-row");
+        row.setMinWidth(0);
         rows.getChildren().add(row);
 
         var delivery = new ReceiptDelivery(scope, key, runtime.projects(), runtime.commands(),
@@ -111,20 +166,44 @@ final class PendingPanel extends ScrollPane {
         delivery.lookup().thenAccept(outcome -> {
             if (!valid(scope, ticket)) return;
             if (outcome.isEmpty()) {
+                detail.getStyleClass().add("warning");
+                detail.setGraphic(Icon.WARNING.node());
                 detail.setText(Feedback.describe(Code.PENDING));
                 return;
             }
             var result = outcome.get();
-            if (hasEditor.test(operation)) {
-                detail.setText("请在对应编辑页核对并应用结果");
+            if (claimedByEditor(operation, detail)) return;
+            var mark = operation.submitted();
+            if (mark == null || scope.isEmpty()
+                    || key.action() != Action.SAVE_ASSET && key.action() != Action.SAVE_NOVEL) {
+                display(result, scope, ticket, detail, button);
                 return;
             }
-            if (result.status() == Status.OK && !result.value().versions().isEmpty()) {
-                showSavedVersion(result.value().versions().getFirst(), scope.orElseThrow(), ticket, detail, button);
-            } else {
-                detail.setText(description(result));
+            // On reopen a newer draft may still need the original receipt's binding. Let the
+            // responsible editor validate and apply it before acknowledging the operation.
+            var session = scope.orElseThrow();
+            var query = new org.panelweft.api.Query(session, java.util.UUID.randomUUID());
+            runtime.drafts().read(query, mark.draft()).whenCompleteAsync((stored, failure) -> {
+                if (!valid(scope, ticket) || claimedByEditor(operation, detail)) return;
+                if (failure != null || stored.status() != Status.OK) {
+                    detail.setText("无法检查草稿，请重新核对。");
+                    return;
+                }
+                var head = stored.value().map(org.panelweft.api.Draft::head).orElse(null);
+                if (head == null || !EditorRoutes.editable(head.kind()) || head.sequence() < mark.sequence()) {
+                    display(result, scope, ticket, detail, button);
+                    return;
+                }
+                detail.setText("尚有对应草稿，请在编辑器中核对结果。");
+                button.setText("打开草稿");
+                button.setOnAction(e -> {
+                    if (valid(scope, ticket)) recover.accept(new Location(View.EDIT, session,
+                            head.base() == null ? null : head.base().asset(), null, null, head.id(),
+                            null, null, null, null, null, null));
+                });
+                claimed.add(operation);
                 button.setDisable(false);
-            }
+            }, Platform::runLater);
         });
         button.setOnAction(event -> {
             if (!valid(scope, ticket) || hasEditor.test(operation)) {
@@ -138,12 +217,34 @@ final class PendingPanel extends ScrollPane {
                 if (ok) {
                     rows.getChildren().remove(row);
                     setVisible(!rows.getChildren().isEmpty());
+                    delivered.run();
                 } else {
-                    button.setText("确认失败，重试");
+                    button.setText("重试确认");
+                    button.setGraphic(Icon.REFRESH.node());
                     button.setDisable(false);
                 }
             });
         });
+    }
+
+    private boolean claimedByEditor(PendingOperation operation, Label detail) {
+        if (!hasEditor.test(operation)) return false;
+        claimed.add(operation);
+        detail.setText("请在对应编辑页核对并应用结果");
+        return true;
+    }
+
+    private void display(Result<Receipt> result, Optional<Session> scope, long ticket, Label detail, Button button) {
+        if (result.status() == Status.OK && !result.value().versions().isEmpty()) {
+            showSavedVersion(result.value().versions().getFirst(), scope.orElseThrow(), ticket, detail, button);
+        } else {
+            if (result.status() != Status.OK) {
+                detail.getStyleClass().add("warning");
+                detail.setGraphic(Icon.WARNING.node());
+            }
+            detail.setText(description(result));
+            button.setDisable(false);
+        }
     }
 
     private void showSavedVersion(Binding binding, Session session, long ticket, Label detail, Button button) {
