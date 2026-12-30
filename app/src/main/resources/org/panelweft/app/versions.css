@@ -1,0 +1,20 @@
+.version-view .version-headers {
+    -fx-background-color: -pw-panel;
+    -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-padding: 8 16;
+    -fx-spacing: 18;
+}
+.version-view .comparison .list-cell { -fx-padding: 3 10; }
+.version-view .comparison-side { -fx-padding: 8 12; -fx-line-spacing: 3; -fx-background-radius: 4; }
+.version-view .comparison-side .context { -fx-fill: -pw-ink; }
+.version-view .comparison-side .highlight { -fx-font-weight: bold; -fx-underline: true; }
+.version-view .comparison-side.before { -fx-background-color: derive(-pw-paper, -3%); }
+.version-view .comparison-side.after { -fx-background-color: -pw-panel; }
+.version-view .before .highlight { -fx-fill: -pw-danger; }
+.version-view .after .highlight { -fx-fill: -pw-success; }
+.version-view .image-pair { -fx-background-color: -pw-line; }
+.version-view .image-pair > .image-side { -fx-background-color: -pw-canvas; -fx-padding: 8; }
+.version-view .image-pair .stack-pane { -fx-cursor: open-hand; }
+.version-view .image-pair .stack-pane:pressed { -fx-cursor: closed-hand; }
+.version-view #version-snapshot .list-cell { -fx-padding: 4 12; }
+.version-view .table-cell .accent { -fx-font-weight: bold; }

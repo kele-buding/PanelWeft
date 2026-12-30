@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.imageio.ImageIO;
@@ -63,6 +66,7 @@ import org.panelweft.generation.store.SendIntentRecord;
 import org.panelweft.generation.store.TaskInputRecord;
 import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
+import org.panelweft.persistence.ProjectTransactions;
 import org.panelweft.persistence.SqliteProjectStorage;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -504,6 +508,125 @@ class ResponseLandingTest {
         }
     }
 
+    @Test
+    void cancelledTaskCannotBeRevivedByLateSuccessOrFailedByInvalidImages() throws IOException {
+        try (var rig = new Rig("cancelled-task", 1024 * 1024)) {
+            await(rig.support.write(rig.session, () -> rig.repository.updateTaskStatus(
+                    rig.session, rig.taskId, TaskState.RUNNING, TaskState.CANCELLED, NOW,
+                    "已取消"), changed -> changed));
+            var valid = await(rig.service.land(rig.session, rig.taskId, 1,
+                    List.of(new RawImage(Media.PNG, png()))));
+            var malformed = await(rig.service.land(rig.session, rig.taskId, 1, List.of()));
+            assertEquals(TaskState.CANCELLED, rig.task().state());
+            assertEquals(Code.STATE_CONFLICT, valid.problem().code());
+            assertEquals(Code.STATE_CONFLICT, malformed.problem().code());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+        }
+    }
+
+    @Test
+    void closedAttemptRejectsEvenMalformedResponses() {
+        try (var rig = new Rig("closed", 1024 * 1024)) {
+            await(rig.support.write(rig.session, () -> sql().update(
+                    "UPDATE gen_attempt SET phase='CLOSED' WHERE task_id=?",
+                    rig.taskId.value().toString()), changed -> changed == 1));
+            var failed = await(rig.service.land(rig.session, rig.taskId, 1, List.of()));
+            assertEquals(Code.STATE_CONFLICT, failed.problem().code());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+        }
+    }
+
+    @Test
+    void mismatchedCallModelIsNotSuccessfulEvidence() throws IOException {
+        try (var rig = new Rig("wrong-model", 1024 * 1024)) {
+            await(rig.support.write(rig.session, () -> sql().update(
+                    "UPDATE gen_call SET model='other-model' WHERE task_id=?",
+                    rig.taskId.value().toString()), changed -> changed == 1));
+            var result = await(rig.service.land(rig.session, rig.taskId, 1,
+                    List.of(new RawImage(Media.PNG, png()))));
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STATE_CONFLICT, result.problem().code());
+            assertEquals(CandidateRecord.State.EXPECTED, rig.candidate().state());
+            assertEquals(0, rig.resources.prepareCalls.get());
+        }
+    }
+
+    @Test
+    void staleImageCountFailureCannotOverwriteAnotherClaim() throws Exception {
+        try (var rig = new Rig("late-invalid", 1024 * 1024)) {
+            var gate = new WriteGate(rig.storage, true);
+            var pending = rig.withGate(gate).land(rig.session, rig.taskId, 1, List.of());
+            gate.paused.get(5, TimeUnit.SECONDS);
+            try {
+                assertTrue(await(rig.support.write(rig.session, () ->
+                        rig.repository.beginCandidateDownload(rig.session, rig.candidateId),
+                        claimed -> claimed)));
+            } finally {
+                gate.resume.complete(null);
+            }
+            var stale = await(pending);
+            assertEquals(CandidateRecord.State.DOWNLOADING, rig.candidate().state());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(Code.STATE_CONFLICT, stale.problem().code());
+        }
+    }
+
+    @Test
+    void recoveryFromAnotherServiceCannotInterruptAnActiveWriter() throws Exception {
+        try (var rig = new Rig("active-writer", 1024 * 1024)) {
+            var gate = new WriteGate(rig.storage, false);
+            var image = new RawImage(Media.PNG, png());
+            var pending = rig.withGate(gate).land(rig.session, rig.taskId, 1, List.of(image));
+            gate.paused.get(5, TimeUnit.SECONDS);
+            try {
+                assertEquals(CandidateRecord.State.DOWNLOADING, rig.candidate().state());
+                var duplicate = await(rig.service.land(rig.session, rig.taskId, 1, List.of(image)));
+                var recovery = await(rig.service.recover(rig.session, rig.taskId, 1));
+                assertEquals(Code.RESOURCE_BUSY, duplicate.problem().code());
+                assertEquals(Code.RESOURCE_BUSY, recovery.problem().code());
+            } finally {
+                gate.resume.complete(null);
+            }
+            assertEquals(Status.OK, await(pending).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    /** Pause before a write or after commit, never while holding the SQLite transaction. */
+    private static final class WriteGate implements ProjectTransactions {
+        final CompletableFuture<Void> paused = new CompletableFuture<>();
+        final CompletableFuture<Void> resume = new CompletableFuture<>();
+        private final ProjectTransactions delegate;
+        private final boolean before;
+
+        WriteGate(ProjectTransactions delegate, boolean before) {
+            this.delegate = delegate;
+            this.before = before;
+        }
+
+        @Override
+        public <T> CompletionStage<T> read(UUID project, UUID session, Supplier<T> work) {
+            return delegate.read(project, session, work);
+        }
+
+        @Override
+        public <T> CompletionStage<T> write(UUID project, UUID session, Supplier<T> work,
+                                            Predicate<T> commitIf) {
+            if (before) {
+                paused.complete(null);
+                return resume.thenCompose(v -> delegate.write(project, session, work, commitIf));
+            }
+            return delegate.write(project, session, work, commitIf).thenCompose(result -> {
+                paused.complete(null);
+                return resume.thenApply(v -> result);
+            });
+        }
+    }
+
     private static byte[] png() throws IOException {
         BufferedImage image = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
@@ -545,6 +668,11 @@ class ResponseLandingTest {
             store = new ResponseStore(directory.resolve("tmp").resolve("generation"), maxBytes);
             service = new ResponseLandingService(repository, support, resources, store, CLOCK);
             seedPendingResponse();
+        }
+
+        ResponseLandingService withGate(WriteGate gate) {
+            return new ResponseLandingService(repository, new ProjectTxSupport(gate),
+                    resources, store, CLOCK);
         }
 
         private void seedPendingResponse() {

@@ -295,6 +295,71 @@ class PreviewSubmissionTest {
     }
 
     @Test
+    void concurrentSameConfirmationReplaysTheAcceptedTask() {
+        verifyConcurrentReplay(1);
+    }
+
+    @Test
+    void concurrentSameConfirmationReplaysEvenIfRevalidationBecameStale() {
+        verifyConcurrentReplay(2);
+    }
+
+    private void verifyConcurrentReplay(int returnedRevision) {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "same-op-replay")) {
+            var service = new SubmissionService(new GenerationRepository(), db.support,
+                    rig.contexts, rig.previews, CLOCK);
+            var preview = preview(rig, new TaskId(UUID.randomUUID()), rig.location(rig.shot),
+                    "同一预览", new Parameters(1, null, null, null));
+            var operation = new OperationId(UUID.randomUUID());
+            var pinned = rig.platform.pinSettings(1);
+            var pending = service.confirm(preview, operation);
+            rig.platform.awaitPinnedTaken().join();
+            var accepted = await(service.confirm(preview, operation));
+            assertEquals(Status.OK, accepted.status());
+            pinned.getFirst().complete(new Result<>(Status.OK,
+                    List.of(new ServiceSetting(rig.endpoint, true, returnedRevision)), null));
+            var replay = await(pending);
+            assertEquals(1, db.count("gen_task"));
+            assertEquals(1, db.count("gen_attempt"));
+            assertEquals(0, db.count("gen_send_intent"));
+            assertEquals(0, db.count("gen_call"));
+            assertEquals(Status.OK, replay.status(), () -> String.valueOf(replay.problem()));
+            assertEquals(accepted.value(), replay.value());
+        }
+    }
+
+    @Test
+    void concurrentConfirmationRejectsDifferentContentUnderTheAcceptedOperation() {
+        Rig rig = new Rig(null);
+        try (var db = openDb(rig.session, "same-op-mismatch")) {
+            var service = new SubmissionService(new GenerationRepository(), db.support,
+                    rig.contexts, rig.previews, CLOCK);
+            var original = preview(rig, new TaskId(UUID.randomUUID()), rig.location(rig.shot),
+                    "旧提示词", new Parameters(1, null, null, null));
+            var operation = new OperationId(UUID.randomUUID());
+            var pinned = rig.platform.pinSettings(1);
+            var pending = service.confirm(original, operation);
+            rig.platform.awaitPinnedTaken().join();
+
+            var replacement = preview(rig, original.taskId(), rig.location(rig.shot),
+                    "新提示词", original.parameters());
+            var accepted = await(service.confirm(replacement, operation));
+            assertEquals(Status.OK, accepted.status());
+            pinned.getFirst().complete(new Result<>(Status.OK,
+                    List.of(new ServiceSetting(rig.endpoint, true, 2)), null));
+
+            var result = await(pending);
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.OPERATION_MISMATCH, result.problem().code());
+            assertEquals(replacement.prompt(), db.task(original.taskId()).prompt());
+            assertEquals(1, db.count("gen_task"));
+            assertEquals(1, db.count("gen_attempt"));
+            assertEquals(0, db.count("gen_call"));
+        }
+    }
+
+    @Test
     void replacementDuringRevalidationPreventsTaskAcceptance() {
         Rig rig = new Rig(null);
         try (var db = openDb(rig.session, "revalidate-replace")) {

@@ -1,0 +1,52 @@
+Screen Rectangle2D [minX=0.0, minY=30.0, maxX=2560.0, maxY=1344.0, width=2560.0, height=1314.0] scale=2.0
+Requested 1280x800, scene 1280x800, outer 1280x828
+W15 light and dark activity hover CSS, active marker and disabled style passed
+light-overview 1280x800
+dark-overview 1280x800
+light-collapsed 1280x800
+dark-collapsed 1280x800
+light-dependency 1280x800
+dark-dependency 1280x800
+light-graph 1280x800
+dark-graph 1280x800
+W01–W04 initial state, independent activation, collapse, retained search and direct graph passed
+Requested 865x592, scene 865x592, outer 865x620
+light-graph-865 865x592
+dark-graph-865 865x592
+Narrow graph 382, commands [回到中心, 显示画布点阵, 在影响清单中选择路径高亮, 自动布局, 定位所选, 刷新]
+Narrow inspector, jobs, notifications, preview, visibility restoration and graph menu passed
+Requested 880x640, scene 880x640, outer 880x668
+light-graph-880 880x640
+dark-graph-880 880x640
+Requested 1024x768, scene 1024x768, outer 1024x796
+light-graph-1024 1024x768
+dark-graph-1024 1024x768
+Requested 1280x800, scene 1280x800, outer 1280x828
+light-graph-1280 1280x800
+dark-graph-1280 1280x800
+Requested 1440x900, scene 1440x900, outer 1440x928
+light-graph-1440 1440x900
+dark-graph-1440 1440x900
+Requested 1920x1080, scene 1920x1080, outer 1920x1108
+light-graph-1920 1920x1080
+dark-graph-1920 1920x1080
+Requested 1280x800, scene 1280x800, outer 1280x828
+W14/W15 six layout targets and dual themes captured
+light-history 1280x800
+dark-history 1280x800
+W05–W06 read-only V2, independent graph viewport, V1 route and inspector separation passed
+W07 exact asset context menu routes and tab reuse passed
+light-changes 1280x800
+dark-changes 1280x800
+W08 kept one cause, pending 6 -> 5, history accessible
+light-draft 1280x800
+dark-draft 1280x800
+light-plan 1280x800
+dark-plan 1280x800
+W09 preserved draft inputs, one explicit confirmation, plan reuse, no generation passed
+W10/W12 home, menu, retained panels and relaunch passed, left 264 -> 227, 14 tabs
+W13 two simultaneous live sample windows with different selections and exact refs passed
+light-empty 1280x800
+dark-empty 1280x800
+W11 explicit last-tab close, blank guides and reopen passed
+Workbench probe passed

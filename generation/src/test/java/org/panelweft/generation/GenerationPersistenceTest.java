@@ -260,6 +260,54 @@ class GenerationPersistenceTest {
         }
     }
 
+    @Test
+    void callEvidenceMustBelongToTheSameTaskAndAttemptAsItsIntent() {
+        Fixture fixture = fixture();
+        try (var storage = storage(true)) {
+            create(storage);
+            open(storage);
+            var support = new ProjectTxSupport(storage);
+            TaskId otherTaskId = new TaskId(UUID.randomUUID());
+            OperationId otherOperation = new OperationId(UUID.randomUUID());
+            TaskRecord otherTask = new TaskRecord(otherTaskId, fixture.task.projectId(),
+                    otherOperation, TaskState.QUEUED, null, null, fixture.task.shot(),
+                    fixture.task.originalFrame(), fixture.task.endpoint(),
+                    fixture.task.configRevision(), fixture.task.prompt(),
+                    fixture.task.parameters(), fixture.task.requestedCount(),
+                    fixture.task.availableCount(), fixture.task.percent(),
+                    fixture.task.canQuery(), fixture.task.canCancel(), 1, T0, T0, T0,
+                    "another");
+            AttemptRecord otherAttempt = new AttemptRecord(otherTaskId, 1,
+                    AttemptRecord.Phase.PREPARED, AttemptRecord.RemoteOutcome.NOT_SENT,
+                    AttemptRecord.DeliveryState.NOT_STARTED, otherOperation, T0, null, null,
+                    null, null, null, null, 0, null, null, null, null, null, "NONE");
+            TaskInputRecord otherInput = new TaskInputRecord(otherTaskId, 1,
+                    fixture.inputs.getFirst().input(), Use.SOURCE, "shot", null);
+            AttemptRecord secondAttempt = new AttemptRecord(fixture.task.taskId(), 2,
+                    AttemptRecord.Phase.PREPARED, AttemptRecord.RemoteOutcome.NOT_SENT,
+                    AttemptRecord.DeliveryState.NOT_STARTED, new OperationId(UUID.randomUUID()),
+                    T0, null, null, null, null, null, null, 0, null, null, null, null, null,
+                    "NONE");
+
+            write(support, () -> {
+                assertTrue(REPOSITORY.insertConfirmation(session, fixture.task,
+                        fixture.inputs, fixture.attempt));
+                assertTrue(REPOSITORY.insertIntent(session, fixture.intent));
+                assertTrue(REPOSITORY.insertConfirmation(session, otherTask, List.of(otherInput),
+                        otherAttempt));
+                assertTrue(REPOSITORY.insertAttempt(session, secondAttempt));
+                assertFalse(REPOSITORY.insertCall(session, callFor(fixture.call,
+                        otherTaskId, 1)));
+                assertFalse(REPOSITORY.insertCall(session, callFor(fixture.call,
+                        fixture.task.taskId(), 2)));
+                assertEquals(0, count("gen_call"));
+                assertTrue(REPOSITORY.insertCall(session, fixture.call));
+                return true;
+            });
+            assertEquals(1, read(support, () -> count("gen_call")));
+        }
+    }
+
     // ---------------------------------------------------------------------
 
     private Fixture fixture() {
@@ -302,6 +350,15 @@ class GenerationPersistenceTest {
                 new OperationId(UUID.randomUUID()), null, null, null, null, T0, T0.plusSeconds(3),
                 null, null, "可用");
         return new Fixture(task, inputs, attempt, intent, call, candidateRecord);
+    }
+
+    private static CallRecord callFor(CallRecord base, TaskId taskId, int attemptNo) {
+        return new CallRecord(UUID.randomUUID(), base.intentId(), taskId, attemptNo,
+                base.callNo(), base.mode(), base.endpointId(), base.model(),
+                base.sentEvidence(), base.remoteOutcome(), base.providerRequestId(),
+                base.httpStatus(), base.errorCode(), base.startedAt(), base.remoteAckAt(),
+                base.endedAt(), base.inputTokens(), base.outputTokens(), base.totalTokens(),
+                base.reportedImageCount(), base.costAmount(), base.currency(), base.usageSource());
     }
 
     private record Fixture(TaskRecord task, List<TaskInputRecord> inputs, AttemptRecord attempt,
