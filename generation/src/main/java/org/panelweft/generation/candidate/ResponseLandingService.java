@@ -99,10 +99,27 @@ public final class ResponseLandingService {
             case TEMP_READY -> prepareStored(session, context.candidate());
             case PREPARING -> completed(CandidateResults.unknown(
                     "候选准备结果待核对，保留原暂存文件，不重复准备"));
-            case RETAIN_PENDING -> completed(CandidateResults.ok(context.candidate()));
+            case RETAIN_PENDING -> recoverPreparation(session, context.candidate());
             default -> completed(CandidateResults.failed(Code.STATE_CONFLICT,
                     "候选当前状态无法恢复"));
         });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> recoverPreparation(Session session, CandidateRecord row) {
+        // An in-flight or unknown registration owns its original key and preparation, even on restart.
+        if (row.retainOperationId() != null) return completed(CandidateResults.ok(row));
+        return transactions.<Result<CandidateRecord>>write(session, () -> {
+            if (repository.preparedHere(session, row.candidateId(), row.preparationId())) {
+                return CandidateResults.ok(row);
+            }
+            if (!repository.hasSuccessfulResponseEvidence(session, row.taskId(), row.attemptNo())
+                    || !repository.resetUnsubmittedPreparation(session, row)) {
+                return CandidateResults.unknown("无法核实旧准备是否已提交，请核对原候选");
+            }
+            return CandidateResults.ok(repository.findCandidate(session, row.candidateId()));
+        }, result -> result.status() == Status.OK).thenCompose(result ->
+                result.status() == Status.OK && result.value().state() == CandidateRecord.State.TEMP_READY
+                        ? prepareStored(session, result.value()) : completed(result));
     }
 
     private CompletionStage<Result<CandidateRecord>> withCandidate(

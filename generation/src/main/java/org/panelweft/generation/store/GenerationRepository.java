@@ -466,12 +466,13 @@ public final class GenerationRepository {
         }
         return sql().update("""
                 UPDATE gen_candidate SET state='RETAIN_PENDING',preparation_id=?,resource_id=?,
-                       media=?,width=?,height=?,access=?,message=?,revision=revision+1
+                       media=?,width=?,height=?,access=?,message=?,preparation_session=?,revision=revision+1
                  WHERE candidate_id=? AND state='PREPARING'
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
                 """, preparationId.value().toString(), resourceId.value().toString(), media.name(),
-                width, height, access.name(), message, candidateId.value().toString(),
+                width, height, access.name(), message, session.id().value().toString(),
+                candidateId.value().toString(),
                 session.project().value().toString()) == 1;
     }
 
@@ -586,8 +587,8 @@ public final class GenerationRepository {
                     downloaded_sha256,byte_size,fetch_attempt_count,last_fetch_error,media,width,
                     height,access,resource_id,preparation_id,revision,retain_operation_id,
                     adopt_operation_id,adopted_asset_id,adopted_version_id,cleanup_operation_id,
-                    created_at,retained_at,adopted_at,cleaned_at,message
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    created_at,retained_at,adopted_at,cleaned_at,message,preparation_session
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT DO NOTHING
                 """,
                 candidate.candidateId().value().toString(), candidate.taskId().value().toString(),
@@ -604,7 +605,8 @@ public final class GenerationRepository {
                 uuid(candidate.adoptedVersionId() == null ? null : candidate.adoptedVersionId().value()),
                 operation(candidate.cleanupOperationId()), candidate.createdAt().toString(),
                 instant(candidate.retainedAt()), instant(candidate.adoptedAt()),
-                instant(candidate.cleanedAt()), candidate.message()) == 1;
+                instant(candidate.cleanedAt()), candidate.message(),
+                candidate.preparationId() == null ? null : session.id().value().toString()) == 1;
     }
 
     public CandidateRecord findCandidate(Session session, CandidateId candidateId) {
@@ -640,6 +642,39 @@ public final class GenerationRepository {
                  LIMIT 1
                 """, row -> 1, session.project().value().toString(),
                 preparationId.value().toString(), candidateId.value().toString()).isEmpty();
+    }
+
+    /** Only V1 prepared rows predate the session marker and may need legacy receipt repair. */
+    public boolean legacyPreparation(Session session, CandidateId candidate) {
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.preparation_id IS NOT NULL
+                   AND c.preparation_session IS NULL
+                """, row -> 1, session.project().value().toString(), candidate.value().toString()).isEmpty();
+    }
+
+    /** Reopen a verified local response only if the prior session never allocated a retain key. */
+    public boolean resetUnsubmittedPreparation(Session session, CandidateRecord expected) {
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY', preparation_id=NULL, preparation_session=NULL,
+                       resource_id=NULL, revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id IS NULL AND preparation_session IS NOT NULL
+                   AND preparation_session<>? AND preparation_id=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, expected.candidateId().value().toString(), expected.revision(), session.id().value().toString(),
+                expected.preparationId().value().toString(), session.project().value().toString()) == 1;
+    }
+
+    /** Core recovers unlocked preparations from older sessions on exclusive open. */
+    public boolean preparedHere(Session session, CandidateId candidate, PreparationId preparation) {
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.preparation_id=?
+                   AND c.preparation_session=?
+                """, row -> 1, session.project().value().toString(), candidate.value().toString(),
+                preparation.value().toString(), session.id().value().toString()).isEmpty();
     }
 
     /** Persist the retain operation before calling CandidateService; it is the replay key. */

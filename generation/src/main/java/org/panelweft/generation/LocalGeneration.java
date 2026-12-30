@@ -31,6 +31,8 @@ public final class LocalGeneration {
     public static final ServiceSetting MOCK = new ServiceSetting(new Endpoint(
             UUID.fromString("6096e881-b09e-4cf9-95b0-06ab5f664c84"), Mode.MOCK, null, "mock-image"), true, 1);
 
+    private final GenerationRepository repository;
+    private final ProjectTxSupport transactions;
     private final Session session;
     private final MockImageProvider provider = new MockImageProvider();
     private final ContextDraftService contexts;
@@ -42,7 +44,9 @@ public final class LocalGeneration {
     public LocalGeneration(Session session, Path responseDirectory, GenerationRepository repository,
                            ProjectTxSupport transactions, AssetQueryService assets, AssetCommandService commands,
                            ResourceService resources, CandidateService candidates, PlatformService platform,
-                           CredentialStore credentials) {
+                           CredentialStore credentials, CandidateWorkflow.RetainCheck check) {
+        this.repository = repository;
+        this.transactions = transactions;
         this.session = Objects.requireNonNull(session);
         if (Files.isSymbolicLink(responseDirectory)) {
             throw new IllegalArgumentException("Response directory cannot be a symbolic link");
@@ -60,10 +64,12 @@ public final class LocalGeneration {
         tasks = new TaskCoordinator(submissions, sends, repository, transactions);
         landing = new ResponseLandingService(repository, transactions, resources,
                 new ResponseStore(responseDirectory), clock);
-        workflow = new CandidateWorkflow(repository, transactions, candidates, commands, resources, clock);
+        workflow = new CandidateWorkflow(repository, transactions, candidates, commands, resources,
+                clock, Objects.requireNonNull(check));
     }
 
     public Session session() { return session; }
+    public boolean hasPendingResponse() { return pendingResponse.get() != null; }
     public int calls() { return provider.calls(); }
 
     public CompletionStage<Result<GenerationPreview>> preview(Location entry, GenerationDraft draft) {
@@ -96,10 +102,38 @@ public final class LocalGeneration {
             return unavailable(Code.STATE_CONFLICT, "响应不属于当前会话或已处理");
         }
         var task = response.view();
-        return landing.land(session, task.task(), task.attempt(), response.images()).thenApply(result -> {
-            if (result.status() == Status.OK) pendingResponse.compareAndSet(response, null);
-            return result;
-        }).toCompletableFuture().minimalCompletionStage();
+        return landing.land(session, task.task(), task.attempt(), response.images())
+                .thenCompose(result -> handoff(response, result)).toCompletableFuture().minimalCompletionStage();
+    }
+
+    private CompletionStage<Result<CandidateRecord>> handoff(DispatchOutcome response, Result<CandidateRecord> result) {
+        if (result.status() == Status.OK) {
+            pendingResponse.compareAndSet(response, null);
+            return completedFuture(result);
+        }
+        // A local prepare failure can leave durable bytes for recovery. Do not trap the window
+        // waiting for a second callback, or lose an as-yet unrecorded response.
+        var task = response.view();
+        return transactions.read(session, () -> repository.findCandidate(session, task.task(), task.attempt(), 1))
+                .handle((row, error) -> {
+                    if (row != null && switch (row.state()) {
+                        case EXPECTED, DOWNLOADING -> false;
+                        default -> true;
+                    }) pendingResponse.compareAndSet(response, null);
+                    return result;
+                });
+    }
+
+    /** Explicit local recovery only. An existing operation must be reconciled, never replaced. */
+    public CompletionStage<Result<CandidateRecord>> recoverPreparation(TaskId task, int attempt) {
+        var response = pendingResponse.get();
+        if (response == null || !response.view().task().equals(task) || response.view().attempt() != attempt) {
+            return landing.recover(session, task, attempt);
+        }
+        return transactions.read(session, () -> repository.findCandidate(session, task, attempt, 1))
+                .thenCompose(row -> row != null && row.state() == CandidateRecord.State.EXPECTED
+                        ? land(response) : landing.recover(session, task, attempt)
+                                .thenCompose(result -> handoff(response, result)));
     }
 
     public CompletionStage<Result<CandidateView>> retain(CandidateId candidate) {

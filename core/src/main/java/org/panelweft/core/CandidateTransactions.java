@@ -69,6 +69,15 @@ public final class CandidateTransactions implements CoreParticipant {
         return writes.execute(write, joint.key.action(), joint.asset, command, joint::perform, joint);
     }
 
+    /** Recovery is read-only. PendingOperation does not expose the original preparation or ordinal. */
+    public static CompletionStage<Boolean> matchesRetain(WriteCoordinator writes, Write write, Incoming item) {
+        var joint = new CandidateTransactions(write, item, null, null);
+        return writes.read(new Query(write.session(), UUID.randomUUID()), () -> {
+            var entry = OperationRepository.find(joint.key);
+            return ok(entry != null && entry.digest().equals(joint.digest(joint.prepareBasis())));
+        }).thenApply(result -> result.status() == Status.OK && result.value());
+    }
+
     /** Only the observation fields and token may change on confirmation. Never persist the prompt in operation. */
     String prepareBasis() {
         Object immutable = command;
@@ -87,13 +96,17 @@ public final class CandidateTransactions implements CoreParticipant {
         return new Acceptance(owner, replay.orElse(null), replay.isEmpty());
     }
 
+    private String digest(String immutable) {
+        return command instanceof Adoption item
+                ? OperationRepository.digest(immutable, write.confirmed(), item.expectedFrame(), item.observedInputs())
+                : OperationRepository.digest(immutable, write.confirmed());
+    }
+
     @Override public Optional<Result<Receipt>> previous(Write request, CandidateCommand expected) {
         if (owner != null || !write.equals(request) || !command.equals(expected)) {
             return Optional.of(fail(Code.OPERATION_MISMATCH));
         }
-        String digest = command instanceof Adoption item
-                ? OperationRepository.digest(basis, write.confirmed(), item.expectedFrame(), item.observedInputs())
-                : OperationRepository.digest(basis, write.confirmed());
+        String digest = digest(basis);
         var existing = OperationRepository.find(key);
         if (existing != null) {
             return Optional.of(existing.digest().equals(digest) ? existing.result() : fail(Code.OPERATION_MISMATCH));

@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.panelweft.api.Access;
 import org.panelweft.api.Action;
 import org.panelweft.api.AssetId;
@@ -52,10 +54,12 @@ import org.panelweft.api.VersionId;
 import org.panelweft.api.Write;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CallRecord;
 import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.SendIntentRecord;
 import org.panelweft.generation.store.TaskInputRecord;
 import org.panelweft.generation.store.TaskRecord;
 import org.panelweft.persistence.Migration;
@@ -187,9 +191,32 @@ class CandidateWorkflowTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void inconsistentReceiptCannotManufactureV2Success(boolean wrongCandidate) {
+        try (var rig = new Rig("split-success")) {
+            var operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var key = new OpKey(rig.session.project(), Action.RETAIN, operation);
+            var receipt = new Receipt(key, NOW, List.of(), null,
+                    List.of(wrongCandidate ? UUID.randomUUID() : rig.candidateId.value()), 0, true, UUID.randomUUID());
+            var lookup = new Lookup(key, CandidateResults.ok(receipt));
+            var workflow = new CandidateWorkflow(rig.repository, rig.support, new RecordingCandidates(),
+                    receiptQuery(new AtomicInteger(), CandidateResults.ok(lookup)), null, CLOCK);
+            var before = rig.candidate();
+            assertEquals(Status.UNKNOWN, await(workflow.reconcileRetained(rig.session, rig.candidateId)).status());
+            assertEquals(before, rig.candidate());
+            assertEquals(TaskState.RUNNING, rig.task().state());
+            assertEquals(AttemptRecord.Phase.DELIVERING, rig.attempt().phase());
+        }
+    }
+
     @Test
     void reconcileAppliesTheOriginalSuccessfulReceiptIdempotently() {
         try (var rig = new Rig("reconcile-success")) {
+            // V1 could persist the Core receipt before the B callback. V2 cannot.
+            assertEquals(1, (int) await(rig.support.write(rig.session, () ->
+                    sql().update("UPDATE gen_candidate SET preparation_session=NULL"), rows -> rows == 1)));
             OperationId operation = new OperationId(UUID.randomUUID());
             rig.setRetainOperation(operation);
             var service = new RecordingCandidates();
@@ -350,6 +377,38 @@ class CandidateWorkflowTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "UPDATE gen_attempt SET phase='RESPONSE_RECEIVED'",
+            "UPDATE gen_attempt SET delivery_state='RETRIEVING'",
+            "UPDATE gen_attempt SET remote_outcome='UNKNOWN'",
+            "UPDATE gen_send_intent SET config_revision=config_revision+1",
+            "UPDATE gen_call SET call_no=2",
+            "UPDATE gen_call SET remote_outcome='FAILED'"
+    })
+    void attachRechecksDeliveryAndCallEvidenceAfterPreparation(String change) {
+        try (var rig = new Rig("stale-evidence")) {
+            var operation = new OperationId(UUID.randomUUID());
+            rig.setRetainOperation(operation);
+            var before = rig.candidate();
+            var task = rig.task();
+            int changed = await(rig.support.write(rig.session, () -> sql().update(change),
+                    rows -> rows == 1));
+            assertEquals(1, changed);
+            var attempt = rig.attempt();
+            var result = rig.attach(new CandidateParticipantImpl(rig.repository, CLOCK),
+                    new Write(rig.session, operation, null, null, null),
+                    new Incoming(rig.taskId, 1, 1, rig.candidateId, rig.resourceId,
+                            rig.preparation));
+
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Code.STATE_CONFLICT, result.problem().code());
+            assertEquals(before, rig.candidate());
+            assertEquals(task, rig.task());
+            assertEquals(attempt, rig.attempt());
+        }
+    }
+
     @Test
     void missingSourceBlocksPreviewAttachAndRetainWithoutCallingCore() {
         try (var rig = new Rig("missing-source")) {
@@ -457,8 +516,18 @@ class CandidateWorkflowTest {
                     new TaskInputRecord(taskId, 1, shot, Use.SOURCE, "shot", null),
                     new TaskInputRecord(taskId, 2, character, Use.CHARACTER, "character:1",
                             "主角"));
+            var intent = new SendIntentRecord(UUID.randomUUID(), false, taskId, 1, 1,
+                    endpoint.mode(), endpoint.id(), endpoint.model(), task.configRevision(),
+                    "digest", SendIntentRecord.State.CONFIRMED_SENT,
+                    SendIntentRecord.SendEvidence.PROVIDER_RESPONSE, NOW, NOW, NOW, null, null);
+            var call = new CallRecord(UUID.randomUUID(), intent.intentId(), taskId, 1, 1,
+                    endpoint.mode(), endpoint.id(), endpoint.model(), intent.sendEvidence(),
+                    AttemptRecord.RemoteOutcome.SUCCEEDED, "mock-response", 200, null,
+                    NOW, NOW, NOW, null, null, null, 1, null, null, "MOCK");
             await(support.write(session, () -> {
                 assertTrue(repository.insertConfirmation(session, task, inputs, attempt));
+                assertTrue(repository.insertIntent(session, intent));
+                assertTrue(repository.insertCall(session, call));
                 assertTrue(repository.updateAttemptAfterSend(session, taskId, 1,
                         AttemptRecord.Phase.PREPARED, AttemptRecord.Phase.DELIVERING,
                         AttemptRecord.RemoteOutcome.SUCCEEDED,

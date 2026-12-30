@@ -26,6 +26,7 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     private ProjectTxSupport transactions;
     private LocalGeneration active;
     private int running;
+    private boolean paused;
 
     @Override public List<Migration> migrations() { return GenerationSchema.migrations(); }
     @Override public CandidateParticipant participant() { return participant; }
@@ -48,7 +49,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         return CompletableFuture.supplyAsync(() -> {
             var local = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
                     repository, transactions, services.assets(), services.commands(), services.resources(),
-                    services.candidates(), services.platform(), services.credentials());
+                    services.candidates(), services.platform(), services.credentials(),
+                    services.retainCheck());
             synchronized (this) {
                 if (services.context().get() != context) return org.panelweft.core.Results.<Unit>fail(Code.SESSION_INVALID);
                 if (active == null) active = local;
@@ -59,10 +61,21 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
         if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
-        if (running != 0) return completedFuture(fail(Code.RESOURCE_BUSY));
+        if (running != 0 || active != null && active.hasPendingResponse()) {
+            return completedFuture(fail(Code.STATE_CONFLICT));
+        }
         active = null;
         return completedFuture(ok(Unit.DONE));
     }
+
+    /** Manual Core recovery keeps this session and all its preview identities. */
+    synchronized boolean pauseIfIdle() {
+        if (paused || running != 0 || active != null && active.hasPendingResponse()) return false;
+        paused = true;
+        return true;
+    }
+
+    synchronized void unpause() { paused = false; }
 
     /** Cover all stages, including file I/O between short transactions. Cancelling a waiter cannot detach the writer. */
     <T> CompletionStage<Result<T>> execute(Session session, Function<LocalGeneration, CompletionStage<Result<T>>> work) {
@@ -72,6 +85,7 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
             if (local == null || !session.equals(local.session()) || services.context().get() == null) {
                 return completedFuture(fail(Code.SESSION_INVALID));
             }
+            if (paused) return completedFuture(fail(Code.RESOURCE_BUSY));
             running++;
         }
         try {
@@ -87,6 +101,31 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public CompletionStage<Result<TaskView>> status(Query query, TaskId task) {
         return execute(query.session(), local -> local.status(task));
+    }
+
+    /** A displayed receipt alone is insufficient if the candidate or local failure cleanup is still pending. */
+    CompletionStage<Boolean> applyRetain(Session session, PendingOperation pending, Result<Receipt> displayed) {
+        var key = pending.key();
+        if (key.action() != Action.RETAIN || !session.project().equals(key.project())
+                || (displayed.status() != Status.OK && displayed.status() != Status.FAILED)) {
+            return completedFuture(false);
+        }
+        if (displayed.status() == Status.OK && (!key.equals(displayed.value().key())
+                || !displayed.value().objects().equals(List.of(pending.candidate().value())))) {
+            return completedFuture(false);
+        }
+        return execute(session, local -> transactions.read(session,
+                () -> repository.findCandidate(session, pending.candidate())).thenCompose(candidate -> {
+            if (candidate == null || !key.id().equals(candidate.retainOperationId())
+                    || !candidate.resourceId().equals(pending.resource())
+                    || !candidate.taskId().value().equals(pending.subject())) {
+                return completedFuture(org.panelweft.core.Results.<CandidateView>fail(Code.STATE_CONFLICT));
+            }
+            return local.reconcileRetained(candidate.candidateId());
+        })).thenApply(result -> result.status() == Status.OK
+                ? displayed.status() == Status.OK && result.value().image().equals(pending.resource())
+                : displayed.status() == Status.FAILED && displayed.problem().equals(result.problem()))
+                .exceptionally(error -> false);
     }
 
     /** Only reconcile an existing local retain. There is no remote query, cancel or redispatch adapter here. */

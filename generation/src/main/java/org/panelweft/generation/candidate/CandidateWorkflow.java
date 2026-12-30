@@ -2,6 +2,7 @@ package org.panelweft.generation.candidate;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -15,7 +16,6 @@ import org.panelweft.api.CandidateService;
 import org.panelweft.api.CandidateView;
 import org.panelweft.api.Code;
 import org.panelweft.api.Incoming;
-import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.PreparationId;
@@ -38,10 +38,16 @@ import org.panelweft.generation.store.TaskRecord;
 
 /**
  * B-side retain workflow. The retained operation id is persisted before Core sees the request
- * and is reused on retry; B marks the candidate AVAILABLE only after Core returns OK. Rejecting
+ * and is reused on retry. The participant marks AVAILABLE inside Core's commit. Rejecting
  * a candidate is a B-only review mark and never touches Core or deletes the original.
  */
 public final class CandidateWorkflow {
+    @FunctionalInterface
+    public interface RetainCheck {
+        CompletionStage<Boolean> matches(Write write, Incoming item);
+    }
+
+    private final RetainCheck check;
     private final GenerationRepository repository;
     private final ProjectTxSupport transactions;
     private final CandidateService candidates;
@@ -58,6 +64,13 @@ public final class CandidateWorkflow {
     public CandidateWorkflow(GenerationRepository repository, ProjectTxSupport transactions,
                              CandidateService candidates, AssetCommandService receipts,
                              ResourceService resources, Clock clock) {
+        this(repository, transactions, candidates, receipts, resources, clock, null);
+    }
+
+    public CandidateWorkflow(GenerationRepository repository, ProjectTxSupport transactions,
+                             CandidateService candidates, AssetCommandService receipts,
+                             ResourceService resources, Clock clock, RetainCheck check) {
+        this.check = check;
         this.repository = Objects.requireNonNull(repository, "repository");
         this.transactions = Objects.requireNonNull(transactions, "transactions");
         this.candidates = Objects.requireNonNull(candidates, "candidates");
@@ -102,8 +115,7 @@ public final class CandidateWorkflow {
         Objects.requireNonNull(candidateId, "candidateId");
         return transactions.write(session, () -> prepareRetain(session, candidateId),
                         result -> result.status() == Status.OK)
-                .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                        "候选登记准备失败"))
+                .exceptionally(failure -> CandidateResults.unknown("未核实登记操作号的保存结果，请核对原候选"))
                 .thenCompose(prepared -> {
                     if (prepared.status() != Status.OK) {
                         return completed(CandidateResults.copyFailure(prepared));
@@ -112,11 +124,12 @@ public final class CandidateWorkflow {
                     if (ready.existingView() != null) {
                         return completed(CandidateResults.ok(ready.existingView()));
                     }
+                    // A previous caller may still be committing. A missing receipt is inconclusive.
+                    if (ready.candidate().retainOperationId() != null && receipts != null) {
+                        return reconcileRetained(session, candidateId);
+                    }
                     Write write = new Write(session, ready.operationId(), null, null, null);
-                    Incoming image = new Incoming(ready.candidate().taskId(),
-                            ready.candidate().attemptNo(), ready.candidate().ordinal(),
-                            ready.candidate().candidateId(), ready.candidate().resourceId(),
-                            ready.candidate().preparationId());
+                    Incoming image = incoming(ready.candidate());
                     CompletionStage<Result<Receipt>> call;
                     try {
                         call = candidates.retain(write, image);
@@ -139,6 +152,11 @@ public final class CandidateWorkflow {
                                             "候选登记结果缺失，保留原操作号"));
                                 }
                                 if (result.status() == Status.FAILED) {
+                                    // A pre-acceptance rejection (busy, mismatch, etc.) has no
+                                    // durable failure. Never consume the preparation on that basis.
+                                    if (receipts != null) {
+                                        return lookupRetain(session, ready.candidate(), ready.operationId(), result);
+                                    }
                                     return terminateRetainFailure(session, candidateId,
                                             ready.operationId(), ready.candidate().preparationId(),
                                             result.problem()).thenCompose(cleaned -> {
@@ -153,7 +171,7 @@ public final class CandidateWorkflow {
                                 if (result.status() != Status.OK) {
                                     return completed(CandidateResults.copyFailure(result));
                                 }
-                                return finishRetain(session, candidateId, ready.operationId(),
+                                return verifyCommitted(session, candidateId, ready.operationId(),
                                         result.value())
                                         .handle((finished, failure) -> {
                                             if (failure != null) {
@@ -208,75 +226,59 @@ public final class CandidateWorkflow {
      * supplies the receipt query; B applies a found receipt idempotently or preserves the
      * original operation id while the result is still unknown or not found.
      */
-    public CompletionStage<Result<CandidateView>> reconcileRetained(Session session,
-                                                                      CandidateId candidateId) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
+    public CompletionStage<Result<CandidateView>> reconcileRetained(Session session, CandidateId candidateId) {
         return transactions.read(session, () -> repository.findCandidate(session, candidateId))
-                .exceptionally(failure -> null)
                 .thenCompose(candidate -> {
                     if (candidate == null) {
-                        return completed(CandidateResults.failed(Code.INVALID_ARGUMENT,
-                                "候选不存在"));
+                        return completed(CandidateResults.<CandidateView>failed(Code.INVALID_ARGUMENT, "候选不存在"));
                     }
-                    if (candidate.state() == CandidateRecord.State.AVAILABLE
-                            || candidate.state() == CandidateRecord.State.ADOPTED) {
-                        return view(session, candidateId);
-                    }
-                    if (candidate.state() != CandidateRecord.State.RETAIN_PENDING
+                    if (committed(candidate)) return view(session, candidateId);
+                    if ((candidate.state() != CandidateRecord.State.RETAIN_PENDING
+                            && candidate.state() != CandidateRecord.State.RETAIN_FAILED)
                             || candidate.retainOperationId() == null) {
-                        return completed(CandidateResults.failed(Code.STATE_CONFLICT,
+                        return completed(CandidateResults.<CandidateView>failed(Code.STATE_CONFLICT,
                                 "候选不在待登记核对状态"));
                     }
-                    if (receipts == null) {
-                        return completed(CandidateResults.unknown(
-                                "回执查询未配置，保留原操作号"));
-                    }
-                    OperationId operationId = candidate.retainOperationId();
-                    CompletionStage<Result<Lookup>> lookup;
-                    try {
-                        lookup = receipts.receipt(new Query(session, UUID.randomUUID()),
-                                new OpKey(session.project(), Action.RETAIN, operationId));
-                        if (lookup == null) {
-                            lookup = CompletableFuture.failedFuture(
-                                    new IllegalStateException("receipt query returned no stage"));
-                        }
-                    } catch (RuntimeException failure) {
-                        lookup = CompletableFuture.failedFuture(failure);
-                    }
-                    return lookup.handle((value, failure) -> new LookupCall(value, failure))
-                            .thenCompose(call -> {
-                                if (call.failure() != null || call.value() == null
-                                        || call.value().status() != Status.OK
-                                        || call.value().value() == null) {
-                                    return completed(CandidateResults.unknown(
-                                            "回执查询失败或未完成，保留原操作号"));
-                                }
-                                Lookup found = call.value().value();
-                                if (!found.key().equals(new OpKey(session.project(),
-                                        Action.RETAIN, operationId))) {
-                                    return completed(CandidateResults.unknown(
-                                            "回执查询返回了其他操作，保留原操作号"));
-                                }
-                                return applyRetainLookup(session, candidateId, operationId,
-                                        candidate.preparationId(), found.outcome());
-                            });
+                    return lookupRetain(session, candidate, candidate.retainOperationId(), null);
                 })
-                .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                        "候选登记核对失败"));
+                .exceptionally(failure -> CandidateResults.unknown("候选登记核对失败，保留原操作号"));
+    }
+
+    private static Incoming incoming(CandidateRecord row) {
+        return new Incoming(row.taskId(), row.attemptNo(), row.ordinal(), row.candidateId(),
+                row.resourceId(), row.preparationId());
+    }
+
+    private CompletionStage<Result<CandidateView>> lookupRetain(Session session, CandidateRecord candidate,
+            OperationId operation, Result<Receipt> expectedFailure) {
+        if (receipts == null) return completed(CandidateResults.unknown("回执查询未配置，保留原操作号"));
+        var key = new OpKey(session.project(), Action.RETAIN, operation);
+        return CompletableFuture.completedFuture(new Query(session, UUID.randomUUID()))
+                .thenCompose(query -> receipts.receipt(query, key))
+                .thenCompose(read -> {
+                    if (read.status() != Status.OK || !key.equals(read.value().key())
+                            || expectedFailure != null && !expectedFailure.equals(read.value().outcome())) {
+                        return completed(CandidateResults.<CandidateView>unknown("尚未核实原操作的终态，保留原操作号"));
+                    }
+                    var outcome = read.value().outcome();
+                    if (outcome.status() != Status.OK && outcome.status() != Status.FAILED) {
+                        return completed(CandidateResults.<CandidateView>unknown("候选登记结果未决，保留原操作号"));
+                    }
+                    // In production also compare Core's full original request, including PreparationId.
+                    var verified = check == null ? CompletableFuture.completedFuture(true)
+                            : check.matches(new Write(session, operation, null, null, null), incoming(candidate));
+                    return verified.thenCompose(matches -> matches
+                            ? applyRetainLookup(session, candidate.candidateId(), operation,
+                                    candidate.preparationId(), outcome)
+                            : completed(CandidateResults.<CandidateView>unknown("原登记请求与候选身份不一致")));
+                }).exceptionally(failure -> CandidateResults.unknown("回执查询失败，保留原操作号"));
     }
 
     private CompletionStage<Result<CandidateView>> applyRetainLookup(
             Session session, CandidateId candidateId, OperationId operationId,
             PreparationId preparationId, Result<Receipt> outcome) {
         if (outcome.status() == Status.OK) {
-            return finishRetain(session, candidateId, operationId, outcome.value());
-        }
-        if (outcome.status() == Status.UNKNOWN || outcome.status() == Status.CHECK
-                || (outcome.status() == Status.FAILED
-                && outcome.problem().code() == Code.PENDING)) {
-            return completed(CandidateResults.unknown(
-                    "候选登记结果未决，保留原操作号，不换号重提"));
+            return recoverSuccess(session, candidateId, operationId, outcome.value());
         }
         return terminateRetainFailure(session, candidateId, operationId, preparationId,
                 outcome.problem()).thenApply(cleaned -> cleaned.status() == Status.OK
@@ -295,6 +297,9 @@ public final class CandidateWorkflow {
                         return CandidateResults.<Unit>failed(Code.PERSISTENCE_ERROR,
                                 "候选记录缺失");
                     }
+                    if (!Objects.equals(candidate.preparationId(), preparationId)) {
+                        return CandidateResults.<Unit>failed(Code.STATE_CONFLICT, "候选准备身份已变化");
+                    }
                     if (candidate.state() == CandidateRecord.State.RETAIN_FAILED
                             && Objects.equals(candidate.retainOperationId(), operationId)) {
                         return CandidateResults.ok(Unit.DONE);
@@ -311,7 +316,9 @@ public final class CandidateWorkflow {
                         return CandidateResults.<Unit>failed(Code.PERSISTENCE_ERROR,
                                 "候选失败收尾缺少任务或尝试");
                     }
-                    if (task.state() != TaskState.RUNNING && task.state() != TaskState.FAILED) {
+                    if (task.currentAttemptNo() != candidate.attemptNo()
+                            || task.state() != TaskState.RUNNING && task.state() != TaskState.FAILED
+                            && task.state() != TaskState.CANCELLED) {
                         return CandidateResults.<Unit>failed(Code.STATE_CONFLICT,
                                 "任务当前状态不允许登记失败收尾");
                     }
@@ -329,7 +336,7 @@ public final class CandidateWorkflow {
                             "候选登记失败，已释放执行位，保留原件")) {
                         throw new IllegalStateException("failed retain attempt not closed");
                     }
-                    if (task.state() != TaskState.FAILED
+                    if (task.state() == TaskState.RUNNING
                             && !repository.updateTaskStatus(session, candidate.taskId(),
                             task.state(), TaskState.FAILED, now,
                             "候选登记失败，已释放执行位，保留原件")) {
@@ -346,23 +353,29 @@ public final class CandidateWorkflow {
             if (saved.status() != Status.OK) {
                 return completed(saved);
             }
-            CompletionStage<Result<Unit>> released;
-            try {
-                released = resources.release(session, preparationId);
-                if (released == null) {
-                    released = CompletableFuture.failedFuture(
-                            new IllegalStateException("release returned no stage"));
-                }
-            } catch (RuntimeException failure) {
-                released = CompletableFuture.failedFuture(failure);
+            return transactions.read(session, () -> repository.preparedHere(session, candidateId, preparationId))
+                    .thenCompose(here -> here ? release(session, preparationId) : completed(saved))
+                    .exceptionally(error -> CandidateResults.failed(Code.PERSISTENCE_ERROR, "无法核实准备所属会话"));
+        });
+    }
+
+    private CompletionStage<Result<Unit>> release(Session session, PreparationId preparationId) {
+        CompletionStage<Result<Unit>> released;
+        try {
+            released = resources.release(session, preparationId);
+            if (released == null) {
+                released = CompletableFuture.failedFuture(
+                        new IllegalStateException("release returned no stage"));
             }
-            return released.handle((result, failure) -> {
-                if (failure != null || result == null || result.status() != Status.OK) {
-                    return CandidateResults.<Unit>failed(Code.PERSISTENCE_ERROR,
-                            "候选登记失败后准备占用释放未确认");
-                }
-                return result;
-            });
+        } catch (RuntimeException failure) {
+            released = CompletableFuture.failedFuture(failure);
+        }
+        return released.handle((result, failure) -> {
+            if (failure != null || result == null || result.status() != Status.OK) {
+                return CandidateResults.<Unit>failed(Code.PERSISTENCE_ERROR,
+                        "候选登记失败后准备占用释放未确认");
+            }
+            return result;
         });
     }
 
@@ -392,6 +405,9 @@ public final class CandidateWorkflow {
         }
         OperationId operationId = candidate.retainOperationId();
         if (operationId == null) {
+            if (!repository.preparedHere(session, candidateId, candidate.preparationId())) {
+                return CandidateResults.failed(Code.SESSION_INVALID, "不能复用旧会话准备");
+            }
             OperationId created = new OperationId(UUID.randomUUID());
             if (!repository.setRetainOperation(session, candidateId, created)) {
                 return CandidateResults.failed(Code.STATE_CONFLICT, "候选登记操作号写入冲突");
@@ -401,63 +417,53 @@ public final class CandidateWorkflow {
         return CandidateResults.ok(new PreparedRetain(candidate, operationId, null));
     }
 
-    private CompletionStage<Result<CandidateView>> finishRetain(Session session,
-                                                                CandidateId candidateId,
-                                                                OperationId operationId,
-                                                                Receipt receipt) {
-        if (receipt == null || receipt.key() == null
-                || receipt.key().action() != Action.RETAIN
-                || !receipt.key().project().equals(session.project())
-                || !receipt.key().id().equals(operationId)) {
-            return completed(CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                    "候选登记回执与原操作不匹配"));
+    private static boolean committed(CandidateRecord candidate) {
+        return candidate.state() == CandidateRecord.State.AVAILABLE
+                || candidate.state() == CandidateRecord.State.ADOPTED
+                || candidate.state() == CandidateRecord.State.REJECTED;
+    }
+
+    private static boolean matches(Session session, CandidateId id, OperationId operation, Receipt receipt) {
+        return receipt != null && new OpKey(session.project(), Action.RETAIN, operation).equals(receipt.key())
+                && receipt.objects().equals(List.of(id.value()));
+    }
+
+    // A fresh OK must already have committed the participant. Never repair a broken joint write here.
+    private CompletionStage<Result<CandidateView>> verifyCommitted(Session session, CandidateId id,
+                                                                  OperationId operation, Receipt receipt) {
+        return transactions.read(session, () -> {
+            var candidate = repository.findCandidate(session, id);
+            if (!matches(session, id, operation, receipt) || candidate == null || !committed(candidate)
+                    || !operation.equals(candidate.retainOperationId())) {
+                return CandidateResults.unknown("未核实候选登记结果");
+            }
+            return views.assemble(session, candidate);
+        });
+    }
+
+    // Only explicit recovery of a historical, independently verified receipt may complete a legacy row.
+    private CompletionStage<Result<CandidateView>> recoverSuccess(Session session, CandidateId id,
+                                                                 OperationId operation, Receipt receipt) {
+        if (!matches(session, id, operation, receipt)) {
+            return completed(CandidateResults.unknown("候选登记回执与原操作或候选不匹配"));
         }
-        CompletionStage<Result<CandidateView>> written = transactions.write(session, () -> {
-                    CandidateRecord candidate = repository.findCandidate(session, candidateId);
-                    if (candidate == null) {
-                        return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选记录缺失");
-                    }
-                    if (candidate.state() == CandidateRecord.State.AVAILABLE
-                            || candidate.state() == CandidateRecord.State.ADOPTED) {
-                        return views.assemble(session, candidate);
-                    }
-                    if (candidate.state() != CandidateRecord.State.RETAIN_PENDING
-                            || !Objects.equals(candidate.retainOperationId(), operationId)) {
-                        return CandidateResults.failed(Code.STATE_CONFLICT,
-                                "候选登记状态已变化");
-                    }
-                    AttemptRecord attempt = repository.findAttempt(session,
-                            candidate.taskId(), candidate.attemptNo());
-                    TaskRecord task = repository.findTask(session, candidate.taskId());
-                    if (attempt == null || task == null
-                            || attempt.remoteOutcome()
-                            != AttemptRecord.RemoteOutcome.SUCCEEDED
-                            || task.state() != TaskState.RUNNING
-                            || attempt.phase() == AttemptRecord.Phase.CLOSED) {
-                        return CandidateResults.failed(Code.STATE_CONFLICT,
-                                "任务或尝试状态不允许登记成功");
-                    }
-                    Instant now = clock.instant();
-                    if (!repository.markCandidateAvailable(session, candidateId, operationId, now,
-                            "候选已登记，可预览与采用")) {
-                        throw new IllegalStateException("candidate was not marked available");
-                    }
-                    if (!repository.updateDelivery(session, candidate.taskId(),
-                            candidate.attemptNo(), attempt.phase(),
-                            AttemptRecord.Phase.CLOSED, AttemptRecord.DeliveryState.READY,
-                            now, null, "候选已登记")) {
-                        throw new IllegalStateException("candidate attempt was not closed");
-                    }
-                    if (!repository.markTaskSucceeded(session, candidate.taskId(),
-                            task.state(), now, 1, 100, "候选已登记")) {
-                        throw new IllegalStateException("task was not marked succeeded");
-                    }
-                    CandidateRecord updated = repository.findCandidate(session, candidateId);
-                    return views.assemble(session, updated);
-                }, result -> result.status() == Status.OK);
-        return written.exceptionally(failure -> CandidateResults.<CandidateView>failed(
-                        Code.PERSISTENCE_ERROR,
-                        "候选成功状态保存失败"));
+        return transactions.<Result<CandidateView>>write(session, () -> {
+            var candidate = repository.findCandidate(session, id);
+            if (candidate == null || !operation.equals(candidate.retainOperationId())) {
+                return CandidateResults.unknown("候选登记身份已变化");
+            }
+            if (!committed(candidate)) {
+                if (candidate.state() != CandidateRecord.State.RETAIN_PENDING
+                        || !repository.legacyPreparation(session, id)) {
+                    return CandidateResults.unknown("联合登记与原回执不一致，保留现场待核对");
+                }
+                var attached = new CandidateParticipantImpl(repository, clock).attach(
+                        new Write(session, operation, null, null, null), incoming(candidate));
+                if (attached.status() != Status.OK) return CandidateResults.unknown("历史候选登记状态待核对");
+                candidate = repository.findCandidate(session, id);
+            }
+            return views.assemble(session, candidate);
+        }, result -> result.status() == Status.OK);
     }
 
     private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
@@ -468,6 +474,4 @@ public final class CandidateWorkflow {
                                   CandidateView existingView) {}
 
     private record RetainCall(Result<Receipt> result, Throwable failure) {}
-
-    private record LookupCall(Result<Lookup> value, Throwable failure) {}
 }

@@ -76,8 +76,10 @@ public final class CandidateParticipantImpl
             if (attempt == null) {
                 return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选任务尝试缺失");
             }
-            if (attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED) {
-                return CandidateResults.failed(Code.STATE_CONFLICT, "候选没有可信的生成成功证据");
+            if (attempt.phase() != AttemptRecord.Phase.DELIVERING
+                    || attempt.deliveryState() != AttemptRecord.DeliveryState.READY) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选登记时任务尝试已结束或原图尚未准备就绪");
             }
             if (repository.preparationUsedByOtherCandidate(write.session(), item.candidate(),
                     item.preparation())) {
@@ -95,9 +97,11 @@ public final class CandidateParticipantImpl
                 return CandidateResults.failed(Code.STATE_CONFLICT,
                         "候选登记时任务已取消、结束或已切换尝试");
             }
-            if (attempt.phase() == AttemptRecord.Phase.CLOSED) {
-                return CandidateResults.failed(Code.STATE_CONFLICT,
-                        "候选登记时任务尝试已关闭");
+            // Landing and retain are separate transactions. Recheck the exact confirmed
+            // intent and successful call here, before publishing any B-side changes.
+            if (!repository.hasSuccessfulResponseEvidence(write.session(), item.task(),
+                    item.attempt())) {
+                return CandidateResults.failed(Code.STATE_CONFLICT, "候选没有可信的生成成功证据");
             }
             java.time.Instant now = clock.instant();
             if (!repository.markCandidateAvailable(write.session(), item.candidate(),
