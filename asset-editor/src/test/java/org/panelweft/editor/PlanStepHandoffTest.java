@@ -12,11 +12,13 @@ import org.panelweft.api.Fact;
 import org.panelweft.api.Kind;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.Ref;
+import org.panelweft.api.Requirement;
 import org.panelweft.api.Result;
 import org.panelweft.api.StepState;
 import org.panelweft.api.Status;
 import org.panelweft.api.Unit;
 import org.panelweft.editor.model.PlanMode;
+import org.panelweft.editor.model.PlanContextModel;
 import org.panelweft.editor.model.SaveStatus;
 import org.panelweft.editor.service.EditorResults;
 import org.panelweft.editor.service.PlanStepHandoff;
@@ -436,28 +438,155 @@ class PlanStepHandoffTest {
     }
 
     @Test
-    void failedFeedbackAckKeepsOriginalKeyAndRetriesWithoutResending() {
+    void panelAndWorkbenchSaveStayLockedUntilExplicitStart() {
         var w = open(true);
         w.controller().onDescriptionChanged("方形");
-        w.projects().ackResults.add(ProjectFlowDouble.fail(Code.PERSISTENCE_ERROR));
+        assertFalse(w.controller().canSave(), "未开始步骤时面板保存禁用");
+        assertFalse(w.handoff().canSave(), "未开始步骤时工作台保存禁用");
+        assertEquals(Code.STATE_CONFLICT, join(w.controller().save()).problem().code());
+        assertEquals(0, w.saves().saveCalls);
+
+        assertEquals(Status.OK, join(w.handoff().start()).status());
+        assertTrue(w.controller().canSave(), "开始后脏面板可保存");
+        assertTrue(w.handoff().canSave());
+        assertEquals(Status.OK, join(w.controller().save()).status());
+        assertEquals(w.seed().step(), w.saves().saveWrites.getLast().step());
+    }
+
+    @Test
+    void feedbackAcknowledgementFailureKeepsOriginalKeyAndRetryOnlyConfirms() {
+        var w = open(true);
+        w.projects().ackResults.add(ProjectFlowDouble.fail(Code.PENDING));
         var started = join(w.handoff().start());
         assertEquals(Status.OK, started.status(), String.valueOf(started.problem()));
         assertEquals(PlanMode.ACTIVE, w.handoff().mode());
-        OpKey original = new OpKey(w.session().project(), Action.FEEDBACK,
-                w.plan().writes.getFirst().id());
-        assertNotNull(w.handoff().ackProblem(), "交付确认失败需保留待重试状态");
-        assertTrue(w.handoff().pendingAcknowledgements().contains(original), "失败后保留反馈原键");
-        assertEquals(1, w.plan().feedbacks.size(), "反馈只发送一次");
+        var pending = w.handoff().pendingAcknowledgements();
+        assertEquals(1, pending.size());
+        OpKey key = pending.iterator().next();
+        assertNotNull(w.handoff().ackProblem());
+        assertEquals(1, w.plan().feedbacks.size());
+        assertEquals(1, w.plan().writes.size());
+        long revision = w.plan().revision(w.seed());
 
-        var retry = join(w.handoff().retryAcknowledge());
-        assertEquals(Status.OK, retry.status(), String.valueOf(retry.problem()));
-        assertNull(w.handoff().ackProblem());
+        var model = PlanContextModel.of(w.handoff(), false, false, false, false);
+        assertTrue(model.showRetryAck());
+        assertTrue(model.canRetryAck());
+        assertTrue(model.ackText().contains("重试"));
+        assertTrue(model.ackText().contains("不会重发反馈"));
+
+        var retried = join(w.handoff().retryAcknowledge());
+        assertEquals(Status.OK, retried.status(), String.valueOf(retried.problem()));
         assertTrue(w.handoff().pendingAcknowledgements().isEmpty());
-        assertEquals(2, w.projects().acknowledgements.size());
-        assertEquals(original, w.projects().acknowledgements.getLast().key());
-        assertEquals(Status.OK, w.projects().acknowledgements.getLast().seen());
+        assertNull(w.handoff().ackProblem());
         assertEquals(1, w.plan().feedbacks.size(), "重试确认不重发反馈");
-        assertEquals(PlanMode.ACTIVE, w.handoff().mode());
-        w.controller().close();
+        assertEquals(1, w.plan().writes.size(), "重试确认不产生新操作号");
+        assertEquals(revision, w.plan().revision(w.seed()), "重试确认不增加计划修订");
+        assertEquals(2, w.projects().acknowledgements.size());
+        assertEquals(List.of(key, key),
+                w.projects().acknowledgements.stream().map(ProjectFlowDouble.Ack::key).toList());
+        assertEquals(key, new OpKey(w.session().project(), Action.FEEDBACK, w.plan().writes.getFirst().id()));
+        var after = PlanContextModel.of(w.handoff(), false, false, false, false);
+        assertFalse(after.showRetryAck());
+    }
+
+    @Test
+    void unmetPredecessorBlocksStartSaveAndContextModel() {
+        var fixture = new InMemoryContractFixture();
+        var session = fixture.reset();
+        var plan = new PlanFlowDouble();
+        var saves = new PlanSaveDouble(fixture.commands(), plan);
+        var projects = new ProjectFlowDouble();
+        var ui = new ManualUiScheduler();
+        Ref base = EditorTestKit.createText(fixture, session, Kind.CHARACTER, "小安", "圆形");
+        Ref other = EditorTestKit.createText(fixture, session, Kind.CHARACTER, "阿澈", "方形");
+        var seed = plan.seedManual(base);
+        UUID predecessor = plan.addPredecessor(seed, other, StepState.WAITING, null);
+        plan.addInput(seed, new Requirement(null, predecessor));
+        var controller = SettingsEditorController.open(session, base.asset(), base, fixture.queries(),
+                fixture.drafts(), saves, projects, ui, () -> true, null);
+        controller.loading().toCompletableFuture().join();
+        var handoff = new PlanStepHandoff(session, plan, projects, saves, ui, () -> true, null);
+        handoff.load(new Location(View.EDIT, session, base.asset(), base, null, null, null, null, null, null,
+                seed.plan(), seed.step())).toCompletableFuture().join();
+        controller.saves().attachPlanStep(handoff);
+
+        assertEquals(PlanMode.BLOCKED, handoff.mode());
+        assertTrue(handoff.blockReason().contains("前置"));
+        assertEquals(Code.STATE_CONFLICT, join(handoff.start()).problem().code());
+        assertTrue(plan.feedbacks.isEmpty(), "前置未完成不发送 STARTED");
+        controller.onDescriptionChanged("方形");
+        assertFalse(controller.canSave());
+        assertEquals(0, saves.saveCalls);
+        var model = PlanContextModel.of(handoff, false, false, false, false);
+        assertFalse(model.showStart());
+        assertFalse(model.canStart());
+        assertFalse(model.showVerify());
+        assertTrue(model.reason().contains("前置"));
+    }
+
+    @Test
+    void exitingInvalidatesLateReloadAndPreventsRebinding() {
+        var w = open(true);
+        var held = w.plan().holdNextGet();
+        var reload = w.handoff().reloadPlan();
+        assertEquals(PlanMode.LOCATED, w.handoff().mode());
+        assertEquals(Status.OK, w.handoff().exitPlanContext(false).status());
+        assertEquals(PlanMode.EXITED, w.handoff().mode());
+        held.complete(EditorResults.ok(w.plan().view(w.seed())));
+        var late = join(reload);
+        assertEquals(Status.FAILED, late.status());
+        assertEquals(Code.SESSION_INVALID, late.problem().code());
+        assertEquals(PlanMode.EXITED, w.handoff().mode(), "迟到的重读不能重新绑定旧步骤");
+        assertNull(w.handoff().activeStepId());
+        assertEquals(Code.STATE_CONFLICT, join(w.handoff().reloadPlan()).problem().code());
+        assertEquals(Code.STATE_CONFLICT, join(w.handoff().start()).problem().code());
+        w.controller().onDescriptionChanged("方形");
+        assertTrue(w.controller().canSave());
+        var saved = join(w.controller().save());
+        assertEquals(Status.OK, saved.status(), String.valueOf(saved.problem()));
+        assertNull(w.saves().saveWrites.getLast().step());
+        assertEquals(StepState.READY, w.plan().step(w.seed()).state(), "退出后独立保存不推进步骤");
+    }
+
+    @Test
+    void contextModelExposesStartExitReloadAndUnknownVerify() {
+        var w = open(true);
+        var located = PlanContextModel.of(w.handoff(), false, false, false, false);
+        assertTrue(located.showStart() && located.canStart());
+        assertTrue(located.showReload() && located.canReload());
+        assertTrue(located.showExit() && located.canExit());
+        assertFalse(located.showVerify());
+        assertFalse(located.showRetryAck());
+        assertTrue(located.reason().contains("尚未开始"));
+
+        assertEquals(Status.OK, join(w.handoff().start()).status());
+        var active = PlanContextModel.of(w.handoff(), false, false, false, false);
+        assertFalse(active.showStart());
+        assertTrue(active.showExit() && active.canExit());
+        assertTrue(active.reason().contains("执行中"));
+        assertEquals(Status.OK, w.handoff().exitPlanContext(false).status());
+        var exited = PlanContextModel.of(w.handoff(), false, false, false, false);
+        assertTrue(exited.exited());
+        assertFalse(exited.showStart());
+        assertFalse(exited.showReload());
+        assertFalse(exited.showExit());
+        assertFalse(exited.showVerify());
+        assertTrue(exited.reason().contains("独立编辑"));
+
+        var w2 = open(true);
+        w2.plan().loseNextFeedbackReply(Fact.STARTED);
+        assertEquals(Status.UNKNOWN, join(w2.handoff().start()).status());
+        var unknown = PlanContextModel.of(w2.handoff(), false, false, false, false);
+        assertTrue(unknown.showVerify() && unknown.canVerify());
+        assertFalse(unknown.showStart());
+        assertTrue(unknown.showReload());
+        assertFalse(unknown.canReload());
+        assertFalse(unknown.canExit(), "反馈未决期间不能退出");
+        var verifying = PlanContextModel.of(w2.handoff(), false, true, false, false);
+        assertFalse(verifying.canVerify());
+        assertEquals(Status.OK, join(w2.handoff().verifyFeedbackUnknown()).status());
+        var resumed = PlanContextModel.of(w2.handoff(), false, false, false, false);
+        assertFalse(resumed.showVerify());
+        assertTrue(resumed.showExit() && resumed.canExit());
     }
 }

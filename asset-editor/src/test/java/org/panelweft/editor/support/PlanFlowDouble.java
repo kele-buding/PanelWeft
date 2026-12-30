@@ -52,6 +52,7 @@ public final class PlanFlowDouble implements UpdatePlanService {
     private final Deque<Fact> loseFeedback = new ArrayDeque<>();
     private final Deque<Code> failGet = new ArrayDeque<>();
     private CompletableFuture<Result<Receipt>> heldFeedback;
+    private CompletableFuture<Result<Plan>> heldGet;
 
     private static final class PlanState {
         final UUID id;
@@ -91,6 +92,31 @@ public final class PlanFlowDouble implements UpdatePlanService {
         plan.specs.put(id, spec);
         plan.steps.put(id, new Step(spec, state, result, null, null, null));
         return id;
+    }
+
+    /** Adds an input requirement to the seed step (used to test an unmet prerequisite). */
+    public void addInput(Seed seed, Requirement requirement) {
+        var plan = plans.get(seed.plan());
+        Step current = plan.steps.get(seed.step());
+        StepSpec old = current.spec();
+        var inputs = new ArrayList<>(old.inputs());
+        inputs.add(requirement);
+        StepSpec spec = new StepSpec(old.id(), old.base(), old.work(), old.issues(), inputs);
+        plan.specs.put(seed.step(), spec);
+        plan.steps.put(seed.step(), new Step(spec, current.state(), current.result(), current.task(),
+                current.attempt(), current.message()));
+        plan.revision++;
+    }
+
+    /** Current stored plan view for a seed (used to complete a held get reply). */
+    public Plan view(Seed seed) {
+        return plans.get(seed.plan()).view();
+    }
+
+    /** Holds the next get reply so a test can race a late reload against an explicit exit. */
+    public CompletableFuture<Result<Plan>> holdNextGet() {
+        heldGet = new CompletableFuture<>();
+        return heldGet;
     }
 
     public void revisePlan(Seed seed) {
@@ -172,6 +198,11 @@ public final class PlanFlowDouble implements UpdatePlanService {
 
     @Override
     public CompletionStage<Result<Plan>> get(Query query, UUID plan) {
+        if (heldGet != null) {
+            var future = heldGet;
+            heldGet = null;
+            return future;
+        }
         if (!failGet.isEmpty()) {
             Code code = failGet.poll();
             return done(EditorResults.failed(code, code.name()));

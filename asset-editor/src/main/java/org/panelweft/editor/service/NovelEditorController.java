@@ -177,7 +177,8 @@ public final class NovelEditorController implements SaveCoordinator.Target, Auto
 
     public boolean canSave() {
         return !closed && state.loaded() && !state.readOnly() && drafts.dirty()
-                && !saves.hasPendingUnknown() && saves.pendingCheck() == null && !saves.saving();
+                && !saves.hasPendingUnknown() && saves.pendingCheck() == null && !saves.saving()
+                    && saves.planAllowsSave();
     }
 
     public void onUi(Runnable action) {

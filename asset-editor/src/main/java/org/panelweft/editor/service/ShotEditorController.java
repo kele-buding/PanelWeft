@@ -204,7 +204,8 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     public boolean canSave() {
         return live() && state.loaded() && !state.readOnly() && !state.filterActive() && dirty()
-                && !hasPendingUnknown() && pendingCheck() == null && !saving() && !orderDrafts.conflict();
+                && !hasPendingUnknown() && pendingCheck() == null && !saving() && !orderDrafts.conflict()
+                    && saves.planAllowsSave();
     }
 
     private boolean live() {
@@ -549,7 +550,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                     rows.add(fromEdit(member.local(), asset, null, member.edit(), false).withBase(base));
                 } else {
                     rows.add(new ShotRow(member.local(), member.local(), asset, base, null, fallbackName,
-                            "", "", "", null, List.of(), false, false, false, null));
+                            "", "", "", null, List.of(), false, false, false, null, null));
                 }
             }
             // Core members added after the draft was staged: keep them visible and mark stale.
@@ -624,30 +625,36 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     private ShotRow applyContentEdit(ShotRow row, AssetEdit edit) {
         TextContent content = edit.content() instanceof TextContent text ? text : new TextContent("", "", "");
         Ref script = null;
+        Link scriptLink = null;
         var refs = new ArrayList<LinkSlot>();
         for (Link link : edit.inputs()) {
             if (link.use() == Use.SCRIPT) {
                 script = link.input();
+                scriptLink = link;
             } else {
                 refs.add(new LinkSlot(link.position(), link.input(), link.use(), link.note(), "", 0, link));
             }
         }
         return new ShotRow(row.local(), row.contentDraftId(), row.assetId(), edit.base(), row.copiedFrom(),
                 edit.name(), content.text(), content.action(), content.dialogue(), script, refs,
-                row.newOrCopied(), true, true, edit.baseLinkRevision());
+                row.newOrCopied(), true, true, edit.baseLinkRevision(), scriptLink);
     }
 
     private ShotRow fromEdit(DraftId local, AssetId asset, Ref copiedFrom, AssetEdit edit, boolean isNew) {
         TextContent content = edit.content() instanceof TextContent text ? text : new TextContent("", "", "");
         Ref script = null;
+        Link scriptLink = null;
         var refs = new ArrayList<LinkSlot>();
         for (Link link : edit.inputs()) {
-            if (link.use() == Use.SCRIPT) script = link.input();
+            if (link.use() == Use.SCRIPT) {
+                script = link.input();
+                scriptLink = link;
+            }
             else refs.add(new LinkSlot(link.position(), link.input(), link.use(), link.note(), "", 0, link));
         }
         return new ShotRow(local, local, asset, edit.base(), copiedFrom, edit.name(), content.text(),
                 content.action(), content.dialogue(), script, refs, isNew, true, true,
-                edit.baseLinkRevision());
+                edit.baseLinkRevision(), scriptLink);
     }
 
     private void loadContentDraft(Draft draft, AssetEdit edit, long token) {
@@ -729,16 +736,21 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                     }
                     TextContent content = value.content() instanceof TextContent text ? text : new TextContent("", "", "");
                     Ref script = null;
+                    Link scriptLink = null;
                     var refs = new ArrayList<LinkSlot>();
                     for (Link link : value.effective()) {
-                        if (link.use() == Use.SCRIPT) script = link.input();
+                        if (link.use() == Use.SCRIPT) {
+                            script = link.input();
+                            scriptLink = link;
+                        }
                         else refs.add(new LinkSlot(link.position(), link.input(), link.use(), link.note(), "", 0, link));
                     }
                     ShotRow updated = current.dirty()
                             ? current.withDetail(current.name(), current.description(), current.action(),
-                            current.dialogue(), current.scriptRef(), current.references(), value.linkRevision())
+                            current.dialogue(), current.scriptRef(), current.scriptLink(),
+                            current.references(), value.linkRevision())
                             : current.withDetail(value.name(), content.text(), content.action(), content.dialogue(),
-                            script, refs, value.linkRevision());
+                            script, scriptLink, refs, value.linkRevision());
                     state.replaceRow(updated);
                     changed();
                     return EditorResults.completed(EditorResults.ok(value));
