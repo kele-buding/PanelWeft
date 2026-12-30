@@ -171,6 +171,15 @@ public final class GenerationRepository {
                 GenerationRepository::readTask, session.project().value().toString());
     }
 
+    /** The first release has one local execution slot; a CLOSED attempt releases it. */
+    public boolean hasOpenAttempt(Session session) {
+        Objects.requireNonNull(session, "session");
+        return !sql().query("""
+                SELECT 1 FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
+                 WHERE t.project_id=? AND a.phase<>'CLOSED' LIMIT 1
+                """, row -> 1, session.project().value().toString()).isEmpty();
+    }
+
     public List<TaskInputRecord> findInputs(Session session, TaskId taskId) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
@@ -242,6 +251,108 @@ public final class GenerationRepository {
                  WHERE t.project_id=? AND i.task_id=? AND i.attempt_no=? ORDER BY i.call_no
                 """, GenerationRepository::readIntent, session.project().value().toString(),
                 taskId.value().toString(), attemptNo);
+    }
+
+    /** Atomically leave the pre-send state: PREPARED->SENDING, attempt->SENDING, task->RUNNING. */
+    public boolean claimSending(Session session, UUID intentId, TaskId taskId, int attemptNo,
+                                Instant now) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(now, "now");
+        TaskRecord task = findTask(session, taskId);
+        AttemptRecord attempt = findAttempt(session, taskId, attemptNo);
+        if (task == null || attempt == null || task.state() != TaskState.QUEUED
+                || attempt.phase() != AttemptRecord.Phase.PREPARED) {
+            return false;
+        }
+        int claimed = sql().update("""
+                UPDATE gen_send_intent SET state='SENDING', dispatch_started_at=?,
+                       send_evidence='NOT_STARTED'
+                 WHERE intent_id=? AND state='PREPARED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_send_intent.task_id AND t.project_id=?)
+                """, instant(now), intentId.toString(), session.project().value().toString());
+        if (claimed != 1) {
+            return false;
+        }
+        int attemptUpdated = sql().update("""
+                UPDATE gen_attempt SET phase='SENDING', started_at=COALESCE(started_at,?)
+                 WHERE task_id=? AND attempt_no=? AND phase='PREPARED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, instant(now), taskId.value().toString(), attemptNo,
+                session.project().value().toString());
+        if (attemptUpdated != 1) {
+            throw new IllegalStateException("attempt was not claimable");
+        }
+        int taskUpdated = sql().update("""
+                UPDATE gen_task SET state='RUNNING',updated_at=?,message=?
+                 WHERE task_id=? AND project_id=? AND state='QUEUED'
+                """, instant(now), "正在执行生成请求", taskId.value().toString(),
+                session.project().value().toString());
+        if (taskUpdated != 1) {
+            throw new IllegalStateException("task was not running");
+        }
+        return true;
+    }
+
+    public boolean updateIntentAfterSend(Session session, UUID intentId,
+                                         SendIntentRecord.State expected,
+                                         SendIntentRecord.State next,
+                                         SendIntentRecord.SendEvidence sendEvidence,
+                                         Instant confirmedAt, String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        Objects.requireNonNull(sendEvidence, "sendEvidence");
+        return sql().update("""
+                UPDATE gen_send_intent SET state=?,send_evidence=?,confirmed_at=COALESCE(?,confirmed_at),
+                       error_code=?,message=?
+                 WHERE intent_id=? AND state=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_send_intent.task_id AND t.project_id=?)
+                """, next.name(), sendEvidence.name(), instant(confirmedAt), errorCode, message,
+                intentId.toString(), expected.name(), session.project().value().toString()) == 1;
+    }
+
+    public boolean updateAttemptAfterSend(Session session, TaskId taskId, int attemptNo,
+                                          AttemptRecord.Phase expectedPhase,
+                                          AttemptRecord.Phase phase,
+                                          AttemptRecord.RemoteOutcome remoteOutcome,
+                                          AttemptRecord.DeliveryState deliveryState,
+                                          Instant finishedAt, String externalJobId,
+                                          String errorCode, String message, int fetchFailures) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expectedPhase, "expectedPhase");
+        Objects.requireNonNull(phase, "phase");
+        Objects.requireNonNull(remoteOutcome, "remoteOutcome");
+        Objects.requireNonNull(deliveryState, "deliveryState");
+        return sql().update("""
+                UPDATE gen_attempt SET phase=?,remote_outcome=?,delivery_state=?,finished_at=?,
+                       external_job_id=?,error_code=?,message=?,fetch_failures=?
+                 WHERE task_id=? AND attempt_no=? AND phase=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, phase.name(), remoteOutcome.name(), deliveryState.name(), instant(finishedAt),
+                externalJobId, errorCode, message, fetchFailures, taskId.value().toString(),
+                attemptNo, expectedPhase.name(), session.project().value().toString()) == 1;
+    }
+
+    public boolean updateTaskStatus(Session session, TaskId taskId, TaskState expected,
+                                    TaskState next, Instant updatedAt, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        return sql().update("""
+                UPDATE gen_task SET state=?,updated_at=?,message=?
+                 WHERE task_id=? AND project_id=? AND state=?
+                """, next.name(), instant(updatedAt), message, taskId.value().toString(),
+                session.project().value().toString(), expected.name()) == 1;
     }
 
     public boolean insertCall(Session session, CallRecord call) {
