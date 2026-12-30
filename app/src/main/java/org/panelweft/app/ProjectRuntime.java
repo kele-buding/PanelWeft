@@ -60,7 +60,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private Runnable refresh;
 
     ProjectRuntime() {
-        this(userDirectory(), List.of());
+        this(userDirectory(), new ProjectGeneration());
     }
 
     ProjectRuntime(Path home, List<Migration> generation) {
@@ -75,8 +75,16 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         this(home, generation, participant, port, null);
     }
 
+    static ProjectRuntime production(Path home) {
+        return assemble(home, new ProjectGeneration());
+    }
+
     static ProjectRuntime assemble(Path home, GenerationModule module) {
-        return new ProjectRuntime(home, List.copyOf(module.migrations()),
+        return new ProjectRuntime(home, module);
+    }
+
+    private ProjectRuntime(Path home, GenerationModule module) {
+        this(home, List.copyOf(module.migrations()),
                 Objects.requireNonNull(module.participant()), null, module);
     }
 
@@ -101,7 +109,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         try {
             generationPort = module == null ? port : Objects.requireNonNull(module.connect(
                     new GenerationModule.Services(GenerationModule.transactions(storage), assets, assets, resources,
-                            candidates, plans, outputs, outputs.credentials(), events)));
+                            candidates, plans, outputs, outputs.credentials(), events, () -> active)));
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
@@ -151,6 +159,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     PlanOperations plans() { return plans; }
     CandidateService candidates() { return candidates; }
     Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
+    Optional<ProjectGeneration> localGeneration() {
+        return generation().filter(ProjectGeneration.class::isInstance).map(ProjectGeneration.class::cast);
+    }
+
     void confirmDetach(Supplier<CompletionStage<Result<Boolean>>> confirm) { confirmDetach = confirm; }
     PlatformService platform() { return outputs; }
     CompletionStage<Result<Path>> authorizeOutput(Session session, Path directory) {

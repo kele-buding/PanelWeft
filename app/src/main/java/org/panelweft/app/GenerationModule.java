@@ -19,7 +19,8 @@ interface GenerationModule {
 
     record Services(ProjectTransactions transactions, AssetQueryService assets, AssetCommandService commands,
                     ResourceService resources, CandidateService candidates, UpdatePlanService plans,
-                    PlatformService platform, CredentialStore credentials, EventBus events) {}
+                    PlatformService platform, CredentialStore credentials, EventBus events,
+                    Supplier<Context> context) {}
 
     /** Keep the storage lifecycle and its binding methods out of the generation wiring. */
     static ProjectTransactions transactions(ProjectTransactions storage) {

@@ -1,0 +1,106 @@
+package org.panelweft.app;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
+import org.panelweft.api.*;
+import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.api.GenerationPort;
+import org.panelweft.generation.api.TaskView;
+import org.panelweft.generation.candidate.CandidateParticipantImpl;
+import org.panelweft.generation.spi.CandidateParticipant;
+import org.panelweft.generation.store.GenerationRepository;
+import org.panelweft.generation.store.GenerationSchema;
+import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.persistence.Migration;
+
+import static java.util.concurrent.CompletableFuture.completedFuture;
+import static org.panelweft.core.Results.*;
+
+/** One per runtime. The synchronous participant is available before the service it calls back into. */
+final class ProjectGeneration implements GenerationModule, GenerationPort {
+    private final GenerationRepository repository = new GenerationRepository();
+    private final CandidateParticipant participant = new CandidateParticipantImpl(repository);
+    private Services services;
+    private ProjectTxSupport transactions;
+    private LocalGeneration active;
+    private int running;
+
+    @Override public List<Migration> migrations() { return GenerationSchema.migrations(); }
+    @Override public CandidateParticipant participant() { return participant; }
+
+    @Override public GenerationPort connect(Services services) {
+        if (this.services != null) throw new IllegalStateException("Generation already bound");
+        this.services = services;
+        transactions = new ProjectTxSupport(services.transactions());
+        return this;
+    }
+
+    @Override public CompletionStage<Result<Unit>> resume(Session session) {
+        var context = services.context().get();
+        if (context == null || !context.session().equals(session)) return completedFuture(fail(Code.SESSION_INVALID));
+        synchronized (this) {
+            // A refused handover must leave the original preview and in-flight work intact.
+            if (active != null) return completedFuture(active.session().equals(session)
+                    ? ok(Unit.DONE) : fail(Code.RESOURCE_BUSY));
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            var local = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
+                    repository, transactions, services.assets(), services.commands(), services.resources(),
+                    services.candidates(), services.platform(), services.credentials());
+            synchronized (this) {
+                if (services.context().get() != context) return org.panelweft.core.Results.<Unit>fail(Code.SESSION_INVALID);
+                if (active == null) active = local;
+                return ok(Unit.DONE);
+            }
+        });
+    }
+
+    @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
+        if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
+        if (running != 0) return completedFuture(fail(Code.RESOURCE_BUSY));
+        active = null;
+        return completedFuture(ok(Unit.DONE));
+    }
+
+    /** Cover all stages, including file I/O between short transactions. Cancelling a waiter cannot detach the writer. */
+    <T> CompletionStage<Result<T>> execute(Session session, Function<LocalGeneration, CompletionStage<Result<T>>> work) {
+        LocalGeneration local;
+        synchronized (this) {
+            local = active;
+            if (local == null || !session.equals(local.session()) || services.context().get() == null) {
+                return completedFuture(fail(Code.SESSION_INVALID));
+            }
+            running++;
+        }
+        try {
+            return work.apply(local).whenComplete((value, failure) -> finished())
+                    .toCompletableFuture().minimalCompletionStage();
+        } catch (RuntimeException | Error failure) {
+            finished();
+            throw failure;
+        }
+    }
+
+    private synchronized void finished() { running--; }
+
+    @Override public CompletionStage<Result<TaskView>> status(Query query, TaskId task) {
+        return execute(query.session(), local -> local.status(task));
+    }
+
+    /** Only reconcile an existing local retain. There is no remote query, cancel or redispatch adapter here. */
+    @Override public CompletionStage<Result<TaskView>> reconcile(Session session, TaskId task, int attempt) {
+        return execute(session, local -> transactions.read(session, () -> {
+            var current = repository.findTask(session, task);
+            return current != null && current.currentAttemptNo() == attempt
+                    ? repository.findCandidate(session, task, attempt, 1) : null;
+        }).thenCompose(candidate -> {
+            if (candidate == null) return completedFuture(fail(Code.STATE_CONFLICT));
+            if (candidate.retainOperationId() == null) return completedFuture(fail(Code.PENDING));
+            return local.reconcileRetained(candidate.candidateId()).thenCompose(applied ->
+                    applied.status() == Status.OK ? local.status(task)
+                            : completedFuture(new Result<TaskView>(applied.status(), null, applied.problem())));
+        }));
+    }
+}

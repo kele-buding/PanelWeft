@@ -314,7 +314,7 @@ final class Desktop implements AutoCloseable {
                     if (samePath || window.id().equals(expected)) return Results.fail(Code.STATE_CONFLICT);
                 }
             }
-            runtime = new ProjectRuntime(home, List.of());
+            runtime = ProjectRuntime.production(home);
             Context context;
             if (mode == Launch.NEW_SAMPLE) {
                 SampleProject.seed(runtime, path, true);

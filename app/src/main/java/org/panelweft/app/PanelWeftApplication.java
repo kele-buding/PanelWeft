@@ -3,7 +3,6 @@ package org.panelweft.app;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
@@ -27,7 +26,7 @@ public final class PanelWeftApplication extends Application {
         Typography.initialize();
         smoke = getParameters().getRaw().contains("--smoke");
         home = smoke ? Files.createTempDirectory("panelweft-smoke-") : ProjectRuntime.userDirectory();
-        catalog = new ProjectRuntime(home, List.of());
+        catalog = ProjectRuntime.production(home);
         settings = LocalState.read(home.resolve("desktop.properties"));
     }
 
@@ -62,6 +61,9 @@ public final class PanelWeftApplication extends Application {
             requireSuccess(opened);
             var window = desktop.windows().getFirst();
             var host = window.host();
+            if (window.runtime().generation().isEmpty()) {
+                throw new IllegalStateException("候选登记服务未完成装配");
+            }
             if (!host.registered(View.EDIT) || !host.registered(View.LIBRARY)) {
                 throw new IllegalStateException("资产编辑器未完成注册");
             }
