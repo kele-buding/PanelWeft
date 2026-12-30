@@ -493,7 +493,13 @@ public final class GenerationRepository {
                     sent_evidence,remote_outcome,provider_request_id,http_status,error_code,
                     started_at,remote_ack_at,ended_at,input_tokens,output_tokens,total_tokens,
                     reported_image_count,cost_amount,currency,usage_source
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                )
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                  FROM gen_send_intent i
+                  JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE i.intent_id=? AND i.task_id=? AND i.attempt_no=? AND i.call_no=?
+                   AND i.mode=? AND i.endpoint_id=? AND i.model=? AND t.project_id=?
+                ON CONFLICT DO NOTHING
                 """,
                 call.callId().toString(), call.intentId().toString(),
                 call.taskId().value().toString(), call.attemptNo(), call.callNo(),
@@ -503,7 +509,11 @@ public final class GenerationRepository {
                 call.startedAt().toString(), instant(call.remoteAckAt()), instant(call.endedAt()),
                 call.inputTokens(), call.outputTokens(), call.totalTokens(),
                 call.reportedImageCount(), decimal(call.costAmount()), call.currency(),
-                call.usageSource()) == 1;
+                call.usageSource(),
+                call.intentId().toString(), call.taskId().value().toString(),
+                call.attemptNo(), call.callNo(), call.mode().name(),
+                call.endpointId().toString(), call.model(),
+                session.project().value().toString()) == 1;
     }
 
     public CallRecord findCallByIntent(Session session, UUID intentId) {

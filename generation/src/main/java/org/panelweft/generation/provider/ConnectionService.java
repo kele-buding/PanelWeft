@@ -39,34 +39,76 @@ public final class ConnectionService {
     /** Safe connection test. No provider generation request is issued by this method. */
     public CompletionStage<Result<ProbeView>> probe(ServiceSetting setting) {
         Objects.requireNonNull(setting, "setting");
+        EndpointCapabilityCache.ProbeAttempt attempt =
+                capabilities.beginProbe(setting.endpoint());
         if (setting.endpoint().mode() == Mode.MOCK) {
             ProbeView view = new ProbeView(setting, clock.instant(), ProviderCapabilities.mock());
-            capabilities.put(view);
+            if (!capabilities.publish(attempt, view)) {
+                return CompletableFuture.completedFuture(
+                        ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
+                                "连接测试已被更新探测取代"));
+            }
             return CompletableFuture.completedFuture(
                     new Result<>(Status.OK, view, null));
         }
         if (!setting.enabled()) {
+            capabilities.failProbe(attempt);
             return CompletableFuture.completedFuture(
                     ProviderResults.failed(Code.PROVIDER_UNAVAILABLE, "服务未启用"));
         }
-        return credentials.requirePresent(setting.endpoint())
-                .thenCompose(credential -> {
-                    if (credential.status() != Status.OK) {
-                        return CompletableFuture.completedFuture(
-                                ProviderResults.<ProbeView>failed(Code.CREDENTIAL_UNAVAILABLE,
-                                        "未设置可用凭据，无法测试连接"));
-                    }
-                    return probe.probe(setting).thenApply(result -> {
-                        if (result.status() != Status.OK) {
-                            return new Result<ProbeView>(result.status(), null, result.problem());
+        CompletionStage<Result<ProbeView>> probing;
+        try {
+            probing = credentials.requirePresent(setting.endpoint())
+                    .thenCompose(credential -> {
+                        if (credential.status() != Status.OK) {
+                            capabilities.failProbe(attempt);
+                            return CompletableFuture.completedFuture(
+                                    ProviderResults.<ProbeView>failed(
+                                            Code.CREDENTIAL_UNAVAILABLE,
+                                            "未设置可用凭据，无法测试连接"));
                         }
-                        ProbeView view = new ProbeView(setting, clock.instant(), result.value());
-                        capabilities.put(view);
-                        return new Result<>(Status.OK, view, null);
+                        CompletionStage<Result<ProviderCapabilities>> call;
+                        try {
+                            call = probe.probe(setting);
+                        } catch (RuntimeException failure) {
+                            call = CompletableFuture.failedFuture(failure);
+                        }
+                        if (call == null) {
+                            capabilities.failProbe(attempt);
+                            return CompletableFuture.completedFuture(
+                                    ProviderResults.<ProbeView>failed(
+                                            Code.PROVIDER_UNAVAILABLE,
+                                            "连接测试失败或结果不可确认"));
+                        }
+                        return call.handle((result, failure) -> {
+                            if (failure != null || result == null) {
+                                capabilities.failProbe(attempt);
+                                return ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
+                                        "连接测试失败或结果不可确认");
+                            }
+                            if (result.status() != Status.OK) {
+                                capabilities.failProbe(attempt);
+                                return new Result<ProbeView>(result.status(), null,
+                                        result.problem());
+                            }
+                            ProbeView view = new ProbeView(setting, clock.instant(),
+                                    result.value());
+                            if (!capabilities.publish(attempt, view)) {
+                                return ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
+                                        "连接测试已被更新探测取代");
+                            }
+                            return new Result<>(Status.OK, view, null);
+                        });
                     });
-                })
-                .exceptionally(failure -> ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
-                        "连接测试失败或结果不可确认"));
+        } catch (RuntimeException failure) {
+            capabilities.failProbe(attempt);
+            probing = CompletableFuture.failedFuture(failure);
+        }
+        return probing.exceptionally(failure -> {
+            capabilities.failProbe(attempt);
+            return ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
+                    "连接测试失败或结果不可确认");
+        });
     }
 
     /**
@@ -102,8 +144,21 @@ public final class ConnectionService {
                         ProviderResults.<ProbeView>failed(Code.CREDENTIAL_UNAVAILABLE,
                                 "未设置可用凭据"));
             }
-            return CompletableFuture.completedFuture(
-                    new Result<>(Status.OK, found.get(), null));
+            Optional<ProbeView> rechecked = capabilities.find(setting);
+            if (rechecked.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                        ProviderResults.<ProbeView>failed(Code.PROVIDER_UNAVAILABLE,
+                                "能力核验已失效，请重新测试连接"));
+            }
+            ProviderCapabilities current = rechecked.get().capabilities();
+            if (current.textToImage() != Support.YES
+                    || current.singleImageDirect() != Support.YES) {
+                return CompletableFuture.completedFuture(
+                        ProviderResults.<ProbeView>failed(Code.PROVIDER_UNAVAILABLE,
+                                "单图直返必要能力尚未核实"));
+            }
+            return CompletableFuture.completedFuture(new Result<>(Status.OK,
+                    rechecked.get(), null));
         });
     }
 }

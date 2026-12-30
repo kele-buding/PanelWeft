@@ -1,0 +1,69 @@
+Picked up JAVA_TOOL_OPTIONS: -Duser.home=/private/tmp/ui01.IeFqiy/home
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=882.0, width=1470.0, height=849.0] scale=2.0
+light-welcome-empty 960x592
+dark-welcome-empty 960x592
+required 570x424
+light-create 570x424
+dark-create 570x424
+light-validation 570x424
+dark-validation 570x424
+Requested 1022x664, scene 1022x664, outer 1022x692
+light-blank 1022x664
+dark-blank 1022x664
+Requested 720x592, scene 720x592, outer 720x620
+Requested 720x592, scene 720x592, outer 720x620
+windows-left 720x592
+windows-right 720x592
+Isolation, events, jobs, duplicate activation, missing and occupied projects passed
+Requested 1280x800, scene 1280x800, outer 1280x828
+light-overview 1280x800
+dark-overview 1280x800
+pages 1280x800
+light-picker 1280x800
+dark-picker 1280x800
+light-graph 1280x800
+dark-graph 1280x800
+light-resources 1280x800
+dark-resources 1280x800
+Requested 720x480, scene 720x480, outer 720x508
+light-narrow-720 720x480
+dark-narrow-720 720x480
+Gallery bottom [396.0, 396.0, 396.0] work top 412.0
+Requested 865x592, scene 865x592, outer 865x620
+light-narrow-865 865x592
+dark-narrow-865 865x592
+Gallery bottom [366.0, 366.0, 366.0] work top 382.0
+Requested 880x640, scene 880x640, outer 880x668
+overview-880 880x640
+Gallery bottom [368.0, 368.0, 368.0] work top 384.0
+Requested 1022x664, scene 1022x664, outer 1022x692
+overview-1022 1022x664
+Gallery bottom [384.0, 384.0, 384.0] work top 400.0
+Requested 1280x800, scene 1280x800, outer 1280x828
+Navigation, contextual graph, category, overview reuse and sizes passed
+light-tabs 1280x800
+dark-tabs 1280x800
+settings 1280x800
+compact 1280x800
+light-recent 960x592
+dark-recent 960x592
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=882.0, width=1470.0, height=849.0] scale=2.0
+Restored 1280.0 x 800.0 maximized=false
+light-restored 1280x800
+dark-restored 1280x800
+Rapid toggles, focus, preferences, 11 restored tabs, new session and 3 skipped passed
+close-confirm 450x170
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=882.0, width=1470.0, height=849.0] scale=1.0
+Review cancel/discard, last close, auto reopen, double-click and overview explorer passed
+Requested 1280x800, scene 1280x800, outer 1280x828
+Requested 1022x664, scene 1022x664, outer 1022x692
+Restored maximization, normal rectangle WindowPlacement[x=0.0, y=33.0, width=1022.0, height=692.0, maximized=true]
+maximized 1470x821
+Requested 1440x900, scene 1470x821, outer 1470x849
+overview-1440 1470x821
+Requested 1920x1080, scene 1470x821, outer 1470x849
+overview-1920 1470x821
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=882.0, width=1470.0, height=849.0] scale=1.0
+missing-directory 960x592
+Missing auto-open returned to launcher, removal and relocated identity passed
+Lifecycle probe passed

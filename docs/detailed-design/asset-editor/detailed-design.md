@@ -36,9 +36,11 @@
 
 ### 1.2 背景及负责人
 
-PanelWeft 是本地单用户 JavaFX 桌面应用，一个实例同时只打开一个项目，除外部 AI 调用外均可离线完成。组长负责 `core-api`、`core`、`persistence`、`ui-common`、`app`、公共 `test-support` 及 F01～F03；模块 A 负责人负责 `asset-editor`（`org.panelweft.editor`）的 F04 创作资产管理和 F05 小说改编编辑器；模块 B 负责人负责 `generation` 的 F06、F07。
+PanelWeft 是本地单用户 JavaFX 桌面应用，每个项目窗口只持有一个项目会话，同一应用可同时打开不同项目，除外部 AI 调用外均可离线完成。组长负责 `core-api`、`core`、`persistence`、`ui-common`、`app`、公共 `test-support` 及 F01～F03；模块 A 负责人负责 `asset-editor`（`org.panelweft.editor`）的 F04 创作资产管理和 F05 小说改编编辑器；模块 B 负责人负责 `generation` 的 F06、F07。
 
-A 提供工作台的“项目、资料库、编辑器”标签页、导航入口和工具面板贡献，所有标签页由组长的工作台统一装配。A 通过构造器注入公共接口，按需调用 `ProjectService`、`AssetQueryService`、`AssetCommandService`、`StructureService`、`DraftService`、`ResourceService`、`DependencyService`、`UpdatePlanService`、`TaskManager`、`EventBus` 和 `Workbench`，不依赖 `generation`、`core` 实现、`persistence` 或模块 B 的任何类。
+A 提供资产管理、编辑器及其导航和工具贡献，项目窗口与所有标签由 app 统一装配。A 通过构造器注入公共接口，按需调用 `ProjectService`、`AssetQueryService`、`AssetCommandService`、`StructureService`、`DraftService`、`ResourceService`、`DependencyService`、`UpdatePlanService`、`TaskManager`、`EventBus` 和 `Workbench`，不依赖 `generation`、`core` 实现、`persistence` 或模块 B 的任何类。
+
+> **UI-01B 联合装配说明**　以[工作台设计规范](../../design/ui-guidelines.md)和 §4.5 为准。本分册保留原稿的 `ProjectsTab`、项目入口控制器、切换流程和线框，供独立分支联调时核对。联合装配由 app 的欢迎窗口和文件菜单承接新建、最近项目、打开及创建回执核对。打开另一项目会建立独立窗口，已打开的同一项目直接聚焦。A 的项目入口交互与校验可由 app 复用，不再另挂一级“项目”或注册第二个 `PROJECTS`。项目锁、会话交接和草稿保护沿用公共服务。
 
 ### 1.3 术语
 
@@ -80,10 +82,10 @@ A 提供工作台的“项目、资料库、编辑器”标签页、导航入口
 
 | 范围 | A 负责 | A 不负责 |
 | --- | --- | --- |
-| 项目入口 | 项目列表/新建/打开/切换交互，调用 `ProjectService`，显示切换失败并保留原工作区 | 项目持久化、目录初始化、独占锁、会话交接、跨重启恢复协调器（app/Core） |
+| 项目入口 | 项目列表、新建与打开的交互校验和核对逻辑，联合装配时交给 app 的统一入口复用 | 项目持久化、目录初始化、独占锁、会话交接、跨重启恢复协调器（app/Core） |
 | 创作资产 | 设定字段、参考图选版与预览、图片批量导入、外部手修稿追加、项目资产浏览检索 | 分配资产/版本/资源 ID、写入资源文件、保存引用/问题/历史（Core） |
 | 小说改编 | 原文 TXT 严格读取、单章 P0 与离线分章 P1 预览、章节增删改序、脚本/分镜编辑、具体版引用、全序调序与只读筛选、草稿/保存、P1 撤销/复制/移除 | 正式版本和章节组合的存储、引用校验/环路检测/影响分析/问题复核（Core）、页面与导出（B） |
-| 工作台 | 提供 `PROJECTS`、`LIBRARY`、`EDIT` 三个 `View` 的 `TabProvider`、导航与工具面板贡献 | 主窗口、全局菜单栏、全局服务定位器、标签路由外壳（app/`ui-common`） |
+| 工作台 | 提供 `LIBRARY`、`EDIT` 的 `TabProvider`、资产库导航与工具面板贡献 | 主窗口、全局菜单栏、全局服务定位器、标签路由外壳（app/`ui-common`） |
 
 内部包结构（拟创建，包内可见类可按需要合并，但不得跨包反向依赖）：
 
@@ -137,7 +139,7 @@ flowchart TB
 
 ### 2.2 组件结构、依赖、公共服务注入
 
-**装配入口与贡献**
+**装配入口与贡献（原模块包，联合装配适配见 §4.5）**
 
 ```mermaid
 flowchart LR
@@ -190,7 +192,7 @@ public record EditorContributions(
 ) {}
 ```
 
-`app` 顺序：构造公共服务（Core 实现由组长注入）→ 构造 `AssetEditorModule` → `Workbench.register(module.contributions()...)`（与 B、核心视图一起一次性注册，重复 key 由工作台拒绝）→ 主窗口创建。`EditorServices` 仅是用构造参数打包的服务引用，不是服务定位器；各控制器构造函数仍显式列出自己实际使用的接口。A 不接收 `GenerationPort`、`CandidateService`、`CredentialStore`、`PlatformService`、`ProjectStorage`、`ProjectTransactions`、`CoreParticipant` 或任何 Core/B 内部仓储。
+每个项目窗口由 app 构造公共服务及工作台，注入 `AssetEditorModule`，在 `EvidenceViews.install` 中适配各模块贡献并统一调用一次 `Workbench.register`，然后显示窗口。`EditorServices` 仅是用构造参数打包的服务引用，不是服务定位器；各控制器构造函数仍显式列出自己实际使用的接口。A 不接收 `GenerationPort`、`CandidateService`、`CredentialStore`、`PlatformService`、`ProjectStorage`、`ProjectTransactions`、`CoreParticipant` 或任何 Core/B 内部仓储。
 
 **主要控制器与公共服务对应表**
 
@@ -1045,6 +1047,8 @@ classDiagram
 - 方法：`recordChange(UndoCommand)`（清空 redo）；`boolean canUndo()/canRedo()`；`CompletionStage<Result<Unit>> undo()/redo()`（成功应用后 `draftCoordinator.markNewEdit()` 递增序号并自动暂存；失败恢复原状态并说明原因）；`void clear()`（切换对象/项目/关闭会话清空）；`void onFormalSaveOk()`（**保留**栈，后续撤销产生新编辑序号与草稿，不回滚正式版）。无可用操作时 `enabled()` 不含 `UNDO/REDO`，`WorkspaceTab.execute` 拒绝。
 
 **17. UI 贡献与标签页类（`org.panelweft.editor.ui` / `.ui.contribution`）**
+
+下表保留原模块包声明。UI-01B 使用 `LibraryNavigation` 挂接公共资产库，项目导航、项目工具和项目列表标签只记录原设计。原有工具的挂载位置及关闭时机见 §4.5。
 
 | 类 | 职责 | 关键行为/字段 |
 | --- | --- | --- |
@@ -2175,7 +2179,7 @@ F04 已说明的共享类（`AssetEditorModule`、`DraftCoordinator`、`SaveCoor
 
 | Location 字段 | 解析规则 |
 | --- | --- |
-| `view=PROJECTS` | 创建 `ProjectsTab`；`session` 可空或当前会话；允许无项目 |
+| `view=PROJECTS` | 联合装配由 app 处理。无会话时显示欢迎窗口，有会话时打开或复用该项目概览 |
 | `view=LIBRARY, session!=null` | 创建 `LibraryTab`；`asset/exact` 可作为初始选中/置顶详情；无 asset 显示当前项目列表；不接受无会话 |
 | `view=EDIT, session!=null` | 必须 `asset`、`draft`、`exact` 至少一项非空；`asset` 非空时读 `summary`+`detail(current)`（`exact` 若非当前则只读详情提示，不自动换当前）；`draft` 非空时优先经 `DraftService.read` 恢复或新稿意图；`plan/step` 交给 `PlanStepHandoff`；初始加载期间显示加载/失败重试，不创建空实体的假保存 |
 | 不支持的字段组合 | 抛参数错误给工作台转为失败；不静默忽略、不自动跨项目定位 |
@@ -2443,9 +2447,10 @@ sequenceDiagram
 
 ### 4.5 UI 生命周期、标签与工作台贡献
 
-- 注册键固定：导航 `asset-editor.projects`、`asset-editor.library`；工具面板 `asset-editor.project-tools`、`asset-editor.library-tools`；`TabProvider` `views()={PROJECTS,LIBRARY,EDIT}`。所有键非空唯一；实际注册由 app 在创建主窗口前一次性完成；重复/失败不部分安装。
-- `ProjectsTab`/`LibraryTab`/`EditTab` 都实现 `WorkspaceTab`：`content()` 返回根节点（仅 FX 线程构造）；`activate(Location)` 校验定位（若目标与当前标签不一致按工具面板/选择更新，不重置未保存内容；历史版定位按只读显示）；`deactivate()` 暂停刷新/关闭临时面板但保留编辑内容与自动暂存责任；`dirty()`/`enabled()` 实时从模型读取；`execute(SAVE/UNDO/REDO)` 先复核 enabled 再执行，重复点击复用进行中 future，结果回到 FX 线程更新；`requestLeave`/`discardConfirmed` 按 §4.4；`close()` 幂等释放订阅、活动预览句柄、定时器、本地作业等待与控制器引用，不触发保存。
-- 工具面板 `supports(Location)` 只对自身视图 true；内容只展示操作入口/大纲/筛选，不持有跨标签全局状态；面板失活由工作台 `PaneHandle.close()` 释放。
+- 联合装配保留导航 `asset-editor.library` 和标签 `LIBRARY`、`EDIT`。旧包可保留 `asset-editor.projects` 参数，装配层忽略该导航并过滤 A 的 `PROJECTS`。旧项目工具不在概览中挂载。导航及工具键共用唯一命名空间，完整装配每个窗口注册一次。
+- 点击“资产库”仅切换公共资产树 `app.resources`。单击资产只更新树选择，双击或 Enter 优先按资产编号打开实时编辑器，查看画格或回退到只读历史时携带精确版本。A 提供 `LIBRARY` 后，面板内显式打开资产管理，再由 A 提供新建与导入。A 的编辑位置通过 `WorkspaceTab.location()` 交给宿主。工具面板和其他标签的选择不能替换编辑基准或未提交输入。
+- `LibraryTab` 和 `EditTab` 实现 `WorkspaceTab`。`content()` 返回根节点（仅 FX 线程构造）；`activate(Location)` 校验定位（若目标与当前标签不一致按工具面板/选择更新，不重置未保存内容；历史版定位按只读显示）；`deactivate()` 暂停刷新/关闭临时面板但保留编辑内容与自动暂存责任；`dirty()`/`enabled()` 实时从模型读取；`execute(SAVE/UNDO/REDO)` 先复核 enabled 再执行，重复点击复用进行中 future，结果回到 FX 线程更新；`requestLeave`/`discardConfirmed` 按 §4.4；`close()` 幂等释放订阅、活动预览句柄、定时器、本地作业等待与控制器引用，不触发保存。
+- `asset-editor.library-tools` 可继续使用 `ToolPaneProvider`。支持导航目标 `LIBRARY` 的工具与公共树一起缓存，收起时保留，项目关闭时释放。需要随编辑页变化的大纲可以独立提供只支持 `EDIT` 的工具，由属性区按活动页装卸。相同活动只允许一个 `SidePanelProvider`，A 无需重复注册公共树。
 - 可理解性：状态栏/列表/详情用文字显示“未保存/草稿已暂存 seq/保存中/冲突/失败/待核对/已保存/只读/停用/失效/无匹配/加载失败”；颜色仅辅助；错误消息含可读原因/可重试入口（不暴露内部堆栈）；不使用模态阻塞 FX 线程等待，所有确认回调在 FX 线程继续。
 
 ### 4.6 跨模块调用边界与计划步骤交接

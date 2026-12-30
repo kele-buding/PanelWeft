@@ -7,6 +7,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -15,6 +16,12 @@ import java.util.function.Supplier;
 import javafx.application.Platform;
 import org.panelweft.api.*;
 import org.panelweft.core.AssetOperations;
+import org.panelweft.core.PlanOperations;
+import org.panelweft.generation.api.GenerationPort;
+import org.panelweft.generation.spi.CandidateParticipant;
+import org.panelweft.core.ResourceOperations;
+import org.panelweft.core.StructureOperations;
+import org.panelweft.core.DraftOperations;
 import org.panelweft.core.CoreSchema;
 import org.panelweft.core.Results;
 import org.panelweft.core.WriteCoordinator;
@@ -34,9 +41,21 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private final SqliteProjectStorage storage;
     private final WriteCoordinator writes;
     private final AssetOperations assets;
+    private final ResourceOperations resources;
+    private final DraftService drafts;
+    private final StructureService structures;
+    private final OutputPlatform outputs;
+    private final CandidateService candidates;
+    private final PlanOperations plans;
+    private final GenerationPort generationPort;
+    private Supplier<CompletionStage<Result<Boolean>>> confirmDetach;
+    private volatile boolean generationReady;
     private final Path home;
+    private final UiPreferences layout;
     private ProjectCatalog catalog;
     private volatile Context active;
+    private volatile CompletionStage<Void> scan = completedFuture(null);
+    CompletionStage<Void> scan() { return scan; }
     private Function<Session, CompletionStage<Result<Unit>>> leave;
     private Runnable refresh;
 
@@ -45,18 +64,59 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     }
 
     ProjectRuntime(Path home, List<Migration> generation) {
+        this(home, generation, null);
+    }
+
+    ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant) {
+        this(home, generation, participant, null);
+    }
+
+    ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant, GenerationPort port) {
+        this(home, generation, participant, port, null);
+    }
+
+    static ProjectRuntime assemble(Path home, GenerationModule module) {
+        return new ProjectRuntime(home, List.copyOf(module.migrations()),
+                Objects.requireNonNull(module.participant()), null, module);
+    }
+
+    private ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant,
+                           GenerationPort port, GenerationModule module) {
         this.home = home;
+        this.layout = UiPreferences.read(home);
         var migrations = new ArrayList<>(CoreSchema.migrations());
         for (var migration : generation) {
             if (!migration.module().equals("generation")) throw new IllegalArgumentException("Unexpected module");
             migrations.add(migration);
         }
         storage = new SqliteProjectStorage(migrations, CoreSchema::verifyExisting);
-        writes = new WriteCoordinator(storage, this::session, events);
-        assets = new AssetOperations(writes);
+        resources = new ResourceOperations(storage, () -> Optional.ofNullable(active), events, OutputFiles::identity);
+        writes = new WriteCoordinator(storage, this::session, events, resources);
+        candidates = new CandidateCoordinator(writes, participant);
+        plans = new PlanOperations(writes);
+        assets = new AssetOperations(writes, resources);
+        drafts = new DraftOperations(writes);
+        structures = new StructureOperations(writes);
+        outputs = new OutputPlatform(home, () -> Optional.ofNullable(active));
+        try {
+            generationPort = module == null ? port : Objects.requireNonNull(module.connect(
+                    new GenerationModule.Services(GenerationModule.transactions(storage), assets, assets, resources,
+                            candidates, plans, outputs, outputs.credentials(), events)));
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
-    private static Path userDirectory() {
+    UiPreferences layout() { return layout; }
+    CompletionStage<Void> remember(UiPreferences next) {
+        return CompletableFuture.runAsync(() -> {
+            try { next.save(home); }
+            catch (IOException failed) { throw new CompletionException(failed); }
+        }, worker);
+    }
+
+    static Path userDirectory() {
         String os = System.getProperty("os.name");
         String user = System.getProperty("user.home");
         if (os.startsWith("Mac")) return Path.of(user, "Library", "Application Support", "PanelWeft");
@@ -72,11 +132,31 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         this.refresh = refresh;
     }
 
+    org.panelweft.editor.app.EditorServices editorServices(TaskManager tasks) {
+        return new org.panelweft.editor.app.EditorServices(projects(), queries(), commands(), structures(),
+                drafts(), resources(), dependencies(), plans(), tasks, events());
+    }
+
     ProjectService projects() { return this; }
     AssetCommandService commands() { return assets; }
+    org.panelweft.core.GraphQuery graph() { return new org.panelweft.core.GraphQuery(writes); }
+    org.panelweft.core.OverviewQuery overview() { return new org.panelweft.core.OverviewQuery(writes); }
+    AssetOperations display() { return assets; }
     AssetQueryService queries() { return assets; }
+    ResourceService resources() { return resources; }
+    DraftService drafts() { return drafts; }
+    StructureService structures() { return structures; }
     VersionService versions() { return assets; }
     DependencyService dependencies() { return assets; }
+    PlanOperations plans() { return plans; }
+    CandidateService candidates() { return candidates; }
+    Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
+    void confirmDetach(Supplier<CompletionStage<Result<Boolean>>> confirm) { confirmDetach = confirm; }
+    PlatformService platform() { return outputs; }
+    CompletionStage<Result<Path>> authorizeOutput(Session session, Path directory) {
+        return outputs.authorizeDirectory(session, directory);
+    }
+    CredentialStore credentials() { return outputs.credentials(); }
     EventBus events() { return events; }
     Optional<Session> session() { return Optional.ofNullable(active).map(Context::session); }
 
@@ -115,9 +195,38 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }
     }
 
-    private static ProjectInfo inspect(Path directory) {
+    static ProjectInfo inspect(Path directory) {
         return SqliteProjectStorage.inspect(directory, () -> CoreSchema.info(directory,
                 Files.isWritable(directory) && Files.isWritable(directory.resolve("panelweft.sqlite"))));
+    }
+
+    record Recent(ProjectId id, Path directory, String name, java.time.Instant opened, String problem) {
+        static final String MISSING = "未找到项目文件夹";
+        static final String READ_ONLY = "项目只读，请检查目录权限";
+        boolean relocate() { return problem != null && !READ_ONLY.equals(problem); }
+    }
+
+    CompletionStage<Result<List<Recent>>> recentEntries() {
+        return background(() -> ok(catalog.recent().stream().map(item -> {
+            Path directory = item.directory();
+            String name = Objects.requireNonNullElse(item.name(), String.valueOf(directory.getFileName()));
+            String problem = null;
+            try {
+                var info = inspect(directory);
+                if (!info.id().equals(item.id())) problem = "目录已指向其他项目";
+                else {
+                    name = info.name();
+                    if (!info.writable()) problem = Recent.READ_ONLY;
+                }
+            } catch (RuntimeException unavailable) {
+                problem = Files.notExists(directory) ? Recent.MISSING : "项目不可读，请检查目录或权限";
+            }
+            return new Recent(item.id(), directory, name, item.opened(), problem);
+        }).toList()));
+    }
+
+    CompletionStage<Result<Unit>> forget(ProjectId id, Path directory) {
+        return background(() -> catalog.forget(id, directory) ? ok(Unit.DONE) : fail(Code.STALE_QUERY));
     }
 
     @Override public CompletionStage<Result<List<ProjectInfo>>> recent() {
@@ -230,11 +339,17 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             try {
                 storage.migrate(id).toCompletableFuture().join();
                 storage.bind(id, next.id().value());
-                ProjectInfo verified = verifyAndRecover(next, path);
-                catalog.remember(verified.id(), path);
-                if (previous != null) storage.close(previous.project().value()).toCompletableFuture().join();
+                var suspects = new ArrayList<Ref>();
+                ProjectInfo verified = verifyAndRecover(next, path, suspects);
+                // A project ID alone cannot establish that this is the copy with the original receipt.
+                var receipt = catalog.movedCreation(verified).filter(entry ->
+                        storage.read(id, next.id().value(), () -> CoreSchema.creation(entry.key(), entry.digest()))
+                                .toCompletableFuture().join().status() == Status.OK);
+                catalog.opened(verified, receipt);
+                if (previous != null) closeStorage(previous);
                 active = new Context(next, verified);
                 events.change(next);
+                scan = resources.scan(next, suspects);
                 return ok(active);
             } catch (RuntimeException failure) {
                 storage.close(id).toCompletableFuture().join();
@@ -246,22 +361,28 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     @Override public CompletionStage<Result<Unit>> close(Session expected) {
         if (expected == null) return completedFuture(fail(Code.SESSION_INVALID));
         return transition(expected, () -> ok(Optional.empty()), preflight -> {
-            storage.close(expected.project().value()).toCompletableFuture().join();
+            closeStorage(expected);
             active = null;
             events.change(null);
             return ok(Unit.DONE);
         });
     }
 
-    private ProjectInfo verifyAndRecover(Session session, Path path) {
+    private void closeStorage(Session previous) {
+        resources.detach(previous, () -> storage.close(previous.project().value()).toCompletableFuture().join());
+        outputs.forget(previous);
+    }
+
+    private ProjectInfo verifyAndRecover(Session session, Path path, List<Ref> suspects) {
         UUID id = session.project().value();
         var verified = storage.read(id, session.id().value(), () -> {
-            CoreSchema.verify();
+            suspects.addAll(CoreSchema.verify());
             return CoreSchema.info(path, true);
         }).toCompletableFuture().join();
         if (!verified.id().equals(session.project())) throw new IllegalStateException("Project mismatch");
         storage.write(id, session.id().value(), () -> {
             CoreSchema.recover(session.project());
+            ResourceOperations.recover(session);
             return Unit.DONE;
         }, ignored -> true).toCompletableFuture().join();
         return verified;
@@ -276,14 +397,46 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }
         return whileIdle(() -> {
             storage.refresh(expected.project().value(), expected.id().value()).toCompletableFuture().join();
-            verifyAndRecover(expected, active.project().directory());
+            var suspects = new ArrayList<Ref>();
+            verifyAndRecover(expected, active.project().directory(), suspects);
+            scan = resources.scan(expected, suspects);
             return ok(Unit.DONE);
         }).whenComplete((result, error) -> changing.set(false));
     }
 
     private <T> CompletionStage<Result<T>> whileIdle(Supplier<Result<T>> task) {
         if (!writes.pauseIfIdle()) return completedFuture(fail(Code.RESOURCE_BUSY));
-        return background(task).whenComplete((result, error) -> writes.resume());
+        if (!outputs.pauseIfIdle()) {
+            writes.resume();
+            return completedFuture(fail(Code.RESOURCE_BUSY));
+        }
+        return background(task).whenComplete((result, error) -> {
+            outputs.resume();
+            writes.resume();
+        });
+    }
+
+    private CompletionStage<Result<Unit>> quiesce(Session previous) {
+        if (previous == null || generationPort == null) return completedFuture(ok(Unit.DONE));
+        generationReady = false;
+        return generationPort.quiesce(previous, false).thenCompose(reply -> {
+            if (reply.status() != Status.FAILED || reply.problem().code() != Code.STATE_CONFLICT
+                    || confirmDetach == null) return completedFuture(reply);
+            // Consent only allows a remote unknown to remain open. B still has to prove local quiescence.
+            return completedFuture(previous).thenComposeAsync(s -> confirmDetach.get(), Platform::runLater)
+                    .thenCompose(answer -> answer.status() == Status.OK && answer.value()
+                            ? generationPort.quiesce(previous, true) : completedFuture(reply));
+        });
+    }
+
+    private <T> CompletionStage<Result<T>> resumeGeneration(Result<T> result) {
+        var scope = session();
+        if (generationPort == null || scope.isEmpty()) return completedFuture(result);
+        // Storage has already committed the handover. Leave offline tools usable if B cannot resume.
+        return completedFuture(scope.get()).thenCompose(generationPort::resume).handle((ready, error) -> {
+            generationReady = error == null && ready != null && ready.status() == Status.OK && session().equals(scope);
+            return result;
+        });
     }
 
     private <T> CompletionStage<Result<T>> transition(Session previous,
@@ -300,9 +453,15 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             CompletionStage<Result<Unit>> permission = previous == null || leave == null
                     ? completedFuture(ok(Unit.DONE))
                     : completedFuture(previous).thenComposeAsync(leave, Platform::runLater);
-            return permission.thenCompose(result -> result.status() == Status.OK
-                    ? whileIdle(() -> change.apply(check.value()))
-                    : completedFuture(new Result<T>(result.status(), null, result.problem())));
+            return permission.thenCompose(result -> {
+                if (result.status() != Status.OK) return completedFuture(new Result<T>(result.status(), null, result.problem()));
+                return completedFuture(previous).thenCompose(this::quiesce)
+                        .thenCompose(stopped -> stopped.status() == Status.OK
+                                ? whileIdle(() -> change.apply(check.value()))
+                                : completedFuture(new Result<T>(stopped.status(), null, stopped.problem())))
+                        .exceptionally(Results::storageFailure)
+                        .thenCompose(this::resumeGeneration);
+            });
         })
                 .exceptionally(Results::storageFailure)
                 .whenComplete((result, error) -> {
@@ -315,7 +474,12 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         worker.close();
         try {
-            storage.close();
+            try {
+                outputs.close();
+            } finally {
+                try { resources.close(); }
+                finally { storage.close(); }
+            }
         } finally {
             active = null;
             events.close();
