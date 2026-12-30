@@ -797,9 +797,10 @@ public final class PlanStepHandoff implements AutoCloseable {
         if (mode == PlanMode.STARTING || mode == PlanMode.RESTORING || mode == PlanMode.FEEDBACK_UNKNOWN) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "有在途或待核对的计划反馈"));
         }
+        final PlanMode before = mode;
         long token = reloadToken.next();
         return fetchPlan().thenCompose(read -> ui.deliver(() -> {
-            if (!live() || !reloadToken.accepts(token) || mode == PlanMode.EXITED)
+            if (!live() || !reloadToken.accepts(token) || mode == PlanMode.EXITED || mode != before)
                 return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (read.status() != Status.OK) {
                 block("计划读取失败，请重读计划", read.problem());

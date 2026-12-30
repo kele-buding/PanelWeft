@@ -149,6 +149,33 @@ class D7FaultAcceptanceTest {
     }
 
     @Test
+    void coreAutoRebasedSameSequenceDraftIsRestagedWithCurrentLinkRevision() {
+        var draftId = new DraftId(UUID.randomUUID());
+        var coordinator = new DraftCoordinator(session, draftId, drafts, ui, () -> true, null);
+        var asset = new org.panelweft.api.AssetId(UUID.randomUUID());
+        Ref oldBase = new Ref(asset, new org.panelweft.api.VersionId(UUID.randomUUID()));
+        Ref saved = new Ref(asset, new org.panelweft.api.VersionId(UUID.randomUUID()));
+        AssetEdit oldEdit = new AssetEdit(Kind.CHARACTER, oldBase, 4L, "小安",
+                new TextContent("输入9", "", ""), List.of(), null, null, null);
+        AssetEdit coreRebased = new AssetEdit(Kind.CHARACTER, saved, 0L, "小安",
+                new TextContent("输入9", "", ""), List.of(), null, null, null);
+        AssetEdit rebound = new AssetEdit(Kind.CHARACTER, saved, 7L, "小安",
+                new TextContent("输入9", "", ""), List.of(), null, null, null);
+        coordinator.markNewEdit(oldEdit);
+        coordinator.markNewEdit(coreRebased);
+        drafts.forceStore(new Draft(new DraftHead(draftId, 2, Kind.CHARACTER, saved, Instant.now()),
+                coreRebased));
+
+        var outcome = coordinator.rebindAfterSave(new DraftMark(draftId, 1), rebound)
+                .toCompletableFuture().join();
+        assertEquals(DraftRebase.REBASED, outcome, "Core 自动改绑的同序同内容稿应改用新序号补齐修订号");
+        assertEquals(3, coordinator.sequence());
+        assertEquals(rebound, drafts.stored(draftId).edit());
+        assertEquals(7L, ((AssetEdit) drafts.stored(draftId).edit()).baseLinkRevision());
+        assertFalse(coordinator.conflict());
+    }
+
+    @Test
     void delayedExistingShotContentSaveKeepsNewerDialogueAndRebindsContentDraft() {
         Ref shot = flows.seed(Kind.SHOT, "进站", new TextContent("闸机", "刷卡", "一"), List.of());
         flows.setShotOrder(List.of(shot));

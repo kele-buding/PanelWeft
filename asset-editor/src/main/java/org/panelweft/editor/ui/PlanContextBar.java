@@ -154,7 +154,7 @@ final class PlanContextBar extends VBox {
     }
 
     private void start() {
-        if (handoff.mode() != PlanMode.LOCATED) return;
+        if (handoff.mode() != PlanMode.LOCATED || reloading) return;
         handoff.start().whenComplete((result, error) -> ui.run(() -> {
             if (closed) return;
             refresh();

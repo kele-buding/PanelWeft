@@ -589,4 +589,26 @@ class PlanStepHandoffTest {
         assertFalse(resumed.showVerify());
         assertTrue(resumed.showExit() && resumed.canExit());
     }
+
+    @Test
+    void lateReloadCannotOverrideStartedModeOrReEnableStart() {
+        var w = open(true);
+        w.controller().onDescriptionChanged("方形");
+        var held = w.plan().holdNextGet();
+        var reload = w.handoff().reloadPlan();
+        assertEquals(PlanMode.LOCATED, w.handoff().mode());
+        var reloading = PlanContextModel.of(w.handoff(), false, false, false, true);
+        assertTrue(reloading.showStart());
+        assertFalse(reloading.canStart(), "重读计划在途时禁用开始执行");
+
+        var started = join(w.handoff().start());
+        assertEquals(Status.OK, started.status(), String.valueOf(started.problem()));
+        assertEquals(PlanMode.ACTIVE, w.handoff().mode());
+        held.complete(EditorResults.ok(w.plan().view(w.seed())));
+        var late = join(reload);
+        assertEquals(Status.FAILED, late.status());
+        assertEquals(Code.SESSION_INVALID, late.problem().code());
+        assertEquals(PlanMode.ACTIVE, w.handoff().mode(), "迟到的旧状态重读不能覆盖已开始模式");
+        assertTrue(w.controller().canSave());
+    }
 }

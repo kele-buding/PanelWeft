@@ -74,7 +74,7 @@ public record PlanContextModel(
 
         boolean showStart = plan && !exited && mode == PlanMode.LOCATED
                 && step != null && step.state() == StepState.READY;
-        boolean canStart = showStart && !busy;
+        boolean canStart = showStart && !busy && !reloading;
         boolean showReload = plan && !exited;
         boolean canReload = showReload && !busy && !reloading;
         boolean showExit = plan && !exited;

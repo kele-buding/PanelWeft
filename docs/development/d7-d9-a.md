@@ -63,4 +63,13 @@ java -cp "app\target\test-classes;app\target\classes;app\target\lib\*" `
 
 ## 5. 提交状态
 
-按用户要求，所有改动保留在工作区，**未提交、未推送**，等待审核后由用户手动提交到 `feature/module-aaa`。
+按用户要求已在本地 `feature/module-aaa` 提交：`10aa546`（D7～D9）与本节的 D1～D6 复查修复提交；已合并 `feature/module-aa` 的最新 `394caf8`（合并提交 `e365000`）。**未推送远端**。
+
+## 6. 合并 `feature/module-aa` 与 D1～D6 代码复查
+
+- 本地提交 `10aa546` 保存 D7～D9 改动后，已把 `feature/module-aa` 最新的 `394caf8`（计划步骤界面与反馈确认、分镜脚本链接保留等 D5～D6 复审修订）合并进 `feature/module-aaa`；`feature/module-a` 已合入 main，其 D1～D4 代码基线一并核对。
+- 复查发现并修复两处问题：
+  1. `PlanStepHandoff.reloadPlan()` 与 `start()` 并发：重读计划在途时点击「开始执行」，旧的 READY 快照迟到返回可能把已进入 `STARTING/ACTIVE` 的模式覆盖回 `LOCATED`。现在重读结果仅在模式未变化时应用，`PlanContextModel` 在重读在途时禁用开始，`PlanContextBar.start()` 同样拒绝；新增 `PlanStepHandoffTest.lateReloadCannotOverrideStartedModeOrReEnableStart`。
+  2. `DraftCoordinator.reconcileRebind()` 对真实 Core `DraftHandoff` 自动改绑的同序草稿（基准已变、`baseLinkRevision=0`）会误判为同序异内容冲突。现在确认同为 `AssetEdit` 且除引用修订号外内容/基准完全一致时，按新序号重新暂存控制器当前修订号版本；新增 `D7FaultAcceptanceTest.coreAutoRebasedSameSequenceDraftIsRestagedWithCurrentLinkRevision`，同序异内容仍冲突不覆盖。
+- 复查后复跑：`asset-editor` 273 项全过；`app` 的 `EditorCoreIntegrationTest`(7)+`EditorRoutesTest`(7)+`FrozenContractTest`(1)+`ModuleBoundaryTest`(1) 全过。
+- 合并与修复后复跑既有 `PlanStepProbe` 四段真实 JavaFX 控件验证通过；强退探针 `EditorD9RecoveryProbe` `write`/`verify` 两阶段再次通过。
