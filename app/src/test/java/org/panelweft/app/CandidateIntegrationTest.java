@@ -54,19 +54,65 @@ class CandidateIntegrationTest {
     private State read(TaskId task) { return SqliteProjectStorage.inspect(directory, () -> state(task)); }
 
     /** Only adds observation and a deterministic barrier. Does not provide outcomes or run transactions. */
-    private final class ObservedModule implements GenerationModule, CandidateParticipant {
+    private final class ObservedModule implements GenerationModule, CandidateParticipant, ResourceService {
+        private ResourceService resources;
+        volatile boolean swapBeforePrepare;
+
+        @Override public CompletionStage<Result<PreparedImage>> prepare(Session scope, Path file) {
+            if (swapBeforePrepare) {
+                try {
+                    assertTrue(ImageIO.write(new BufferedImage(3, 4, BufferedImage.TYPE_INT_RGB), "png", file.toFile()));
+                } catch (java.io.IOException error) {
+                    throw new AssertionError(error);
+                }
+            }
+            return resources.prepare(scope, file);
+        }
+        @Override public CompletionStage<Result<ImageInfo>> inspect(Query query, ResourceId id) {
+            return resources.inspect(query, id);
+        }
+        @Override public CompletionStage<Result<ImageHandle>> acquire(Query query, ReadImage image) {
+            return resources.acquire(query, image);
+        }
+        @Override public CompletionStage<Result<Unit>> release(Session scope, PreparationId preparation) {
+            return resources.release(scope, preparation);
+        }
+        @Override public CompletionStage<Result<Unit>> releaseExport(Session scope, java.util.UUID lease) {
+            return resources.releaseExport(scope, lease);
+        }
+
         final ProjectGeneration real = new ProjectGeneration();
         final AtomicInteger calls = new AtomicInteger();
         final CompletableFuture<State> attached = new CompletableFuture<>();
         final CompletableFuture<Void> proceed = new CompletableFuture<>();
         volatile boolean pause;
+        volatile boolean beforeAcceptance;
+        final CompletableFuture<Write> submitting = new CompletableFuture<>();
+        final CompletableFuture<Void> accept = new CompletableFuture<>();
         ProjectTxSupport transactions;
 
         @Override public List<Migration> migrations() { return real.migrations(); }
         @Override public CandidateParticipant participant() { return this; }
         @Override public GenerationPort connect(Services services) {
             transactions = new ProjectTxSupport(services.transactions());
-            return real.connect(services);
+            resources = services.resources();
+            var core = services.candidates();
+            var gate = new CandidateService() {
+                @Override public CompletionStage<Result<Receipt>> retain(Write write, Incoming item) {
+                    if (!beforeAcceptance) return core.retain(write, item);
+                    submitting.complete(write);
+                    return accept.thenCompose(ignored -> core.retain(write, item));
+                }
+                @Override public CompletionStage<Result<Receipt>> adopt(Write write, Adoption item) {
+                    return core.adopt(write, item);
+                }
+                @Override public CompletionStage<Result<Receipt>> clean(Write write, Cleanup item) {
+                    return core.clean(write, item);
+                }
+            };
+            return real.connect(new Services(services.transactions(), services.assets(), services.commands(),
+                    this, gate, services.plans(), services.platform(), services.credentials(),
+                    services.events(), services.context(), services.retainCheck()));
         }
         @Override public Result<Unit> attach(Write write, Incoming incoming) {
             calls.incrementAndGet();
@@ -102,6 +148,7 @@ class CandidateIntegrationTest {
     }
 
     @AfterEach void close() {
+        module.accept.complete(null);
         module.proceed.complete(null);
         if (runtime != null) runtime.close();
     }
@@ -594,5 +641,310 @@ class CandidateIntegrationTest {
         assertFalse(after.busy());
         assertEquals(1, count("preparation WHERE state='RELEASED'"));
         assertEquals(1, calls());
+    }
+
+    private void refuseAcceptance() throws Exception {
+        ddl("""
+                CREATE TRIGGER refuse_retain BEFORE INSERT ON operation
+                WHEN NEW.action='RETAIN' BEGIN SELECT RAISE(ABORT,'before acceptance'); END""");
+    }
+
+    @Test void int09OnlyExclusiveCheckCanResumeTheOriginalUnacceptedCommand() throws Exception {
+        var row = prepare();
+        refuseAcceptance();
+        assertEquals(Status.UNKNOWN, waitFor(run(local -> local.retain(row.candidateId()))).status());
+        var before = read(row.taskId());
+        var intended = before.candidate();
+        assertNotNull(intended.retainOperationId());
+        assertEquals(Status.UNKNOWN, lookup(intended).status());
+        assertTrue(before.busy());
+        assertEquals(0, count("operation WHERE action='RETAIN'"));
+        assertTrue(value(runtime.pending(runtime.session())).isEmpty());
+        var blocked = preview("仍在占用");
+        assertEquals(Code.RESOURCE_BUSY, waitFor(run(local -> local.submit(blocked, id()))).problem().code());
+        assertEquals(Status.UNKNOWN, waitFor(runtime.reconcile(session)).status());
+        assertEquals(before, read(row.taskId()));
+        assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NULL"));
+        assertEquals(0, count("resource_hold WHERE purpose IN ('CANDIDATE','PENDING')"));
+        ddl("DROP TRIGGER refuse_retain");
+        value(runtime.reconcile(session));
+        var after = read(row.taskId());
+        value(runtime.reconcile(session));
+        assertEquals(after, read(row.taskId()));
+        assertEquals(intended.retainOperationId(), after.candidate().retainOperationId());
+        assertEquals(row.preparationId(), after.candidate().preparationId());
+        assertEquals(lookup(intended).value(), value(runtime.candidates().retain(command(intended), incoming(intended))));
+        assertSingle(after.candidate());
+        assertOriginal(after.candidate());
+        var next = preview("另一次确认");
+        value(run(local -> local.generate(next, id())));
+        assertAvailable(read(next.taskId()));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @Test void int10ActiveBeforeAndAfterAcceptanceCannotBeDisplacedByRecovery() throws Exception {
+        var row = prepare();
+        module.beforeAcceptance = true;
+        module.pause = true;
+        var first = run(local -> local.retain(row.candidateId()));
+        var write = waitFor(module.submitting);
+        var before = read(row.taskId());
+        assertEquals(write, command(before.candidate()));
+        assertEquals(0, count("operation WHERE action='RETAIN'"));
+        assertTrue(before.busy());
+        assertEquals(Status.UNKNOWN, waitFor(run(local -> local.retain(row.candidateId()))).status());
+        assertEquals(Code.RESOURCE_BUSY, waitFor(runtime.reconcile(session)).problem().code());
+        assertEquals(before, read(row.taskId()));
+        assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NULL"));
+        module.accept.complete(null);
+        waitFor(module.attached);
+        try {
+            assertEquals(Code.RESOURCE_BUSY, waitFor(runtime.reconcile(session)).problem().code());
+            assertEquals(1, count("operation WHERE action='RETAIN' AND status='UNKNOWN'"));
+            assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NOT NULL"));
+            assertEquals(1, count("resource_hold WHERE purpose='PENDING'"));
+            assertEquals(before, read(row.taskId()));
+        } finally {
+            module.proceed.complete(null);
+        }
+        assertEquals(row.candidateId(), value(first).source().candidate());
+        value(runtime.reconcile(session));
+        assertSingle(read(row.taskId()).candidate());
+        assertOriginal(row);
+    }
+
+    private State interruptPreparedWrite() throws Exception {
+        var preview = preview("准备结果未写回");
+        var task = value(run(local -> local.submit(preview, id())));
+        response = value(run(local -> local.dispatch(task.task())));
+        ddl("""
+                CREATE TRIGGER refuse_prepared BEFORE UPDATE OF state ON gen_candidate
+                WHEN OLD.state='PREPARING' AND NEW.state='RETAIN_PENDING'
+                BEGIN SELECT RAISE(ABORT,'lost delivery'); END""");
+        assertEquals(Status.UNKNOWN, waitFor(run(local -> local.land(response))).status());
+        var before = read(task.task());
+        assertTrue(before.busy());
+        assertEquals(TaskState.RUNNING, before.task().state());
+        assertEquals(AttemptRecord.Phase.DELIVERING, before.attempt().phase());
+        assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, before.attempt().remoteOutcome());
+        assertEquals(CandidateRecord.State.PREPARING, before.candidate().state());
+        assertNull(before.candidate().preparationId());
+        assertNull(before.candidate().retainOperationId());
+        assertEquals(1, count("gen_candidate WHERE preparation_session=?", session.id().value().toString()));
+        assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NULL"));
+        assertEquals(0, count("operation WHERE action='RETAIN'"));
+        assertEquals(1, calls());
+        return before;
+    }
+
+    @Test void int14PreparedWriteRetryReusesTheExactDeliveredToken() throws Exception {
+        var before = interruptPreparedWrite();
+        var token = SqliteProjectStorage.inspect(directory, () ->
+                sql().query("SELECT id FROM preparation", r -> r.getString(1)).getFirst());
+        assertEquals(Status.UNKNOWN, waitFor(runtime.reconcile(session)).status());
+        assertEquals(before, read(before.task().taskId()));
+        assertEquals(1, count("preparation"));
+        ddl("DROP TRIGGER refuse_prepared");
+        value(runtime.reconcile(session));
+        var saved = read(before.task().taskId()).candidate();
+        assertEquals(before.candidate().candidateId(), saved.candidateId());
+        assertEquals(token, saved.preparationId().value().toString());
+        assertSingle(saved);
+        assertOriginal(saved);
+    }
+
+    @Test void int15ConcurrentRecoveryAndCancelledWaiterCannotDetachTheWriter() throws Exception {
+        var before = interruptPreparedWrite();
+        ddl("DROP TRIGGER refuse_prepared");
+        module.pause = true;
+        var recovery = runtime.reconcile(session);
+        var saved = waitFor(module.attached).candidate();
+        try {
+            assertTrue(recovery.toCompletableFuture().cancel(false));
+            for (int i = 0; i < 3; i++) {
+                assertEquals(Code.STATE_CONFLICT, waitFor(runtime.reconcile(session)).problem().code());
+            }
+            assertEquals(Code.RESOURCE_BUSY, waitFor(run(local -> local.retain(saved.candidateId()))).problem().code());
+            assertEquals(Code.STATE_CONFLICT, waitFor(runtime.close(session)).problem().code());
+            assertTrue(read(saved.taskId()).busy());
+            assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NOT NULL"));
+            assertEquals(1, count("resource_hold WHERE purpose='PENDING'"));
+            assertEquals(0, count("resource_hold WHERE purpose='CANDIDATE'"));
+        } finally {
+            module.proceed.complete(null);
+        }
+        value(recovery);
+        value(runtime.reconcile(session));
+        assertEquals(saved, read(saved.taskId()).candidate());
+        assertEquals(before.candidate().candidateId(), saved.candidateId());
+        assertSingle(saved);
+        assertOriginal(saved);
+    }
+
+    @Test void int15ProjectSwitchCannotRecoverOrApplyAnOldSessionResponse() throws Exception {
+        var before = interruptPreparedWrite();
+        ddl("DROP TRIGGER refuse_prepared");
+        var old = session;
+        var other = value(runtime.create(new CreateProject(new ProjectId(randomUUID()), id(),
+                root.resolve("other"), "隔离", null)));
+        var next = value(runtime.open(old, other.id(), other.directory())).session();
+        assertEquals(Code.SESSION_INVALID, waitFor(runtime.reconcile(old)).problem().code());
+        value(runtime.reconcile(next));
+        assertTrue(value(runtime.pending(runtime.session())).isEmpty());
+        assertEquals(0, SqliteProjectStorage.inspect(other.directory(), () ->
+                sql().query("SELECT COUNT(*) FROM gen_candidate", r -> r.getInt(1)).getFirst()));
+        assertEquals(before, read(before.task().taskId()));
+        session = value(runtime.open(next, old.project(), directory)).session();
+        assertNotEquals(session, old);
+        assertEquals(Code.SESSION_INVALID, waitFor(runtime.reconcile(old)).problem().code());
+        assertEquals(Code.STATE_CONFLICT, waitFor(run(local -> local.land(response))).problem().code());
+        value(runtime.reconcile(session));
+        var after = read(before.task().taskId());
+        assertAvailable(after);
+        assertEquals(before.candidate().candidateId(), after.candidate().candidateId());
+        assertOriginal(after.candidate());
+        assertEquals(1, count("gen_call"));
+        assertEquals(1, count("resource"));
+        assertEquals(1, count("preparation WHERE state='RELEASED'"));
+        assertEquals(1, count("preparation WHERE state='CONSUMED'"));
+        assertEquals(1, count("resource_hold WHERE purpose='CANDIDATE'"));
+        assertEquals(0, calls());
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"missing", "short", "digest", "wrongCandidate"})
+    void int15DamagedResponseAfterRestartClosesOnlyLocalDelivery(String damage) throws Exception {
+        var before = interruptPreparedWrite();
+        ddl("DROP TRIGGER refuse_prepared");
+        value(runtime.close(session));
+        var file = directory.resolve(".generation-responses").resolve(before.candidate().tempRef());
+        var bytes = Files.readAllBytes(file);
+        switch (damage) {
+            case "missing" -> Files.delete(file);
+            case "short" -> Files.write(file, new byte[]{1});
+            case "digest" -> {
+                bytes[bytes.length - 1] ^= 1;
+                Files.write(file, bytes);
+            }
+            case "wrongCandidate" -> {
+                var wrong = "response-" + randomUUID() + ".png";
+                Files.copy(file, file.resolveSibling(wrong));
+                ddl("UPDATE gen_candidate SET temp_ref='" + wrong + "'");
+            }
+        }
+        session = value(runtime.open(null, session.project(), directory)).session();
+        assertEquals(Code.RESOURCE_UNREADABLE, waitFor(runtime.reconcile(session)).problem().code());
+        var after = read(before.task().taskId());
+        assertFalse(after.busy());
+        assertEquals(CandidateRecord.State.UNREADABLE, after.candidate().state());
+        assertEquals(before.candidate().candidateId(), after.candidate().candidateId());
+        assertEquals(TaskState.FAILED, after.task().state());
+        assertEquals(AttemptRecord.Phase.CLOSED, after.attempt().phase());
+        assertEquals(AttemptRecord.DeliveryState.UNRECOVERABLE, after.attempt().deliveryState());
+        assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, after.attempt().remoteOutcome());
+        assertEquals(1, count("preparation WHERE state='RELEASED'"));
+        assertEquals(0, count("preparation WHERE state='HELD'"));
+        assertEquals(0, count("operation WHERE action='RETAIN'"));
+        assertEquals(0, count("resource_hold WHERE purpose IN ('CANDIDATE','PENDING')"));
+        assertEquals(1, count("gen_call"));
+        assertEquals(0, calls());
+        value(runtime.reconcile(session));
+        assertEquals(after, read(before.task().taskId()));
+        var next = preview("可继续");
+        value(run(local -> local.generate(next, id())));
+        assertAvailable(read(next.taskId()));
+    }
+
+    @Test void int14LostWriterCanRefreshWithTheUndeliveredResponseStillProtected() throws Exception {
+        var preview = preview("写入器中断");
+        var task = value(run(local -> local.submit(preview, id())));
+        response = value(run(local -> local.dispatch(task.task())));
+        assertEquals(Code.RESOURCE_BUSY, waitFor(runtime.reconcile(session)).problem().code());
+        assertEquals(Code.STATE_CONFLICT, waitFor(runtime.close(session)).problem().code());
+        // SQLite itself aborts the transaction. JDBC cannot subsequently confirm rollback,
+        // so persistence stops all connections until an exclusive refresh.
+        ddl("""
+                CREATE TRIGGER lose_writer BEFORE UPDATE OF state ON gen_candidate
+                WHEN OLD.state='PREPARING' AND NEW.state='RETAIN_PENDING'
+                BEGIN SELECT RAISE(ROLLBACK,'stop writer'); END""");
+        assertEquals(Status.UNKNOWN, waitFor(run(local -> local.land(response))).status());
+        assertEquals(Code.SESSION_INVALID, waitFor(runtime.pending(runtime.session())).problem().code());
+        assertEquals(Code.STATE_CONFLICT, waitFor(runtime.close(session)).problem().code());
+        var before = read(task.task());
+        assertTrue(before.busy());
+        assertEquals(CandidateRecord.State.PREPARING, before.candidate().state());
+        assertEquals(1, count("preparation WHERE state='HELD'"));
+        ddl("DROP TRIGGER lose_writer");
+        value(runtime.reconcile(session));
+        var row = read(task.task()).candidate();
+        assertEquals(before.candidate().candidateId(), row.candidateId());
+        assertSingle(row);
+        assertOriginal(row);
+        value(runtime.close(session));
+    }
+
+    @Test void int10AbandonedCoreWaitCannotPermanentlyBlockTheCoordinator() throws Exception {
+        var row = intent();
+        module.pause = true;
+        var stage = runtime.candidates().retain(command(row), incoming(row));
+        waitFor(module.attached);
+        try {
+            assertTrue(stage.toCompletableFuture().cancel(false));
+            assertEquals(Code.RESOURCE_BUSY, waitFor(runtime.reconcile(session)).problem().code());
+            assertTrue(read(row.taskId()).busy());
+        } finally {
+            module.proceed.complete(null);
+        }
+        assertEquals(key(row), value(stage).key());
+        value(runtime.reconcile(session));
+        assertSingle(row);
+        assertOriginal(row);
+    }
+
+    @Test void int15ReplacementBetweenVerificationAndCoreReadCannotBecomeTheCandidate() throws Exception {
+        var before = interruptPreparedWrite();
+        ddl("DROP TRIGGER refuse_prepared");
+        value(runtime.close(session));
+        session = value(runtime.open(null, session.project(), directory)).session();
+        module.swapBeforePrepare = true;
+        value(runtime.reconcile(session));
+        var rejected = read(before.task().taskId());
+        assertFailed(rejected);
+        assertEquals(Code.RESOURCE_UNREADABLE, lookup(rejected.candidate()).problem().code());
+        assertEquals(before.candidate().downloadedSha256(), rejected.candidate().downloadedSha256());
+        assertEquals(2, count("preparation WHERE state='RELEASED'"));
+        assertEquals(1, count("gen_call"));
+        assertEquals(0, calls());
+        var original = SqliteProjectStorage.inspect(directory, () -> sql().query(
+                "SELECT rel_path FROM resource WHERE sha256=?", r -> r.getString(1),
+                before.candidate().downloadedSha256()).getFirst());
+        assertArrayEquals(response.images().getFirst().bytes(), Files.readAllBytes(directory.resolve(original)));
+    }
+
+    @Test void int09InterruptedOldSessionCleanupCanRetryFromTheOriginalFailure() throws Exception {
+        var row = intent();
+        value(runtime.close(session));
+        session = value(runtime.open(null, session.project(), directory)).session();
+        var before = read(row.taskId());
+        refuseAcceptance();
+        assertNotEquals(Status.OK, waitFor(runtime.reconcile(session)).status());
+        assertEquals(before, read(row.taskId()));
+        assertEquals(Status.UNKNOWN, lookup(row).status());
+        ddl("DROP TRIGGER refuse_retain");
+        ddl("""
+                CREATE TRIGGER block_cleanup BEFORE UPDATE OF state ON gen_candidate
+                WHEN NEW.state='RETAIN_FAILED' BEGIN SELECT RAISE(ABORT,'cleanup'); END""");
+        assertEquals(Status.UNKNOWN, waitFor(runtime.reconcile(session)).status());
+        assertEquals(before, read(row.taskId()));
+        var failed = lookup(row);
+        assertEquals(Status.FAILED, failed.status());
+        assertEquals(1, count("operation WHERE action='RETAIN'"));
+        ddl("DROP TRIGGER block_cleanup");
+        value(runtime.reconcile(session));
+        assertFailed(read(row.taskId()));
+        assertEquals(failed, lookup(row));
+        assertEquals(1, count("operation WHERE action='RETAIN'"));
+        assertEquals(1, count("gen_call"));
+        assertEquals(0, calls());
+        assertOriginal(row);
     }
 }
