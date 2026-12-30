@@ -34,7 +34,7 @@ public final class InteractionProbe {
 
     private static void historical(EvidenceProbe screen, Session session, Ref output, Ref original) throws Exception {
         screen.open(EvidenceViews.at(View.TRACE, session, output));
-        fx(() -> { action(screen, "更正误记…").fire(); return null; });
+        fx(() -> { action(screen, "更正引用记录…").fire(); return null; });
         until(() -> choices(screen, Summary.class) != null);
         fx(() -> { action(screen, "更多资产").fire(); return null; });
         until(() -> choices(screen, Summary.class).getItems().size() > 40);
@@ -60,7 +60,7 @@ public final class InteractionProbe {
 
     public static void main(String[] args) throws Exception {
         var base = Files.createTempDirectory("pw-pages-");
-        Platform.startup(() -> {});
+        Platform.startup(() -> Platform.setImplicitExit(false));
         try (var runtime = new ProjectRuntime(base.resolve("catalog"), List.of())) {
             var story = DemoProject.seed(runtime, base.resolve("潮汐邮局"));
             var session = story.session();

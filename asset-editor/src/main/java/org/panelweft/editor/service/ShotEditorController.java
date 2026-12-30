@@ -433,7 +433,9 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         boolean readOnly = false;
         for (Summary summary : loaded.summaries()) {
             DraftId local = new DraftId(UUID.randomUUID());
-            rows.add(ShotRow.existing(local, summary.id(), summary.current(), summary.name()));
+            Ref base = summary.current();
+            if (wanted != null && wanted.equals(summary.id()) && exact != null) base = exact;
+            rows.add(ShotRow.existing(local, summary.id(), base, summary.name()));
             if (wanted != null && wanted.equals(summary.id())) {
                 select = local;
                 if (exact != null && !exact.equals(summary.current())) readOnly = true;
@@ -1083,8 +1085,8 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     /** Events invalidate any filter match; the local full order and edits are preserved. */
-    public void onExternalEvent(org.panelweft.api.Topic topic, Ref version) {
-        if (closed || !state.loaded()) return;
+    public boolean onExternalEvent(org.panelweft.api.Topic topic, Ref version) {
+        if (closed || !state.loaded()) return false;
         boolean relevant = topic == org.panelweft.api.Topic.ORDER_CHANGED;
         if (!relevant && version != null) {
             if (state.filterScript() != null && version.asset().equals(state.filterScript().asset())) relevant = true;
@@ -1093,7 +1095,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                         && version.asset().equals(row.base().asset())) relevant = true;
             }
         }
-        if (!relevant) return;
+        if (!relevant) return false;
         state.stale(true);
         if (state.filterActive()) {
             filterToken.invalidate();
@@ -1102,6 +1104,27 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             state.filterProblem(EditorResults.problem(Code.STALE_QUERY, "筛选依据已变化，请重读", null));
         }
         changed();
+        return true;
+    }
+
+    /** Flushes the current order/content drafts for a keep-draft leave; keeps input dirty. */
+    public CompletionStage<Result<Unit>> keepCurrent() {
+        if (closed || !state.loaded() || leaveBlocked() || !dirty()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        CompletionStage<Result<Unit>> chain = CompletableFuture.completedFuture(EditorResults.ok(Unit.DONE));
+        if (orderDrafts.dirty()) {
+            chain = chain.thenCompose(previous -> previous.status() == Status.OK
+                    ? orderDrafts.keepCurrent()
+                    : CompletableFuture.completedFuture(previous));
+        }
+        for (DraftCoordinator coordinator : contentDrafts.values()) {
+            if (!coordinator.dirty()) continue;
+            chain = chain.thenCompose(previous -> previous.status() == Status.OK
+                    ? coordinator.keepCurrent()
+                    : CompletableFuture.completedFuture(previous));
+        }
+        return chain;
     }
 
     // ---------------------------------------------------------------- reload / conflict

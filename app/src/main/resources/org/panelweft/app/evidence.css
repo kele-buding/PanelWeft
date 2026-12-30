@@ -111,3 +111,26 @@
     -fx-background-radius: 5;
     -fx-padding: 12;
 }
+
+/* The status follows the name. Unlike the actions below it has no button outline. */
+#dependency-current .badge, .trace-identity .badge.danger {
+    -fx-padding: 1 5; -fx-border-width: 0; -fx-background-radius: 3;
+}
+#dependency-current .badge.danger, .trace-identity .badge.danger {
+    -fx-background-color: transparent;
+    -fx-padding: 0 2; -fx-font-weight: bold;
+}
+.trace-identity .button.flat { -fx-padding: 3 5; }
+.graph-direction {
+    -fx-padding: 3 6; -fx-background-color: -pw-canvas; -fx-background-radius: 4;
+}
+.evidence .trace-split:vertical > .split-pane-divider {
+    -fx-padding: 4 0; -fx-background-color: -pw-line; -fx-background-insets: 3 0; -fx-cursor: v-resize;
+}
+.evidence .trace-split .vertical-grabber {
+    -fx-background-color: -pw-muted; -fx-padding: 1 18; -fx-background-radius: 2;
+}
+.evidence .trace-split:vertical > .split-pane-divider:hover,
+.evidence .trace-split:vertical > .split-pane-divider:pressed {
+    -fx-background-color: -pw-accent; -fx-background-insets: 1 0;
+}

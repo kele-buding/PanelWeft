@@ -1,194 +1,184 @@
 package org.panelweft.app;
 
 import java.util.*;
-import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.geometry.Side;
 import javafx.scene.Node;
 import javafx.scene.control.*;
 import javafx.scene.input.KeyCode;
+import javafx.scene.input.MouseButton;
 import javafx.scene.layout.*;
-import javafx.util.Duration;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
 
-/** Navigation only. All reads go through the public project and asset query services. */
-final class ResourcesTree implements PaneHandle {
+/** Browsing selection is local. Only the locate command follows the editor. */
+final class ResourcesTree implements SidePanelHandle {
     private final ProjectRuntime runtime;
     private final FxWorkbench host;
     private final Session session;
-    private final TreeItem<Row> project = new TreeItem<>();
-    private final TreeView<Row> tree = new TreeView<>(project);
-    private final TextField filter = new TextField();
-    private final Label status = Ui.label("", "muted");
-    private final Button next = new Button("加载更多");
+    private final TreeItem<Row> project;
+    private final TreeView<Row> tree;
+    private final Button category = Ui.button("", Icon.CLOSE, () -> showCategory(null));
+    private final Button locate = Ui.icon(Icon.LOCATE, "定位当前资产", this::reveal);
+    private final ContextMenu options = new ContextMenu();
     private final VBox root = new VBox(8);
     private final Map<Kind, TreeItem<Row>> groups = new EnumMap<>(Kind.class);
+    private final Map<Kind, Boolean> expanded = new EnumMap<>(Kind.class);
     private final Map<AssetId, TreeItem<Row>> entries = new HashMap<>();
-    private final PauseTransition pause = new PauseTransition(Duration.millis(160));
-    private final Subscription events;
-    private final EvidenceRead query;
-    private final EvidenceRead locate;
-    private Ref focus;
-    private Window cursor;
+    private final EvidenceRead lookup;
+    private final AssetSearch search;
+    private AssetId editor;
+    private AssetId pendingLocate;
+    private Kind kind;
     private boolean closed;
-    private boolean syncing;
-    private String term = "";
 
     private record Row(String title, Icon icon, Summary asset) {}
 
-    ResourcesTree(ProjectRuntime runtime, FxWorkbench host, Session session, Ref focus) {
+    ResourcesTree(ProjectRuntime runtime, FxWorkbench host, Session session) {
         this.runtime = runtime;
         this.host = host;
         this.session = session;
-        this.focus = focus;
-        query = new EvidenceRead(session, runtime::session, Platform::runLater);
-        locate = new EvidenceRead(session, runtime::session, Platform::runLater);
+        project = AssetSearch.projectRoot(host.projectNameProperty(), name -> new Row(name, Icon.FOLDER, null));
+        tree = new TreeView<>(project);
+        lookup = new EvidenceRead(session, runtime::session, Platform::runLater);
+        search = new AssetSearch(runtime, session, tree, "asset", this::render, this::cancelLocate);
         root.getStyleClass().addAll("tool-panel", "explorer");
-        var header = Ui.row(4, Ui.label("项目资源", "tool-title"), Ui.spacer(),
-                Ui.icon(Icon.LOCATE, "定位当前资产", this::reveal),
-                Ui.icon(Icon.REFRESH, "刷新资源", () -> read(true)));
-        filter.setPromptText("搜索项目资源");
-        filter.setAccessibleText("按名称搜索项目资源");
-        filter.setMinWidth(0);
-        HBox.setHgrow(filter, Priority.ALWAYS);
-        var clear = Ui.icon(Icon.CLOSE, "清除搜索", filter::clear);
-        clear.visibleProperty().bind(filter.textProperty().isNotEmpty());
-        clear.managedProperty().bind(clear.visibleProperty());
-        var search = Ui.row(4, Icon.SEARCH.node(), filter, clear);
-        search.getStyleClass().add("search-field");
-        pause.setOnFinished(e -> read(true));
-        filter.textProperty().addListener((p, old, value) -> {
-            query.invalidate();
-            locate.invalidate();
-            next.setDisable(true);
-            pause.playFromStart();
-        });
-        filter.setOnAction(e -> { pause.stop(); read(true); });
-        project.setValue(new Row("项目", Icon.FOLDER, null));
-        project.setExpanded(true);
-        runtime.current().thenAcceptAsync(result -> {
-            if (!closed && result.status() == Status.OK && session.equals(runtime.session().orElse(null))) {
-                result.value().ifPresent(ctx -> project.setValue(new Row(ctx.project().name(), Icon.FOLDER, null)));
-            }
-        }, Platform::runLater);
-        tree.setMinSize(0, 60);
-        tree.setPrefWidth(180);
+        search.field.setAccessibleText("按名称搜索项目资源");
+        search.field.textProperty().addListener((p, old, value) -> cancelLocate());
+        search.field.setOnAction(e -> search.submit(this::focusResult));
+        search.onDown(this::focusResult);
+        tree.setAccessibleText("项目资产");
         tree.setCellFactory(v -> new ResourceCell());
-        tree.getSelectionModel().selectedItemProperty().addListener((p, before, selected) -> {
-            if (closed || syncing || selected == null) return;
-            var asset = selected.getValue().asset();
-            this.focus = asset == null ? null : asset.current();
-            host.pick(this.focus);
-        });
         tree.setOnKeyPressed(e -> {
             if (e.getCode() == KeyCode.ENTER) {
                 var selected = tree.getSelectionModel().getSelectedItem();
-                if (selected != null && selected.getValue().asset() != null) open(selected.getValue().asset());
+                if (selected != null && selected.getValue().asset() != null) {
+                    open(selected.getValue().asset());
+                    e.consume();
+                }
             }
         });
-        VBox.setVgrow(tree, Priority.ALWAYS);
-        next.getStyleClass().add("flat");
-        next.managedProperty().bind(next.visibleProperty());
-        next.setOnAction(e -> read(cursor == null));
-        root.getChildren().addAll(header, search, tree, Ui.row(4, status, Ui.spacer(), next));
-        events = runtime.events().subscribe(Optional.of(session),
-                EnumSet.of(Topic.VERSION_CREATED, Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED,
-                        Topic.ISSUES_CHANGED, Topic.LINKS_CHANGED), e -> Platform.runLater(() -> {
-                    if (!closed) pause.playFromStart();
-                }));
-        read(true);
+        locate.setDisable(true);
+        options.getItems().addAll(item("展开全部分类", Icon.COLLAPSE, () -> expand(true)),
+                item("收起全部分类", Icon.EXPAND, () -> expand(false)));
+        category.getStyleClass().add("soft");
+        category.setContentDisplay(ContentDisplay.RIGHT);
+        category.setVisible(false);
+        category.managedProperty().bind(category.visibleProperty());
+        category.setMaxWidth(Double.MAX_VALUE);
+        root.getChildren().addAll(search.bar, category, tree, search.footer);
+        search.refresh();
     }
 
-    void search() { filter.requestFocus(); filter.selectAll(); }
+    @Override public List<Node> actions() {
+        var more = Ui.describe(new Button("", Icon.MORE.node()), "显示分类");
+        more.getStyleClass().add("icon-button");
+        more.setOnAction(e -> options.show(more, Side.BOTTOM, 0, 0));
+        return List.of(locate, Ui.icon(Icon.REFRESH, "刷新资源", search::refresh), more);
+    }
 
-    void select(Ref ref) {
-        if (Objects.equals(focus, ref) && tree.getSelectionModel().getSelectedItem() != null) return;
-        focus = ref;
-        syncing = true;
-        try {
-            selectAsset(ref);
-        } finally {
-            syncing = false;
+    @Override public void context(Location location) {
+        AssetId next = location == null || !session.equals(location.session()) ? null
+                : location.exact() == null ? location.asset() : location.exact().asset();
+        if (!Objects.equals(next, editor)) cancelLocate();
+        editor = next;
+        locate.setDisable(editor == null);
+    }
+
+    private void expand(boolean show) {
+        project.setExpanded(true);
+        groups.values().forEach(group -> group.setExpanded(show));
+    }
+
+    void search() {
+        search.field.requestFocus();
+        search.field.selectAll();
+    }
+
+    private void focusResult() {
+        for (int i = 0; i < tree.getExpandedItemCount(); i++) {
+            var row = tree.getTreeItem(i);
+            if (row != null && row.getValue().asset() != null) {
+                tree.requestFocus();
+                tree.getSelectionModel().select(row);
+                tree.scrollTo(i);
+                return;
+            }
         }
     }
 
-    private void selectAsset(Ref ref) {
-        if (ref == null) return;
-        var match = entries.get(ref.asset());
-        if (match == null) { tree.getSelectionModel().clearSelection(); return; }
-        match.getParent().setExpanded(true);
-        project.setExpanded(true);
-        tree.getSelectionModel().select(match);
-        int index = tree.getRow(match);
-        if (index >= 0 && tree.getExpandedItemCount() * 29 > tree.getHeight() && index > 10) tree.scrollTo(index - 5);
+    void showCategory(Kind selected) {
+        cancelLocate();
+        kind = selected;
+        category.setVisible(kind != null);
+        if (kind != null) {
+            category.setText("仅看" + EvidenceViews.kind(kind));
+            Ui.describe(category, "清除类型筛选，查看全部资产");
+        }
+        search.category(kind);
+    }
+
+    private void cancelLocate() {
+        pendingLocate = null;
+        lookup.invalidate();
     }
 
     private void reveal() {
-        if (focus == null) { search(); return; }
-        if (entries.containsKey(focus.asset())) {
-            select(focus);
-            tree.scrollTo(tree.getRow(entries.get(focus.asset())));
+        if (editor == null) return;
+        if (!tree.isDisable() && entries.containsKey(editor)) {
+            select(entries.get(editor));
+        } else if (tree.isDisable() || search.matching() || kind != null) {
+            showCategory(null);
+            pendingLocate = editor;
         } else {
-            var ref = focus;
-            locate.start(q -> runtime.queries().summary(q, ref.asset()), data -> {
-                if (!ref.equals(focus)) return;
-                if (!filter.getText().isBlank()) {
-                    filter.clear();
-                    pause.stop();
-                    read(true);
-                }
+            // The matching asset may be beyond the first revision-pinned page.
+            lookup.start(q -> runtime.queries().summary(q, editor), data -> {
                 add(data);
-                select(ref);
-                tree.scrollTo(tree.getRow(entries.get(ref.asset())));
-            }, code -> status.setText(Feedback.describe(code)));
+                select(entries.get(data.id()));
+            }, code -> search.status.setText(Feedback.describe(code)));
         }
     }
 
-    private void read(boolean reset) {
-        if (closed) return;
+    private void select(TreeItem<Row> row) {
+        project.setExpanded(true);
+        row.getParent().setExpanded(true);
+        tree.getSelectionModel().select(row);
+        tree.scrollTo(tree.getRow(row));
+    }
+
+    private void render(boolean reset, List<Summary> data) {
+        var selected = tree.getSelectionModel().getSelectedItem();
+        var asset = selected == null ? null : selected.getValue().asset();
         if (reset) {
-            term = filter.getText().strip();
-            cursor = null;
             entries.clear();
             groups.clear();
-            syncing = true;
-            try {
-                tree.getSelectionModel().clearSelection();
-                project.getChildren().clear();
-            } finally {
-                syncing = false;
-            }
+            tree.getSelectionModel().clearSelection();
+            project.getChildren().clear();
+            if (kind != null || search.matching()) project.setExpanded(true);
         }
-        status.setText("正在查询…");
-        next.setVisible(false);
-        query.start(q -> runtime.queries().search(cursor == null ? new Window(q, 0, 80, null) : cursor,
-                new Filter(null, term, Purpose.TRACE, true)), page -> {
-            page.items().forEach(this::add);
-            cursor = page.nextOffset() == null ? null : new Window(page.query(), page.nextOffset(), 80, page.revision());
-            status.setText(entries.isEmpty() ? "没有匹配的资源" : entries.size() + " 项资源");
-            next.setText("加载更多");
-            next.setDisable(false);
-            next.setVisible(cursor != null);
-            select(focus);
-        }, code -> {
-            status.setText(code == Code.STALE_QUERY ? "清单已变化" : "读取失败");
-            cursor = null;
-            next.setText("重新查询");
-            next.setVisible(true);
-            next.setDisable(false);
-        });
+        data.forEach(this::add);
+        if (pendingLocate != null && pendingLocate.equals(editor)) {
+            pendingLocate = null;
+            reveal();
+        } else if (reset && asset != null) {
+            var row = entries.get(asset.id());
+            if (row != null && tree.getRow(row) >= 0) tree.getSelectionModel().select(row);
+        }
     }
 
     private void add(Summary data) {
         var entry = new Row(data.name(), Icon.kind(data.kind()), data);
         if (entries.containsKey(data.id())) { entries.get(data.id()).setValue(entry); return; }
-        var folder = groups.computeIfAbsent(data.kind(), kind -> {
-            var group = new TreeItem<>(new Row(EvidenceViews.kind(kind), Icon.kind(kind), null));
-            group.setExpanded(!term.isEmpty() || switch (kind) {
+        var folder = groups.computeIfAbsent(data.kind(), type -> {
+            var group = new TreeItem<>(new Row(EvidenceViews.kind(type), Icon.kind(type), null));
+            boolean filtered = kind != null || search.matching();
+            group.setExpanded(filtered || expanded.getOrDefault(type, switch (type) {
                 case FRAME, SHOT, PAGE -> true;
                 default -> false;
-            });
-            project.getChildren().add(group);
+            }));
+            if (!filtered) group.expandedProperty().addListener((p, old, value) -> expanded.put(type, value));
+            int index = (int) groups.keySet().stream().filter(k -> k.compareTo(type) < 0).count();
+            project.getChildren().add(index, group);
             return group;
         });
         var child = new TreeItem<>(entry);
@@ -197,27 +187,63 @@ final class ResourcesTree implements PaneHandle {
     }
 
     private void open(Summary item) {
-        var view = item.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-        host.open(EvidenceViews.at(view, session, item.current())).thenAccept(answer -> {
-            if (answer.status() != Status.OK && !closed && !host.registered(view)) {
-                host.open(EvidenceViews.at(View.TRACE, session, item.current()));
-                host.notifyUser("编辑器尚未接入，已打开对应版本的依赖追溯", Optional.empty());
-            } else if (answer.status() != Status.OK && !closed && answer.problem().code() != Code.STALE_QUERY) {
-                host.notifyUser("打开失败，请核对原有选择", Optional.of(answer.problem()));
-            }
-        });
+        var editor = switch (item.kind()) {
+            case PAGE -> View.PAGE;
+            case FRAME -> host.registered(View.FRAME) ? View.FRAME : View.EDIT;
+            default -> View.EDIT;
+        };
+        if (!host.registered(editor)) navigate(View.HISTORY, item.current());
+        else if (editor == View.FRAME) navigate(editor, item.current());
+        else {
+            // Live editors bind to the asset. All read-only and context menu routes keep the exact version.
+            host.open(new Location(editor, session, item.id(), null, null, null,
+                    null, null, null, null, null, null)).thenAccept(this::opened);
+        }
+    }
+
+    private void navigate(View view, Ref ref) {
+        host.open(EvidenceViews.at(view, session, ref)).thenAccept(this::opened);
+    }
+
+    private void opened(Result<Unit> reply) {
+        if (!closed && reply.status() != Status.OK && reply.problem().code() != Code.STALE_QUERY) {
+            host.notifyUser("打开失败，请核对原有选择", Optional.of(reply.problem()));
+        }
+    }
+
+    private static MenuItem item(String text, Icon icon, Runnable action) {
+        var command = new MenuItem(text, icon.node());
+        command.setOnAction(e -> action.run());
+        return command;
+    }
+
+    private ContextMenu menu(Summary asset) {
+        var exact = asset.current();
+        String action = switch (asset.kind()) {
+            case IMAGE -> "预览图片";
+            case FRAME -> "预览与追加手修稿";
+            case NOVEL -> "编辑原文与章节";
+            case CHARACTER, SCENE, PROP -> "编辑设定";
+            default -> "查看版本详情";
+        };
+        var menu = new ContextMenu(item(action, Icon.kind(asset.kind()), () -> open(asset)), new SeparatorMenuItem(),
+                item("查看依赖图", Icon.GRAPH, () -> host.openGraph(EvidenceViews.at(View.TRACE, session, exact))
+                        .thenAccept(this::opened)),
+                item("依赖追溯", Icon.STACK, () -> navigate(View.TRACE, exact)),
+                item("查看版本历史", Icon.HISTORY, () -> navigate(View.HISTORY, exact)),
+                item("查看相关变更", Icon.REVIEW, () -> navigate(View.IMPACT, exact)));
+        if (host.registered(View.LIBRARY) && asset.kind() != Kind.FRAME && asset.kind() != Kind.IMAGE) {
+            menu.getItems().addAll(new SeparatorMenuItem(),
+                    item("在资产管理中查看", Icon.FOLDER, () -> navigate(View.LIBRARY, exact)));
+        }
+        return menu;
     }
 
     private final class ResourceCell extends TreeCell<Row> {
         ResourceCell() {
             setOnMouseClicked(e -> {
-                if (isEmpty() || getItem().asset() == null || e.getButton() != javafx.scene.input.MouseButton.PRIMARY) return;
-                var data = getItem().asset();
-                if (e.getClickCount() == 2) open(data);
-                else if (!data.current().equals(focus)) {
-                    focus = data.current();
-                    host.pick(focus);
-                }
+                if (e.getButton() == MouseButton.PRIMARY && e.getClickCount() == 2
+                        && !isEmpty() && getItem().asset() != null) open(getItem().asset());
             });
         }
 
@@ -233,46 +259,48 @@ final class ResourcesTree implements PaneHandle {
             label.setMinWidth(0);
             label.setMaxWidth(Double.MAX_VALUE);
             HBox.setHgrow(label, Priority.ALWAYS);
-            var box = Ui.row(6, row.icon().node(15), label);
+            var icon = row.icon().node(14);
+            if (asset != null) {
+                // The group already carries this icon. Keep room for the name at minimum dock width.
+                icon.visibleProperty().bind(tree.widthProperty().greaterThanOrEqualTo(195));
+                icon.managedProperty().bind(icon.visibleProperty());
+            }
+            var box = Ui.row(3, icon, label);
             box.setMinWidth(0);
             int depth = tree.getTreeItemLevel(getTreeItem());
-            box.prefWidthProperty().bind(tree.widthProperty().subtract(52 + 12 * depth));
+            box.prefWidthProperty().bind(tree.widthProperty().subtract(36 + 12 * depth));
             setGraphic(box);
             if (asset == null) {
                 setTooltip(new Tooltip(row.title()));
                 return;
             }
-            var exact = asset.current();
             boolean broken = asset.content() != Access.AVAILABLE && asset.content() != Access.UNCHECKED;
-            var state = !asset.active() ? "停用" : broken ? "内容异常" : !asset.problems().isEmpty() ? "有待核对的引用" : "";
+            var state = !asset.active() ? "已停用" : broken ? "内容异常" : !asset.problems().isEmpty() ? "有待核对的引用" : "";
             if (!state.isEmpty()) {
                 var warning = new Label("", Icon.WARNING.node(13));
                 warning.getStyleClass().add(broken || !asset.active() ? "error" : "warning");
+                warning.setTooltip(new Tooltip(state));
                 box.getChildren().add(warning);
             }
             var version = Ui.label("V" + asset.currentVersionNumber(), "muted");
             version.setMinWidth(Region.USE_PREF_SIZE);
             box.getChildren().add(version);
             setTooltip(new Tooltip(row.title() + "  V" + asset.currentVersionNumber() + "  " + state));
-            var trace = new MenuItem("查看依赖", Icon.HISTORY.node());
-            trace.setOnAction(e -> host.open(EvidenceViews.at(View.TRACE, session, exact)));
-            var graph = new MenuItem("打开依赖图", Icon.GRAPH.node());
-            graph.setOnAction(e -> host.graph(exact, null));
-            var issues = new MenuItem("查看影响", Icon.WARNING.node());
-            issues.setOnAction(e -> host.open(EvidenceViews.at(View.IMPACT, session, exact)));
-            var history = new MenuItem("版本历史与对照", Icon.HISTORY.node());
-            history.setOnAction(e -> host.open(EvidenceViews.at(View.HISTORY, session, exact)));
-            setContextMenu(new ContextMenu(graph, trace, issues, history));
+            setContextMenu(menu(asset));
         }
     }
 
     @Override public Node node() { return root; }
+    @Override public void deactivate() {
+        options.hide();
+        search.cancelSubmit();
+        cancelLocate();
+    }
     @Override public void close() {
         if (closed) return;
         closed = true;
-        events.close();
-        query.invalidate();
-        locate.invalidate();
-        pause.stop();
+        project.valueProperty().unbind();
+        deactivate();
+        search.close();
     }
 }

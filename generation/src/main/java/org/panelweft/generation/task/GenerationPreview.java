@@ -1,0 +1,62 @@
+package org.panelweft.generation.task;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import org.panelweft.api.Endpoint;
+import org.panelweft.api.Link;
+import org.panelweft.api.Parameters;
+import org.panelweft.api.Ref;
+import org.panelweft.api.Session;
+import org.panelweft.api.TaskId;
+import org.panelweft.generation.provider.ProbeView;
+
+/**
+ * Frozen confirmation snapshot. It is not a task and creates no formal asset. Every exact Ref,
+ * the final prompt, endpoint, parameters, configuration revision and verified capability
+ * revision are retained so dispatch cannot drift to a later current version.
+ */
+public record GenerationPreview(
+        TaskId taskId,
+        UUID previewId,
+        Session session,
+        Ref shot,
+        List<Link> selectedLinks,
+        Ref originalFrame,
+        String prompt,
+        List<PromptSegment> promptSegments,
+        String userPrompt,
+        Endpoint endpoint,
+        Parameters parameters,
+        long settingRevision,
+        long testedCapabilityRevision,
+        String costNotice,
+        ProbeView capability) {
+
+    public GenerationPreview {
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(previewId, "previewId");
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(shot, "shot");
+        selectedLinks = List.copyOf(selectedLinks);
+        promptSegments = List.copyOf(promptSegments);
+        Objects.requireNonNull(prompt, "prompt");
+        Objects.requireNonNull(userPrompt, "userPrompt");
+        Objects.requireNonNull(endpoint, "endpoint");
+        Objects.requireNonNull(parameters, "parameters");
+        Objects.requireNonNull(costNotice, "costNotice");
+        Objects.requireNonNull(capability, "capability");
+        if (prompt.isBlank() || promptSegments.isEmpty()) {
+            throw new IllegalArgumentException("empty preview");
+        }
+        if (settingRevision < 0 || testedCapabilityRevision < 0) {
+            throw new IllegalArgumentException("invalid revision");
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "GenerationPreview[redacted]";
+    }
+}

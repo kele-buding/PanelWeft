@@ -1,9 +1,11 @@
 package org.panelweft.editor.ui;
 
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Predicate;
 import javafx.scene.Node;
 import javafx.scene.control.Label;
 import javafx.scene.layout.VBox;
@@ -16,7 +18,8 @@ import org.panelweft.api.Edit;
 import org.panelweft.api.Event;
 import org.panelweft.api.Kind;
 import org.panelweft.api.NovelEdit;
-import org.panelweft.api.Problem;
+import org.panelweft.api.PendingOperation;
+import org.panelweft.api.Position;
 import org.panelweft.api.Query;
 import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
@@ -43,18 +46,21 @@ import org.panelweft.editor.service.PlanStepHandoff;
 import org.panelweft.editor.service.ScriptEditorController;
 import org.panelweft.editor.service.SettingsEditorController;
 import org.panelweft.editor.service.ShotEditorController;
+import org.panelweft.ui.Icon;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.TabAction;
+import org.panelweft.ui.Ui;
 import org.panelweft.ui.View;
 import org.panelweft.ui.Workbench;
 import org.panelweft.ui.WorkspaceTab;
 
 /**
- * EDIT tab container. Settings, novel, script and shot editors share the tab; plan/step
- * locations are handed to PlanStepHandoff (open only locates, explicit start activates).
- * Every controller keeps its own SaveCoordinator, and leave protection goes through one
- * LeaveCoordinator that binds discard consent to the exact draft and edit version.
+ * EDIT tab container. Settings (CHARACTER/SCENE/PROP), novel (NOVEL), script (SCRIPT) and
+ * shot (SHOT) editors share the tab; plan/step locations go through PlanStepHandoff so
+ * opening only locates and an explicit start is required before a stepped save. Draft
+ * restoration scans pending operations before the tab becomes ready, and leave protection
+ * keeps the workbench's save/keep/discard/cancel choices plus the editor LeaveCoordinator.
  */
 public final class EditTab implements WorkspaceTab {
     private static final Set<Topic> TOPICS = Set.of(Topic.VERSION_CREATED, Topic.CURRENT_CHANGED,
@@ -84,8 +90,11 @@ public final class EditTab implements WorkspaceTab {
     private ScriptEditorPane scriptPane;
     private ShotEditorPane shotPane;
     private boolean loaded;
+    private boolean restoring;
+    private boolean scanFailed;
     private boolean closed;
-    private boolean externalChange;
+    private Runnable changed = () -> { };
+    private Predicate<Ref> ownedElsewhere = ref -> false;
 
     public EditTab(EditorServices services, Workbench workbench, UiScheduler ui, Location target,
                    NewDraftIntentCache intents) {
@@ -105,7 +114,6 @@ public final class EditTab implements WorkspaceTab {
             handoff.load(target).whenComplete((result, error) -> ui.run(() -> {
                 if (closed) return;
                 onControllerChanged();
-                scanPending();
             }));
         }
         if (target.draft() != null) {
@@ -115,15 +123,13 @@ public final class EditTab implements WorkspaceTab {
                         services.queries(), services.drafts(), services.commands(), services.projects(),
                         ui, () -> !closed, this::onControllerChanged);
                 attachPlanStep(controller);
-                loaded = true;
-                render();
+                attachSettingsLoading();
             } else if (intent == Kind.SCRIPT) {
                 script = ScriptEditorController.newDraft(session, target.draft(), services.queries(),
                         services.structures(), services.commands(), services.drafts(), services.projects(),
                         ui, () -> !closed, this::onControllerChanged);
                 attachPlanStep(script);
-                loaded = true;
-                render();
+                awaitScript();
             } else if (intent == Kind.SHOT) {
                 shot = ShotEditorController.newOrderDraft(session, target.draft(), services.queries(),
                         services.structures(), services.commands(), services.drafts(), services.projects(),
@@ -131,6 +137,7 @@ public final class EditTab implements WorkspaceTab {
                 attachPlanStep(shot);
                 awaitShot();
             } else {
+                restoring = true;
                 dispatchDraft(target.draft());
             }
         } else {
@@ -150,6 +157,136 @@ public final class EditTab implements WorkspaceTab {
     public ShotEditorController shotController() { return shot; }
     public PlanStepHandoff handoff() { return handoff; }
     public LeaveCoordinator leaveCoordinator() { return leave; }
+
+    /** True for a plan/step-bound tab; routes reuse it only with the exact same Location. */
+    public boolean planBlocked() {
+        return handoff != null && handoff.planContext() && handoff.mode() != PlanMode.EXITED;
+    }
+
+    /** Window-local adapter for the workbench. No controller or stored draft is shared across tabs. */
+    public void onChanged(Runnable listener) {
+        if (!closed) changed = Objects.requireNonNull(listener);
+    }
+
+    public void otherWriter(Predicate<Ref> owner) {
+        if (!closed) ownedElsewhere = Objects.requireNonNull(owner);
+    }
+
+    public boolean isReadOnly() {
+        if (script != null) return script.readOnly();
+        if (shot != null) return shot.readOnly();
+        if (novel != null) return novel.readOnly();
+        return controller != null && controller.readOnly();
+    }
+
+    public boolean ready() { return loaded; }
+
+    public String displayTitle() {
+        if (!loaded || controller == null && novel == null && script == null && shot == null) return "编辑";
+        String name;
+        long version;
+        if (shot != null) {
+            ShotRow selected = shot.state().selectedRow();
+            name = selected != null && !selected.name().isBlank() ? selected.name() : "分镜";
+            version = 0;
+        } else if (script != null) {
+            name = script.state().name();
+            version = script.state().versionNumber();
+        } else if (novel != null) {
+            name = novel.state().name();
+            version = novel.state().versionNumber();
+        } else {
+            name = controller.state().name();
+            version = controller.state().versionNumber();
+        }
+        if (name == null || name.isBlank()) {
+            name = novel != null ? "原文"
+                    : script != null ? "新建脚本"
+                    : shot != null ? "分镜"
+                    : controller.kind() == null ? "编辑" : "新建" + EditorText.kind(controller.kind());
+        }
+        String suffix = isReadOnly() ? " · 只读" : location().draft() == null ? "" : " · 草稿";
+        return name + (version > 0 ? " V" + version : "") + suffix;
+    }
+
+    public Ref baseRef() {
+        if (shot != null) {
+            ShotRow selected = shot.state().selectedRow();
+            if (selected != null && selected.base() != null) return selected.base();
+            return shot.state().rows().stream().map(ShotRow::base).filter(Objects::nonNull).findFirst().orElse(null);
+        }
+        if (script != null) return script.base();
+        if (novel != null) return novel.baseN();
+        return controller != null ? controller.base() : null;
+    }
+
+    public DraftId draftId() {
+        if (shot != null) return shot.draftAddress() != null ? shot.draftAddress() : shot.orderDraftId();
+        if (script != null) return script.draftId();
+        if (novel != null) return novel.draftId();
+        if (controller != null) return controller.draftId();
+        return initial.draft();
+    }
+
+    public long sequence() {
+        if (script != null) return script.sequence();
+        if (shot != null) return shot.leaveVersion();
+        if (novel != null) return novel.sequence();
+        if (controller != null) return controller.sequence();
+        return 0;
+    }
+
+    public boolean leaveBlocked() {
+        if (restoring) return true;
+        if (handoff != null && handoff.busy()) return true;
+        if (script != null) return script.leaveBlocked();
+        if (shot != null) return shot.leaveBlocked();
+        if (novel != null) return novel.leaveBlocked();
+        return controller != null && controller.leaveBlocked();
+    }
+
+    /** Whole-project close must finish removing an untouched placeholder while its session is valid. */
+    public CompletionStage<Result<Unit>> cleanupPlaceholder() {
+        if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (leaveBlocked()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        if (controller != null && controller.isUntouchedPlaceholder()) {
+            return controller.cleanupPlaceholder();
+        }
+        if (script != null && script.isUntouchedPlaceholder()) {
+            return script.cleanupPlaceholder();
+        }
+        return EditorResults.completed(EditorResults.ok(Unit.DONE));
+    }
+
+    public boolean ownsPending(PendingOperation operation) {
+        if (closed || operation == null || !session.project().equals(operation.key().project())) {
+            return false;
+        }
+        if (restoring && operation.submitted() != null) {
+            return initial.draft().equals(operation.submitted().draft());
+        }
+        if (script != null) return script.saves().ownsPending(operation);
+        if (shot != null) return shot.saves().ownsPending(operation);
+        if (novel != null) return novel.saves().ownsPending(operation);
+        return controller != null && controller.saves().ownsPending(operation);
+    }
+
+    /** A successful flush keeps the draft dirty relative to the official version. */
+    public CompletionStage<Result<Unit>> keepDraft() {
+        if (closed || !loaded || isReadOnly() || leaveBlocked() || !dirty()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        long approved = sequence();
+        CompletionStage<Result<Unit>> stage;
+        if (script != null) stage = script.drafts().keepCurrent();
+        else if (shot != null) stage = shot.keepCurrent();
+        else if (novel != null) stage = novel.drafts().keepCurrent();
+        else if (controller != null) stage = controller.drafts().keepCurrent();
+        else return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        return stage.thenApply(result ->
+                closed || approved != sequence() || leaveBlocked()
+                        ? EditorResults.failed(Code.STATE_CONFLICT) : result);
+    }
 
     private void attachPlanStep(SettingsEditorController active) {
         if (handoff != null && active != null) active.saves().attachPlanStep(handoff);
@@ -171,9 +308,8 @@ public final class EditTab implements WorkspaceTab {
         ShotEditorController active = shot;
         active.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed || shot != active) return;
-            loaded = true;
-            render();
-            scanPending();
+            if (restoring) scanPending();
+            else finishLoading();
         }));
     }
 
@@ -181,9 +317,8 @@ public final class EditTab implements WorkspaceTab {
         ScriptEditorController active = script;
         active.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed || script != active) return;
-            loaded = true;
-            render();
-            scanPending();
+            if (restoring) scanPending();
+            else finishLoading();
         }));
     }
 
@@ -198,8 +333,7 @@ public final class EditTab implements WorkspaceTab {
                         if (initial.asset() != null && (book.base() == null || !initial.asset().equals(book.base().asset()))
                                 || initial.exact() != null && !initial.exact().equals(book.base())) {
                             workbench.notifyUser("整书草稿与定位资产不符，请核对草稿", Optional.empty());
-                            loaded = true;
-                            render();
+                            finishLoading();
                             return;
                         }
                         openNovelDraft(draftId);
@@ -272,9 +406,8 @@ public final class EditTab implements WorkspaceTab {
                     return;
                 }
             }
-            loaded = true;
-            render();
-            scanPending();
+            if (restoring) scanPending();
+            else finishLoading();
         }));
     }
 
@@ -286,9 +419,7 @@ public final class EditTab implements WorkspaceTab {
         attachPlanStep(novel);
         novel.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed) return;
-            loaded = true;
-            render();
-            scanPending();
+            finishLoading();
         }));
     }
 
@@ -300,8 +431,6 @@ public final class EditTab implements WorkspaceTab {
         attachPlanStep(novel);
         novel.loading().whenComplete((ignored, error) -> ui.run(() -> {
             if (closed) return;
-            loaded = true;
-            render();
             scanPending();
         }));
     }
@@ -339,7 +468,8 @@ public final class EditTab implements WorkspaceTab {
         else if (scriptPane != null && script != null) scriptPane.refresh();
         else if (shotPane != null && shot != null) shotPane.refresh();
         else if (pane != null && controller != null) pane.refresh();
-        else if (root != null && loaded) render();
+        else if (root != null) render();
+        changed.run();
     }
 
     private void onEvent(Event event) {
@@ -348,84 +478,89 @@ public final class EditTab implements WorkspaceTab {
                 && event.subject() != null && event.subject().equals(handoff.stepId()) && !handoff.busy()) {
             handoff.reloadPlan().whenComplete((result, error) -> ui.run(this::onControllerChanged));
         }
-        if (controller != null && novel == null && script == null && shot == null) {
-            if (controller.kind() == null || !NewDraftIntentCache.isSettings(controller.kind())) return;
-            if (controller.assetId() == null) return;
-            if (event.version() == null || !event.version().asset().equals(controller.assetId())) return;
-            if (controller.readOnly()) {
-                controller.refreshPinned();
-                return;
+        if (shot != null) {
+            boolean relevant = shot.onExternalEvent(event.topic(), event.version());
+            if (relevant && !shot.dirty() && !shot.leaveBlocked() && !shot.state().filterActive()) {
+                shot.refreshOrder();
             }
-            if (controller.dirty() || controller.saving() || controller.hasPendingUnknown()) {
-                externalChange = true;
-                return;
-            }
-            controller.refreshFromCurrent();
             return;
         }
-        if (novel != null && event.version() != null && novel.assetId() != null
-                && event.version().asset().equals(novel.assetId())) {
-            if (novel.readOnly()) return;
-            if (novel.dirty() || novel.saving() || novel.hasPendingUnknown()) {
-                externalChange = true;
-                return;
-            }
-            if (novel.load(event.version()) == null) return;
-            return;
-        }
-        if (script != null && event.version() != null && script.assetId() != null
-                && event.version().asset().equals(script.assetId())) {
+        if (script != null) {
+            if (event.version() == null || script.assetId() == null
+                    || !event.version().asset().equals(script.assetId())) return;
             if (script.readOnly()) {
                 script.refreshPinned();
                 return;
             }
-            if (script.dirty() || script.saving() || script.hasPendingUnknown()) {
-                externalChange = true;
-                return;
-            }
-            script.refreshFromCurrent();
+            if (script.dirty() || leaveBlocked()) return;
+            script.refreshFromCurrent(ownedElsewhere);
             return;
         }
-        if (shot != null && shot.loaded()) {
-            shot.onExternalEvent(event.topic(), event.version());
-            if (!shot.dirty() && !shot.saving() && !shot.hasPendingUnknown()
-                    && !shot.state().filterActive()
-                    && (event.topic() == Topic.ORDER_CHANGED || event.version() != null)) {
-                shot.refreshOrder();
+        if (novel != null) {
+            if (event.topic() == Topic.CURRENT_CHANGED && event.version() != null
+                    && event.version().asset().equals(novel.assetId())) {
+                novel.refreshPointer();
             }
+            return;
         }
+        if (controller == null) return;
+        if (controller.kind() == null || !NewDraftIntentCache.isSettings(controller.kind())) return;
+        if (controller.assetId() == null) return;
+        if (event.version() == null || !event.version().asset().equals(controller.assetId())) return;
+        if (controller.readOnly()) {
+            // A pinned historical version re-reads its own exact ref and keeps content/readOnly/location.
+            controller.refreshPinned();
+            return;
+        }
+        if (controller.dirty() || leaveBlocked()) return;
+        controller.refreshFromCurrent(ownedElsewhere);
     }
 
+    private void finishLoading() {
+        restoring = false;
+        loaded = true;
+        render();
+        changed.run();
+    }
+
+    /** A restored draft may already own a committed or uncertain operation. Never resubmit it. */
     private void scanPending() {
-        if (closed || recovery == null) return;
-        recovery.scan().whenComplete((result, error) -> ui.run(() -> {
-            if (closed || result == null || result.status() != Status.OK) return;
+        if (closed || !restoring) return;
+        scanFailed = false;
+        render();
+        ui.deliver(recovery::scan).whenComplete((result, error) -> ui.run(() -> {
+            if (closed || !restoring) return;
+            if (error != null || result == null || result.status() != Status.OK) {
+                scanFailed = true;
+                render();
+                changed.run();
+                return;
+            }
+            // recover() installs the original key synchronously before starting receipt lookup.
+            // From then on the editor itself protects the pending operation and offers verification.
             for (var operation : result.value()) {
                 if (operation.key().action() == Action.SAVE_ASSET) {
                     if (controller != null && controller.ownsPending(operation)) {
-                        if (controller.hasPendingUnknown()) return;
-                        controller.recover(operation);
-                        return;
+                        if (!controller.hasPendingUnknown()) controller.recover(operation);
+                        break;
                     }
                     if (script != null && script.ownsPending(operation)) {
-                        if (script.hasPendingUnknown()) return;
-                        script.recover(operation);
-                        return;
+                        if (!script.hasPendingUnknown()) script.recover(operation);
+                        break;
                     }
                 }
                 if (novel != null && operation.key().action() == Action.SAVE_NOVEL) {
                     if (!novel.ownsPending(operation)) continue;
-                    if (novel.hasPendingUnknown()) return;
-                    novel.recover(operation);
-                    return;
+                    if (!novel.hasPendingUnknown()) novel.recover(operation);
+                    break;
                 }
                 if (shot != null && operation.key().action() == Action.SAVE_SHOTS) {
                     if (!shot.ownsPending(operation)) continue;
-                    if (shot.hasPendingUnknown()) return;
-                    shot.recover(operation);
-                    return;
+                    if (!shot.hasPendingUnknown()) shot.recover(operation);
+                    break;
                 }
             }
+            finishLoading();
         }));
     }
 
@@ -433,6 +568,7 @@ public final class EditTab implements WorkspaceTab {
     public Node content() {
         if (root == null) {
             root = new VBox(10);
+            root.setMinSize(0, 0);
             placeholder = new Label("正在加载…");
             placeholder.setWrapText(true);
             placeholder.getStyleClass().add("muted");
@@ -445,9 +581,15 @@ public final class EditTab implements WorkspaceTab {
     private void render() {
         if (root == null || closed) return;
         if (!loaded) {
-            placeholder.setText("正在加载…");
-            placeholder.getStyleClass().setAll("muted");
-            root.getChildren().setAll(placeholder);
+            if (scanFailed) {
+                placeholder.setText("无法核对上次保存结果。草稿已保留，请重试后继续编辑。");
+                placeholder.getStyleClass().setAll("error");
+                root.getChildren().setAll(placeholder, Ui.button("重试核对", Icon.REFRESH, this::retryScan));
+            } else {
+                placeholder.setText(restoring ? "正在恢复草稿并核对上次保存结果…" : "正在加载…");
+                placeholder.getStyleClass().setAll("muted");
+                root.getChildren().setAll(placeholder);
+            }
             return;
         }
         if (novel != null) {
@@ -457,9 +599,11 @@ public final class EditTab implements WorkspaceTab {
                 root.getChildren().setAll(placeholder);
                 return;
             }
-            if (novelPane == null) novelPane = new NovelEditorPane(novel, workbench);
+            if (novelPane == null) {
+                novelPane = new NovelEditorPane(novel, workbench);
+                root.getChildren().setAll(EditorLayout.scroll(novelPane));
+            }
             novelPane.refresh();
-            root.getChildren().setAll(novelPane);
             return;
         }
         if (script != null) {
@@ -469,9 +613,11 @@ public final class EditTab implements WorkspaceTab {
                 root.getChildren().setAll(placeholder);
                 return;
             }
-            if (scriptPane == null) scriptPane = new ScriptEditorPane(script, workbench, previews);
+            if (scriptPane == null) {
+                scriptPane = new ScriptEditorPane(script, workbench, previews);
+                root.getChildren().setAll(EditorLayout.scroll(scriptPane));
+            }
             scriptPane.refresh();
-            root.getChildren().setAll(scriptPane);
             return;
         }
         if (shot != null) {
@@ -481,9 +627,11 @@ public final class EditTab implements WorkspaceTab {
                 root.getChildren().setAll(placeholder);
                 return;
             }
-            if (shotPane == null) shotPane = new ShotEditorPane(shot, workbench, previews);
+            if (shotPane == null) {
+                shotPane = new ShotEditorPane(shot, workbench, previews);
+                root.getChildren().setAll(EditorLayout.scroll(shotPane));
+            }
             shotPane.refresh();
-            root.getChildren().setAll(shotPane);
             return;
         }
         if (controller == null) {
@@ -494,9 +642,11 @@ public final class EditTab implements WorkspaceTab {
         }
         Kind kind = controller.kind();
         if (kind != null && NewDraftIntentCache.isSettings(kind)) {
-            if (pane == null) pane = new SettingsEditorPane(controller, workbench, previews);
+            if (pane == null) {
+                pane = new SettingsEditorPane(controller, workbench, previews);
+                root.getChildren().setAll(EditorLayout.scroll(pane));
+            }
             pane.refresh();
-            root.getChildren().setAll(pane);
             return;
         }
         root.getChildren().setAll(placeholder);
@@ -521,8 +671,7 @@ public final class EditTab implements WorkspaceTab {
         return handoff != null && handoff.planContext() && handoff.mode() != PlanMode.EXITED ? handoff.stepId() : null;
     }
 
-    private Location edit(AssetId asset, Ref exact, DraftId draft, org.panelweft.api.Position position,
-                          String linkPosition) {
+    private Location at(AssetId asset, Ref exact, DraftId draft, Position position, String linkPosition) {
         return new Location(View.EDIT, session, asset, exact, null, draft, position, linkPosition, null, null,
                 planForLocation(), stepForLocation());
     }
@@ -530,149 +679,144 @@ public final class EditTab implements WorkspaceTab {
     @Override
     public Location location() {
         if (script != null) {
-            if (script.draftIdentity()) return edit(null, null, script.draftId(), null, null);
+            if (script.draftIdentity()) return at(null, null, script.draftId(), null, null);
             if (!script.loaded()) return initial;
-            Ref exact = script.readOnly() || initial.exact() != null ? script.base() : null;
-            return edit(script.assetId(), exact, null, exact == null ? null : initial.position(),
+            Ref exact;
+            if (script.readOnly() && script.base() != null) {
+                exact = script.base();
+            } else if (initial.exact() != null) {
+                Ref base = script.base();
+                exact = base != null && !base.equals(initial.exact()) ? base : initial.exact();
+            } else {
+                exact = null;
+            }
+            return at(script.assetId(), exact, null, exact == null ? null : initial.position(),
                     exact == null ? null : initial.linkPosition());
         }
         if (shot != null) {
             if (shot.draftIdentity() && shot.draftAddress() != null) {
-                return edit(null, null, shot.draftAddress(), null, null);
+                return at(null, null, shot.draftAddress(), null, null);
             }
             if (!shot.loaded()) return initial;
             ShotRow selected = shot.state().selectedRow();
-            if (selected != null && selected.assetId() != null) {
-                return edit(selected.assetId(), selected.base(), null, null, null);
+            if (selected == null || selected.assetId() == null) {
+                selected = shot.state().rows().stream().filter(row -> row.assetId() != null).findFirst().orElse(null);
             }
-            ShotRow first = shot.state().rows().stream().filter(r -> r.assetId() != null).findFirst().orElse(null);
-            if (first != null) return edit(first.assetId(), first.base(), null, null, null);
-            if (initial.draft() != null) return edit(null, null, initial.draft(), null, null);
-            return edit(initial.asset(), initial.exact(), null, initial.position(), initial.linkPosition());
+            if (selected != null) {
+                boolean sameExact = initial.exact() != null && initial.exact().equals(selected.base());
+                return at(selected.assetId(), selected.base(), null,
+                        sameExact ? initial.position() : null, sameExact ? initial.linkPosition() : null);
+            }
+            if (initial.draft() != null) return at(null, null, initial.draft(), null, null);
+            return initial;
         }
         if (novel != null) {
-            if (novel.draftIdentity()) return edit(null, null, novel.draftId(), null, null);
+            if (novel.draftIdentity()) return at(null, null, novel.draftId(), null, null);
             if (!novel.loaded()) return initial;
+            // ResourcesTree and the library both open the current novel by exact ref. An asset-only
+            // route remains asset-only. A pinned historical tab never follows the current pointer.
             Ref exact = null;
             if (novel.readOnly() || initial.exact() != null || initial.draft() != null) exact = novel.baseN();
-            return edit(novel.assetId(), exact, null, exact == null ? null : initial.position(),
+            return at(novel.assetId(), exact, null, exact == null ? null : initial.position(),
                     exact == null ? null : initial.linkPosition());
         }
         if (controller == null) {
-            if (initial.draft() != null) return edit(null, null, initial.draft(), null, null);
+            if (initial.draft() != null) return at(null, null, initial.draft(), null, null);
             return initial;
         }
-        if (controller.draftIdentity()) return edit(null, null, controller.draftId(), null, null);
+        if (controller.draftIdentity()) return at(null, null, controller.draftId(), null, null);
         AssetId asset = controller.assetId() != null ? controller.assetId()
                 : initial.asset() != null ? initial.asset()
                 : initial.exact() != null ? initial.exact().asset() : null;
         Ref exact;
-        if (controller.readOnly() && initial.exact() != null) {
-            exact = initial.exact();
+        if (controller.readOnly() && controller.base() != null) {
+            exact = controller.base();
         } else if (initial.exact() != null) {
+            // Editable tab opened with an exact ref (e.g. resource tree double-click): keep an exact
+            // identity so the same current ref reuses this tab; follow the saved base after a commit.
             Ref base = controller.base();
             exact = base != null && !base.equals(initial.exact()) ? base : initial.exact();
         } else {
             exact = null;
         }
-        return edit(asset, exact, null, exact == null ? null : initial.position(),
-                exact == null ? null : initial.linkPosition());
+        var position = exact == null ? null : initial.position();
+        var linkPosition = exact == null ? null : initial.linkPosition();
+        return at(asset, exact, null, position, linkPosition);
     }
 
     @Override
     public void activate(Location target) {
-        if (closed || target == null) return;
-        if (target.view() != View.EDIT || !session.equals(target.session())) return;
-        if (script != null) {
-            if (target.draft() != null && !target.draft().equals(script.draftId())) {
-                workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
-                return;
+        if (closed) return;
+        if (target != null) {
+            if (target.view() != View.EDIT || !session.equals(target.session())) return;
+            if (script != null) {
+                if (target.draft() != null && !target.draft().equals(script.draftId())) {
+                    workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
+                    return;
+                }
+                if (target.asset() != null && script.assetId() != null && !target.asset().equals(script.assetId())) {
+                    workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
+                    return;
+                }
             }
-            if (target.asset() != null && script.assetId() != null && !target.asset().equals(script.assetId())) {
-                workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
-                return;
+            if (shot != null) {
+                if (target.draft() != null && !target.draft().equals(shot.draftAddress())
+                        && !shot.ownsPendingDraft(target.draft())) {
+                    workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
+                    return;
+                }
+                if (target.asset() != null && shot.state().rows().stream()
+                        .noneMatch(row -> target.asset().equals(row.assetId()))) {
+                    workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
+                    return;
+                }
             }
-            scriptPane.refresh();
-            return;
-        }
-        if (shot != null) {
-            if (target.draft() != null && !target.draft().equals(shot.draftAddress())
-                    && !shot.ownsPendingDraft(target.draft())) {
-                workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
-                return;
+            if (controller != null) {
+                if (target.draft() != null && !target.draft().equals(controller.draftId())) {
+                    workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
+                    return;
+                }
+                if (target.asset() != null && controller.assetId() != null
+                        && !target.asset().equals(controller.assetId())) {
+                    workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
+                    return;
+                }
             }
-            if (target.asset() != null && shot.state().rows().stream()
-                    .noneMatch(row -> target.asset().equals(row.assetId()))) {
-                workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
-                return;
-            }
-            shotPane.refresh();
-            return;
-        }
-        if (controller != null) {
-            if (target.draft() != null && !target.draft().equals(controller.draftId())) {
-                workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
-                return;
-            }
-            if (target.asset() != null && controller.assetId() != null
-                    && !target.asset().equals(controller.assetId())) {
-                workbench.notifyUser("当前标签正在编辑另一项资产", Optional.empty());
-                return;
-            }
-        }
-        if (novel != null) {
-            if (target.draft() != null && !target.draft().equals(novel.draftId())) {
-                workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
-                return;
-            }
-            Location current = location();
-            if (target.exact() != null && !target.exact().equals(current.exact())
-                    || novel.readOnly() && target.exact() == null
-                    || current.draft() != null && target.draft() == null
-                    || target.asset() != null && novel.assetId() != null && !target.asset().equals(novel.assetId())) {
-                workbench.notifyUser("目标与当前原文版本不同，请另开对应版本", Optional.empty());
-                return;
+            if (novel != null) {
+                if (target.draft() != null && !target.draft().equals(novel.draftId())) {
+                    workbench.notifyUser("当前标签正在编辑另一份草稿，请先保存或放弃后再切换", Optional.empty());
+                    return;
+                }
+                Location current = location();
+                if (target.exact() != null && !target.exact().equals(current.exact())
+                        || novel.readOnly() && target.exact() == null
+                        || current.draft() != null && target.draft() == null
+                        || target.asset() != null && novel.assetId() != null && !target.asset().equals(novel.assetId())) {
+                    workbench.notifyUser("目标与当前原文版本不同，请另开对应版本", Optional.empty());
+                    return;
+                }
             }
         }
-        if (novelPane != null) novelPane.refresh();
+        if (scanFailed) retryScan();
+        else if (novelPane != null) novelPane.refresh();
         else if (scriptPane != null) scriptPane.refresh();
         else if (shotPane != null) shotPane.refresh();
         else if (pane != null) pane.refresh();
     }
 
+    private void retryScan() {
+        if (scanFailed) scanPending();
+    }
+
     @Override public void deactivate() { }
-
-    private boolean activeLeaveBlocked() {
-        if (script != null) return script.leaveBlocked();
-        if (shot != null) return shot.leaveBlocked();
-        if (novel != null) return novel.leaveBlocked();
-        if (controller != null) return controller.leaveBlocked();
-        return false;
-    }
-
-    private DraftId activeDraftId() {
-        if (script != null) return script.draftId();
-        if (shot != null) return shot.orderDraftId();
-        if (novel != null) return novel.draftId();
-        if (controller != null) return controller.draftId();
-        return null;
-    }
-
-    private long activeLeaveVersion() {
-        if (script != null) return script.sequence();
-        if (shot != null) return shot.leaveVersion();
-        if (novel != null) return novel.sequence();
-        if (controller != null) return controller.sequence();
-        return 0;
-    }
 
     @Override
     public boolean dirty() {
-        if (script != null) return script.dirty() || script.hasPendingUnknown();
-        if (shot != null) return shot.dirty() || shot.hasPendingUnknown();
-        if (novel != null) return novel.dirty() || novel.leaveBlocked();
-        if (controller != null) return controller.dirty() || controller.hasPendingUnknown();
-        return handoff != null && handoff.busy();
+        if (leaveBlocked()) return true;
+        if (script != null) return script.dirty();
+        if (shot != null) return shot.dirty();
+        if (novel != null) return novel.dirty();
+        return controller != null && controller.dirty();
     }
 
     private boolean handoffAllowsSave() {
@@ -688,7 +832,7 @@ public final class EditTab implements WorkspaceTab {
 
     @Override
     public Set<TabAction> enabled() {
-        if (!handoffAllowsSave()) return Set.of();
+        if (closed || !loaded || !handoffAllowsSave()) return Set.of();
         return canSaveActive() ? Set.of(TabAction.SAVE) : Set.of();
     }
 
@@ -701,13 +845,35 @@ public final class EditTab implements WorkspaceTab {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, reason));
         }
         CompletionStage<Result<Receipt>> stage;
-        if (script != null) stage = script.save();
-        else if (shot != null) stage = shot.save();
-        else if (novel != null) stage = novel.save();
-        else stage = controller.save();
-        return stage.thenApply(result -> result.status() == Status.OK
-                ? EditorResults.ok(Unit.DONE)
-                : new Result<Unit>(result.status(), null, result.problem()));
+        org.panelweft.editor.service.SaveCoordinator saves;
+        if (script != null) {
+            stage = script.save();
+            saves = script.saves();
+        } else if (shot != null) {
+            stage = shot.save();
+            saves = shot.saves();
+        } else if (novel != null) {
+            stage = novel.save();
+            saves = novel.saves();
+        } else {
+            stage = controller.save();
+            saves = controller.saves();
+        }
+        return stage.thenCompose(result -> {
+            if (result.status() != Status.OK) {
+                return EditorResults.completed(new Result<Unit>(result.status(), null, result.problem()));
+            }
+            var key = result.value().key();
+            return saves.awaitDelivery(key).thenApply(delivery -> {
+                // The business result is final. A failed acknowledgement keeps the page open
+                // via dirty()/leaveBlocked(), and can only be retried with this operation key.
+                if (!closed && delivery.status() != Status.OK && saves.pendingAcknowledgements().contains(key)) {
+                    workbench.notifyUser("版本已保存，结果确认失败，请重试确认交付", Optional.empty());
+                    return EditorResults.ok(Unit.DONE);
+                }
+                return delivery;
+            });
+        });
     }
 
     /** UI/test choice for the leave three-way dialog; consumed by the next requestLeave. */
@@ -715,34 +881,41 @@ public final class EditTab implements WorkspaceTab {
         leave.choose(choice);
     }
 
+    private DraftId activeDraftId() {
+        if (script != null) return script.draftId();
+        if (shot != null) return shot.orderDraftId();
+        if (novel != null) return novel.draftId();
+        if (controller != null) return controller.draftId();
+        return initial.draft();
+    }
+
     @Override
     public CompletionStage<Result<Leave>> requestLeave() {
         if (closed) return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
-        boolean blocked = activeLeaveBlocked() || handoff != null && handoff.busy();
-        if (blocked) {
-            workbench.notifyUser(handoff != null && handoff.busy()
-                    ? "计划步骤有在途或待核对的反馈，请先核对原操作" : "请等待保存完成，或先核对原操作并确认交付",
-                    Optional.empty());
+        if (restoring) {
+            workbench.notifyUser(scanFailed ? "请先重试核对上次保存结果" : "请等待草稿恢复完成", Optional.empty());
+            return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
+        }
+        if (leaveBlocked()) {
+            workbench.notifyUser("请等待保存完成，或先核对原操作并确认交付", Optional.empty());
             leave.clearChoice();
             return EditorResults.completed(EditorResults.ok(Leave.CANCEL));
         }
-        boolean dirty = dirty();
-        if (!dirty) {
+        if (!dirty()) {
             leave.clearChoice();
             return EditorResults.completed(EditorResults.ok(Leave.CLEAN));
         }
         boolean canSave = enabled().contains(TabAction.SAVE);
-        return EditorResults.completed(leave.requestLeave(false, true, canSave, activeDraftId(),
-                activeLeaveVersion()));
+        return EditorResults.completed(leave.requestLeave(false, true, canSave, activeDraftId(), sequence()));
     }
 
     @Override
     public CompletionStage<Result<Unit>> discardConfirmed() {
-        if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (activeLeaveBlocked() || handoff != null && handoff.busy()) {
+        if (closed || restoring) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        if (leaveBlocked()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
         }
-        Result<Unit> consent = leave.confirmDiscard(activeDraftId(), activeLeaveVersion());
+        Result<Unit> consent = leave.confirmDiscard(activeDraftId(), sequence());
         if (consent.status() != Status.OK) return EditorResults.completed(consent);
         if (script != null) return script.discardConfirmed();
         if (shot != null) return shot.discardConfirmed();
@@ -757,8 +930,11 @@ public final class EditTab implements WorkspaceTab {
     public void close() {
         if (closed) return;
         closed = true;
+        changed = () -> { };
+        ownedElsewhere = ref -> false;
         dispatchToken.invalidate();
         router.close();
+        if (pane != null) pane.dispose();
         if (previews != null) previews.close();
         if (controller != null) controller.close();
         if (novel != null) novel.close();

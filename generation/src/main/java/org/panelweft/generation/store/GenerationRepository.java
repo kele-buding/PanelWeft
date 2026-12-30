@@ -1,0 +1,826 @@
+package org.panelweft.generation.store;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import org.panelweft.api.Access;
+import org.panelweft.api.AssetId;
+import org.panelweft.api.CandidateId;
+import org.panelweft.api.Endpoint;
+import org.panelweft.api.Media;
+import org.panelweft.api.Mode;
+import org.panelweft.api.OperationId;
+import org.panelweft.api.Parameters;
+import org.panelweft.api.PreparationId;
+import org.panelweft.api.ProjectId;
+import org.panelweft.api.Ref;
+import org.panelweft.api.ResourceId;
+import org.panelweft.api.Session;
+import org.panelweft.api.Support;
+import org.panelweft.api.TaskId;
+import org.panelweft.api.Use;
+import org.panelweft.api.VersionId;
+import org.panelweft.generation.api.TaskState;
+
+import static org.panelweft.persistence.SqliteProjectStorage.sql;
+
+/**
+ * B-owned persistence. Methods must run inside a {@link org.panelweft.persistence.ProjectTransactions}
+ * callback; all SQL is fixed and every caller value is bound. This class never reads or writes
+ * Core tables and never opens a connection.
+ */
+public final class GenerationRepository {
+
+    /**
+     * Insert the immutable confirmation aggregate. A duplicate project/operation key (or any
+     * conflicting primary key) is rejected without touching existing rows.
+     */
+    public boolean insertConfirmation(Session session, TaskRecord task, List<TaskInputRecord> inputs,
+                                      AttemptRecord attempt) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(task, "task");
+        Objects.requireNonNull(inputs, "inputs");
+        Objects.requireNonNull(attempt, "attempt");
+        if (!task.projectId().equals(session.project())) {
+            throw new IllegalArgumentException("task does not belong to the current project");
+        }
+        if (task.state() != TaskState.QUEUED || task.currentAttemptNo() != 1) {
+            throw new IllegalArgumentException("a confirmation starts queued at attempt 1");
+        }
+        if (attempt.attemptNo() != 1 || !attempt.taskId().equals(task.taskId())
+                || attempt.phase() != AttemptRecord.Phase.PREPARED
+                || attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.NOT_SENT
+                || attempt.deliveryState() != AttemptRecord.DeliveryState.NOT_STARTED
+                || !attempt.operationId().equals(task.submitOperationId())
+                || !Objects.equals(attempt.planId(), task.planId())
+                || !Objects.equals(attempt.planStepId(), task.planStepId())
+                || !attempt.confirmedAt().equals(task.confirmedAt())) {
+            throw new IllegalArgumentException("invalid first attempt for confirmation");
+        }
+        if (inputs.isEmpty()) {
+            throw new IllegalArgumentException("at least a source input is required");
+        }
+        for (int index = 0; index < inputs.size(); index++) {
+            TaskInputRecord input = inputs.get(index);
+            if (!input.taskId().equals(task.taskId()) || input.ordinal() != index + 1) {
+                throw new IllegalArgumentException("inputs must be ordered and belong to the task");
+            }
+        }
+        TaskInputRecord first = inputs.getFirst();
+        if (first.useKind() != Use.SOURCE || !first.position().equals("shot")) {
+            throw new IllegalArgumentException("the first input must be the shot source");
+        }
+
+        int insertedTask = sql().update("""
+                INSERT INTO gen_task(
+                    task_id,project_id,submit_operation_id,state,plan_id,plan_step_id,
+                    shot_asset_id,shot_version_id,original_frame_asset_id,original_frame_version_id,
+                    endpoint_id,endpoint_mode,endpoint_address,endpoint_model,config_revision,prompt,
+                    params_count,params_width,params_height,params_aspect,requested_count,
+                    available_count,percent,can_query,can_cancel,current_attempt_no,
+                    created_at,confirmed_at,updated_at,message
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT DO NOTHING
+                """,
+                task.taskId().value().toString(), task.projectId().value().toString(),
+                task.submitOperationId().value().toString(), task.state().name(),
+                uuid(task.planId()), uuid(task.planStepId()),
+                task.shot().asset().value().toString(), task.shot().version().value().toString(),
+                refAsset(task.originalFrame()), refVersion(task.originalFrame()),
+                task.endpoint().id().toString(), task.endpoint().mode().name(),
+                task.endpoint().address(), task.endpoint().model(), task.configRevision(),
+                task.prompt(), task.parameters().count(), task.parameters().width(),
+                task.parameters().height(), task.parameters().aspect(), task.requestedCount(),
+                task.availableCount(), task.percent(), task.canQuery().name(),
+                task.canCancel().name(), task.currentAttemptNo(),
+                task.createdAt().toString(), task.confirmedAt().toString(),
+                task.updatedAt().toString(), task.message());
+        if (insertedTask == 0) {
+            return false;
+        }
+
+        for (TaskInputRecord input : inputs) {
+            int inserted = sql().update("""
+                    INSERT INTO gen_task_input(task_id,ordinal,asset_id,version_id,use_kind,position,note)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                    """,
+                    input.taskId().value().toString(), input.ordinal(),
+                    input.input().asset().value().toString(),
+                    input.input().version().value().toString(),
+                    input.useKind().name(), input.position(), input.note());
+            if (inserted != 1) {
+                throw new IllegalStateException("confirmation input was not inserted");
+            }
+        }
+        if (!insertAttempt(session, attempt)) {
+            throw new IllegalStateException("confirmation attempt was not inserted");
+        }
+        return true;
+    }
+
+    /** Insert an additional attempt; attempt 1 normally comes through the confirmation aggregate. */
+    public boolean insertAttempt(Session session, AttemptRecord attempt) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(attempt, "attempt");
+        requireTask(session, attempt.taskId());
+        return sql().update("""
+                INSERT INTO gen_attempt(
+                    task_id,attempt_no,phase,remote_outcome,delivery_state,operation_id,
+                    confirmed_at,started_at,finished_at,external_job_id,retry_of,error_code,
+                    message,fetch_failures,plan_id,plan_step_id,plan_revision_seen,
+                    start_feedback_operation_id,ready_feedback_operation_id,feedback_state
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                """,
+                attempt.taskId().value().toString(), attempt.attemptNo(), attempt.phase().name(),
+                attempt.remoteOutcome().name(), attempt.deliveryState().name(),
+                attempt.operationId().value().toString(), attempt.confirmedAt().toString(),
+                instant(attempt.startedAt()), instant(attempt.finishedAt()), attempt.externalJobId(),
+                attempt.retryOf(), attempt.errorCode(), attempt.message(), attempt.fetchFailures(),
+                uuid(attempt.planId()), uuid(attempt.planStepId()), attempt.planRevisionSeen(),
+                operation(attempt.startFeedbackOperationId()),
+                operation(attempt.readyFeedbackOperationId()), attempt.feedbackState()) == 1;
+    }
+
+    public TaskRecord findTask(Session session, TaskId taskId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<TaskRecord> rows = sql().query("SELECT * FROM gen_task WHERE project_id=? AND task_id=?",
+                GenerationRepository::readTask, session.project().value().toString(),
+                taskId.value().toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public TaskRecord findTaskByOperation(Session session, OperationId operationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(operationId, "operationId");
+        List<TaskRecord> rows = sql().query(
+                "SELECT * FROM gen_task WHERE project_id=? AND submit_operation_id=?",
+                GenerationRepository::readTask, session.project().value().toString(),
+                operationId.value().toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public List<TaskRecord> listTasks(Session session) {
+        Objects.requireNonNull(session, "session");
+        return sql().query("SELECT * FROM gen_task WHERE project_id=? ORDER BY updated_at DESC,task_id",
+                GenerationRepository::readTask, session.project().value().toString());
+    }
+
+    /** The first release has one local execution slot; a CLOSED attempt releases it. */
+    public boolean hasOpenAttempt(Session session) {
+        Objects.requireNonNull(session, "session");
+        return !sql().query("""
+                SELECT 1 FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
+                 WHERE t.project_id=? AND a.phase<>'CLOSED' LIMIT 1
+                """, row -> 1, session.project().value().toString()).isEmpty();
+    }
+
+    public List<TaskInputRecord> findInputs(Session session, TaskId taskId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        return sql().query("""
+                SELECT i.task_id,i.ordinal,i.asset_id,i.version_id,i.use_kind,i.position,i.note
+                  FROM gen_task_input i JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE t.project_id=? AND i.task_id=? ORDER BY i.ordinal
+                """, GenerationRepository::readInput, session.project().value().toString(),
+                taskId.value().toString());
+    }
+
+    public AttemptRecord findAttempt(Session session, TaskId taskId, int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<AttemptRecord> rows = sql().query("""
+                SELECT a.* FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
+                 WHERE t.project_id=? AND a.task_id=? AND a.attempt_no=?
+                """, GenerationRepository::readAttempt, session.project().value().toString(),
+                taskId.value().toString(), attemptNo);
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public List<AttemptRecord> listAttempts(Session session, TaskId taskId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        return sql().query("""
+                SELECT a.* FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
+                 WHERE t.project_id=? AND a.task_id=? ORDER BY a.attempt_no
+                """, GenerationRepository::readAttempt, session.project().value().toString(),
+                taskId.value().toString());
+    }
+
+    public boolean insertIntent(Session session, SendIntentRecord intent) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intent, "intent");
+        requireTask(session, intent.taskId());
+        return sql().update("""
+                INSERT INTO gen_send_intent(
+                    intent_id,client_lookup,task_id,attempt_no,call_no,mode,endpoint_id,model,
+                    config_revision,payload_digest,state,send_evidence,created_at,
+                    dispatch_started_at,confirmed_at,error_code,message
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                """,
+                intent.intentId().toString(), intent.clientLookup() ? 1 : 0,
+                intent.taskId().value().toString(), intent.attemptNo(), intent.callNo(),
+                intent.mode().name(), intent.endpointId().toString(), intent.model(),
+                intent.configRevision(), intent.payloadDigest(), intent.state().name(),
+                intent.sendEvidence().name(), intent.createdAt().toString(),
+                instant(intent.dispatchStartedAt()), instant(intent.confirmedAt()),
+                intent.errorCode(), intent.message()) == 1;
+    }
+
+    public SendIntentRecord findIntent(Session session, UUID intentId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        List<SendIntentRecord> rows = sql().query("""
+                SELECT i.* FROM gen_send_intent i JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE t.project_id=? AND i.intent_id=?
+                """, GenerationRepository::readIntent, session.project().value().toString(),
+                intentId.toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public List<SendIntentRecord> listIntents(Session session, TaskId taskId, int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        return sql().query("""
+                SELECT i.* FROM gen_send_intent i JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE t.project_id=? AND i.task_id=? AND i.attempt_no=? ORDER BY i.call_no
+                """, GenerationRepository::readIntent, session.project().value().toString(),
+                taskId.value().toString(), attemptNo);
+    }
+
+    /** Atomically leave the pre-send state: PREPARED->SENDING, attempt->SENDING, task->RUNNING. */
+    public boolean claimSending(Session session, UUID intentId, TaskId taskId, int attemptNo,
+                                Instant now) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(now, "now");
+        TaskRecord task = findTask(session, taskId);
+        AttemptRecord attempt = findAttempt(session, taskId, attemptNo);
+        if (task == null || attempt == null || task.state() != TaskState.QUEUED
+                || attempt.phase() != AttemptRecord.Phase.PREPARED) {
+            return false;
+        }
+        int claimed = sql().update("""
+                UPDATE gen_send_intent SET state='SENDING', dispatch_started_at=?,
+                       send_evidence='NOT_STARTED'
+                 WHERE intent_id=? AND state='PREPARED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_send_intent.task_id AND t.project_id=?)
+                """, instant(now), intentId.toString(), session.project().value().toString());
+        if (claimed != 1) {
+            return false;
+        }
+        int attemptUpdated = sql().update("""
+                UPDATE gen_attempt SET phase='SENDING', started_at=COALESCE(started_at,?)
+                 WHERE task_id=? AND attempt_no=? AND phase='PREPARED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, instant(now), taskId.value().toString(), attemptNo,
+                session.project().value().toString());
+        if (attemptUpdated != 1) {
+            throw new IllegalStateException("attempt was not claimable");
+        }
+        int taskUpdated = sql().update("""
+                UPDATE gen_task SET state='RUNNING',updated_at=?,message=?
+                 WHERE task_id=? AND project_id=? AND state='QUEUED'
+                """, instant(now), "正在执行生成请求", taskId.value().toString(),
+                session.project().value().toString());
+        if (taskUpdated != 1) {
+            throw new IllegalStateException("task was not running");
+        }
+        return true;
+    }
+
+    public boolean updateIntentAfterSend(Session session, UUID intentId,
+                                         SendIntentRecord.State expected,
+                                         SendIntentRecord.State next,
+                                         SendIntentRecord.SendEvidence sendEvidence,
+                                         Instant confirmedAt, String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        Objects.requireNonNull(sendEvidence, "sendEvidence");
+        return sql().update("""
+                UPDATE gen_send_intent SET state=?,send_evidence=?,confirmed_at=COALESCE(?,confirmed_at),
+                       error_code=?,message=?
+                 WHERE intent_id=? AND state=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_send_intent.task_id AND t.project_id=?)
+                """, next.name(), sendEvidence.name(), instant(confirmedAt), errorCode, message,
+                intentId.toString(), expected.name(), session.project().value().toString()) == 1;
+    }
+
+    public boolean updateAttemptAfterSend(Session session, TaskId taskId, int attemptNo,
+                                          AttemptRecord.Phase expectedPhase,
+                                          AttemptRecord.Phase phase,
+                                          AttemptRecord.RemoteOutcome remoteOutcome,
+                                          AttemptRecord.DeliveryState deliveryState,
+                                          Instant finishedAt, String externalJobId,
+                                          String errorCode, String message, int fetchFailures) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expectedPhase, "expectedPhase");
+        Objects.requireNonNull(phase, "phase");
+        Objects.requireNonNull(remoteOutcome, "remoteOutcome");
+        Objects.requireNonNull(deliveryState, "deliveryState");
+        return sql().update("""
+                UPDATE gen_attempt SET phase=?,remote_outcome=?,delivery_state=?,finished_at=?,
+                       external_job_id=?,error_code=?,message=?,fetch_failures=?
+                 WHERE task_id=? AND attempt_no=? AND phase=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, phase.name(), remoteOutcome.name(), deliveryState.name(), instant(finishedAt),
+                externalJobId, errorCode, message, fetchFailures, taskId.value().toString(),
+                attemptNo, expectedPhase.name(), session.project().value().toString()) == 1;
+    }
+
+    public boolean updateTaskStatus(Session session, TaskId taskId, TaskState expected,
+                                    TaskState next, Instant updatedAt, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(next, "next");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        return sql().update("""
+                UPDATE gen_task SET state=?,updated_at=?,message=?
+                 WHERE task_id=? AND project_id=? AND state=?
+                """, next.name(), instant(updatedAt), message, taskId.value().toString(),
+                session.project().value().toString(), expected.name()) == 1;
+    }
+
+    /** Update local delivery state without rewriting the remote-outcome/call evidence. */
+    public boolean updateDelivery(Session session, TaskId taskId, int attemptNo,
+                                  AttemptRecord.Phase expectedPhase, AttemptRecord.Phase phase,
+                                  AttemptRecord.DeliveryState deliveryState, Instant finishedAt,
+                                  String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expectedPhase, "expectedPhase");
+        Objects.requireNonNull(phase, "phase");
+        Objects.requireNonNull(deliveryState, "deliveryState");
+        return sql().update("""
+                UPDATE gen_attempt SET phase=?,delivery_state=?,finished_at=?,error_code=?,message=?
+                 WHERE task_id=? AND attempt_no=? AND phase=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_attempt.task_id AND t.project_id=?)
+                """, phase.name(), deliveryState.name(), instant(finishedAt), errorCode, message,
+                taskId.value().toString(), attemptNo, expectedPhase.name(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean beginCandidateDownload(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='DOWNLOADING',fetch_attempt_count=fetch_attempt_count+1,
+                       last_fetch_error=NULL,revision=revision+1
+                 WHERE candidate_id=? AND state='EXPECTED'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+    }
+
+    public boolean recordCandidateBytes(Session session, CandidateId candidateId, String tempRef,
+                                        String sha256, long byteSize) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(tempRef, "tempRef");
+        Objects.requireNonNull(sha256, "sha256");
+        if (byteSize < 0) {
+            throw new IllegalArgumentException("negative byte size");
+        }
+        return sql().update("""
+                UPDATE gen_candidate SET temp_ref=?,downloaded_sha256=?,byte_size=?,revision=revision+1
+                 WHERE candidate_id=? AND state='DOWNLOADING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, tempRef, sha256, byteSize, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateTempReady(Session session, CandidateId candidateId,
+                                          String tempRef, String sha256, long byteSize,
+                                          String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY',temp_ref=?,downloaded_sha256=?,
+                       byte_size=?,message=?,last_fetch_error=NULL,revision=revision+1
+                 WHERE candidate_id=? AND state='DOWNLOADING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, tempRef, sha256, byteSize, message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePreparing(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='PREPARING',revision=revision+1
+                 WHERE candidate_id=? AND state='TEMP_READY'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePrepared(Session session, CandidateId candidateId,
+                                         PreparationId preparationId, ResourceId resourceId,
+                                         Media media, int width, int height, Access access,
+                                         String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(preparationId, "preparationId");
+        Objects.requireNonNull(resourceId, "resourceId");
+        Objects.requireNonNull(media, "media");
+        Objects.requireNonNull(access, "access");
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("invalid image dimensions");
+        }
+        return sql().update("""
+                UPDATE gen_candidate SET state='RETAIN_PENDING',preparation_id=?,resource_id=?,
+                       media=?,width=?,height=?,access=?,message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='PREPARING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, preparationId.value().toString(), resourceId.value().toString(), media.name(),
+                width, height, access.name(), message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidatePrepareFailed(Session session, CandidateId candidateId,
+                                              boolean unreadable, String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        String next = unreadable ? "UNREADABLE" : "TEMP_READY";
+        return sql().update("""
+                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='PREPARING'
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, next, errorCode, message, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateUnreadable(Session session, CandidateRecord expected,
+                                           String errorCode, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(expected, "expected");
+        return sql().update("""
+                UPDATE gen_candidate SET state='UNREADABLE',last_fetch_error=?,message=?,
+                       revision=revision+1
+                 WHERE candidate_id=? AND task_id=? AND attempt_no=? AND state=? AND revision=?
+                   AND state IN ('EXPECTED','DOWNLOADING','TEMP_READY')
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, errorCode, message, expected.candidateId().value().toString(),
+                expected.taskId().value().toString(), expected.attemptNo(), expected.state().name(),
+                expected.revision(), session.project().value().toString()) == 1;
+    }
+
+    public boolean insertCall(Session session, CallRecord call) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(call, "call");
+        requireTask(session, call.taskId());
+        return sql().update("""
+                INSERT INTO gen_call(
+                    call_id,intent_id,task_id,attempt_no,call_no,mode,endpoint_id,model,
+                    sent_evidence,remote_outcome,provider_request_id,http_status,error_code,
+                    started_at,remote_ack_at,ended_at,input_tokens,output_tokens,total_tokens,
+                    reported_image_count,cost_amount,currency,usage_source
+                )
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                  FROM gen_send_intent i
+                  JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE i.intent_id=? AND i.task_id=? AND i.attempt_no=? AND i.call_no=?
+                   AND i.mode=? AND i.endpoint_id=? AND i.model=? AND t.project_id=?
+                ON CONFLICT DO NOTHING
+                """,
+                call.callId().toString(), call.intentId().toString(),
+                call.taskId().value().toString(), call.attemptNo(), call.callNo(),
+                call.mode().name(), call.endpointId().toString(), call.model(),
+                call.sentEvidence().name(), call.remoteOutcome().name(),
+                call.providerRequestId(), call.httpStatus(), call.errorCode(),
+                call.startedAt().toString(), instant(call.remoteAckAt()), instant(call.endedAt()),
+                call.inputTokens(), call.outputTokens(), call.totalTokens(),
+                call.reportedImageCount(), decimal(call.costAmount()), call.currency(),
+                call.usageSource(),
+                call.intentId().toString(), call.taskId().value().toString(),
+                call.attemptNo(), call.callNo(), call.mode().name(),
+                call.endpointId().toString(), call.model(),
+                session.project().value().toString()) == 1;
+    }
+
+    public CallRecord findCallByIntent(Session session, UUID intentId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(intentId, "intentId");
+        List<CallRecord> rows = sql().query("""
+                SELECT c.* FROM gen_call c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.intent_id=?
+                """, GenerationRepository::readCall, session.project().value().toString(),
+                intentId.toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    /** The current attempt has confirmed-sent evidence and a successful call. */
+    public boolean hasSuccessfulResponseEvidence(Session session, TaskId taskId, int attemptNo) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<Integer> rows = sql().query("""
+                SELECT 1
+                  FROM gen_task t
+                  JOIN gen_attempt a ON a.task_id=t.task_id AND a.attempt_no=?
+                  JOIN gen_send_intent i ON i.task_id=a.task_id AND i.attempt_no=a.attempt_no
+                  JOIN gen_call c ON c.intent_id=i.intent_id AND c.task_id=i.task_id
+                                AND c.attempt_no=i.attempt_no AND c.call_no=i.call_no
+                 WHERE t.task_id=? AND t.current_attempt_no=? AND t.project_id=?
+                   AND t.state='RUNNING' AND a.phase IN ('RESPONSE_RECEIVED','DELIVERING')
+                   AND a.remote_outcome='SUCCEEDED'
+                   AND i.mode=t.endpoint_mode AND i.endpoint_id=t.endpoint_id
+                   AND i.model=t.endpoint_model AND i.config_revision=t.config_revision
+                   AND c.mode=i.mode AND c.endpoint_id=i.endpoint_id AND c.model=i.model
+                   AND i.state='CONFIRMED_SENT'
+                   AND i.send_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                   AND c.remote_outcome='SUCCEEDED'
+                   AND c.sent_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
+                 LIMIT 1
+                """, row -> 1, attemptNo, taskId.value().toString(), attemptNo,
+                session.project().value().toString());
+        return !rows.isEmpty();
+    }
+
+    public boolean insertCandidate(Session session, CandidateRecord candidate) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidate, "candidate");
+        requireTask(session, candidate.taskId());
+        return sql().update("""
+                INSERT INTO gen_candidate(
+                    candidate_id,task_id,attempt_no,ordinal,state,external_item_id,temp_ref,
+                    downloaded_sha256,byte_size,fetch_attempt_count,last_fetch_error,media,width,
+                    height,access,resource_id,preparation_id,revision,retain_operation_id,
+                    adopt_operation_id,adopted_asset_id,adopted_version_id,cleanup_operation_id,
+                    created_at,retained_at,adopted_at,cleaned_at,message
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT DO NOTHING
+                """,
+                candidate.candidateId().value().toString(), candidate.taskId().value().toString(),
+                candidate.attemptNo(), candidate.ordinal(), candidate.state().name(),
+                candidate.externalItemId(), candidate.tempRef(), candidate.downloadedSha256(),
+                candidate.byteSize(), candidate.fetchAttemptCount(), candidate.lastFetchError(),
+                candidate.media() == null ? null : candidate.media().name(), candidate.width(),
+                candidate.height(), candidate.access() == null ? null : candidate.access().name(),
+                uuid(candidate.resourceId() == null ? null : candidate.resourceId().value()),
+                uuid(candidate.preparationId() == null ? null : candidate.preparationId().value()),
+                candidate.revision(), operation(candidate.retainOperationId()),
+                operation(candidate.adoptOperationId()),
+                uuid(candidate.adoptedAssetId() == null ? null : candidate.adoptedAssetId().value()),
+                uuid(candidate.adoptedVersionId() == null ? null : candidate.adoptedVersionId().value()),
+                operation(candidate.cleanupOperationId()), candidate.createdAt().toString(),
+                instant(candidate.retainedAt()), instant(candidate.adoptedAt()),
+                instant(candidate.cleanedAt()), candidate.message()) == 1;
+    }
+
+    public CandidateRecord findCandidate(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        List<CandidateRecord> rows = sql().query("""
+                SELECT c.* FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=?
+                """, GenerationRepository::readCandidate, session.project().value().toString(),
+                candidateId.value().toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public CandidateRecord findCandidate(Session session, TaskId taskId, int attemptNo, int ordinal) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        List<CandidateRecord> rows = sql().query("""
+                SELECT c.* FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.task_id=? AND c.attempt_no=? AND c.ordinal=?
+                """, GenerationRepository::readCandidate, session.project().value().toString(),
+                taskId.value().toString(), attemptNo, ordinal);
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    private TaskRecord requireTask(Session session, TaskId taskId) {
+        TaskRecord task = findTask(session, taskId);
+        if (task == null) {
+            throw new IllegalArgumentException("task does not belong to the current project");
+        }
+        return task;
+    }
+
+    private static TaskRecord readTask(ResultSet row) throws SQLException {
+        return new TaskRecord(
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                new ProjectId(UUID.fromString(row.getString("project_id"))),
+                new OperationId(UUID.fromString(row.getString("submit_operation_id"))),
+                TaskState.valueOf(row.getString("state")),
+                nullableUuid(row, "plan_id"),
+                nullableUuid(row, "plan_step_id"),
+                new Ref(new AssetId(UUID.fromString(row.getString("shot_asset_id"))),
+                        new VersionId(UUID.fromString(row.getString("shot_version_id")))),
+                readRef(row, "original_frame_asset_id", "original_frame_version_id"),
+                new Endpoint(UUID.fromString(row.getString("endpoint_id")),
+                        Mode.valueOf(row.getString("endpoint_mode")),
+                        row.getString("endpoint_address"), row.getString("endpoint_model")),
+                row.getLong("config_revision"),
+                row.getString("prompt"),
+                new Parameters(nullableInt(row, "params_count"), nullableInt(row, "params_width"),
+                        nullableInt(row, "params_height"), row.getString("params_aspect")),
+                nullableInt(row, "requested_count"),
+                row.getInt("available_count"),
+                nullableInt(row, "percent"),
+                Support.valueOf(row.getString("can_query")),
+                Support.valueOf(row.getString("can_cancel")),
+                row.getInt("current_attempt_no"),
+                Instant.parse(row.getString("created_at")),
+                Instant.parse(row.getString("confirmed_at")),
+                Instant.parse(row.getString("updated_at")),
+                row.getString("message"));
+    }
+
+    private static TaskInputRecord readInput(ResultSet row) throws SQLException {
+        return new TaskInputRecord(
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                row.getInt("ordinal"),
+                new Ref(new AssetId(UUID.fromString(row.getString("asset_id"))),
+                        new VersionId(UUID.fromString(row.getString("version_id")))),
+                Use.valueOf(row.getString("use_kind")),
+                row.getString("position"), row.getString("note"));
+    }
+
+    private static AttemptRecord readAttempt(ResultSet row) throws SQLException {
+        return new AttemptRecord(
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                row.getInt("attempt_no"),
+                AttemptRecord.Phase.valueOf(row.getString("phase")),
+                AttemptRecord.RemoteOutcome.valueOf(row.getString("remote_outcome")),
+                AttemptRecord.DeliveryState.valueOf(row.getString("delivery_state")),
+                new OperationId(UUID.fromString(row.getString("operation_id"))),
+                Instant.parse(row.getString("confirmed_at")),
+                nullableInstant(row, "started_at"),
+                nullableInstant(row, "finished_at"),
+                row.getString("external_job_id"), nullableInt(row, "retry_of"),
+                row.getString("error_code"), row.getString("message"),
+                row.getInt("fetch_failures"),
+                nullableUuid(row, "plan_id"),
+                nullableUuid(row, "plan_step_id"),
+                nullableLong(row, "plan_revision_seen"),
+                nullableOperation(row, "start_feedback_operation_id"),
+                nullableOperation(row, "ready_feedback_operation_id"),
+                row.getString("feedback_state"));
+    }
+
+    private static SendIntentRecord readIntent(ResultSet row) throws SQLException {
+        return new SendIntentRecord(
+                UUID.fromString(row.getString("intent_id")),
+                row.getInt("client_lookup") == 1,
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                row.getInt("attempt_no"), row.getInt("call_no"),
+                Mode.valueOf(row.getString("mode")),
+                UUID.fromString(row.getString("endpoint_id")),
+                row.getString("model"), row.getLong("config_revision"),
+                row.getString("payload_digest"),
+                SendIntentRecord.State.valueOf(row.getString("state")),
+                SendIntentRecord.SendEvidence.valueOf(row.getString("send_evidence")),
+                Instant.parse(row.getString("created_at")),
+                nullableInstant(row, "dispatch_started_at"),
+                nullableInstant(row, "confirmed_at"),
+                row.getString("error_code"), row.getString("message"));
+    }
+
+    private static CallRecord readCall(ResultSet row) throws SQLException {
+        String cost = row.getString("cost_amount");
+        return new CallRecord(
+                UUID.fromString(row.getString("call_id")),
+                UUID.fromString(row.getString("intent_id")),
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                row.getInt("attempt_no"), row.getInt("call_no"),
+                Mode.valueOf(row.getString("mode")),
+                UUID.fromString(row.getString("endpoint_id")),
+                row.getString("model"),
+                SendIntentRecord.SendEvidence.valueOf(row.getString("sent_evidence")),
+                AttemptRecord.RemoteOutcome.valueOf(row.getString("remote_outcome")),
+                row.getString("provider_request_id"),
+                nullableInt(row, "http_status"), row.getString("error_code"),
+                Instant.parse(row.getString("started_at")),
+                nullableInstant(row, "remote_ack_at"), nullableInstant(row, "ended_at"),
+                nullableInt(row, "input_tokens"), nullableInt(row, "output_tokens"),
+                nullableInt(row, "total_tokens"), nullableInt(row, "reported_image_count"),
+                cost == null ? null : new BigDecimal(cost), row.getString("currency"),
+                row.getString("usage_source"));
+    }
+
+    private static CandidateRecord readCandidate(ResultSet row) throws SQLException {
+        String media = row.getString("media");
+        String access = row.getString("access");
+        return new CandidateRecord(
+                new CandidateId(UUID.fromString(row.getString("candidate_id"))),
+                new TaskId(UUID.fromString(row.getString("task_id"))),
+                row.getInt("attempt_no"), row.getInt("ordinal"),
+                CandidateRecord.State.valueOf(row.getString("state")),
+                row.getString("external_item_id"), row.getString("temp_ref"),
+                row.getString("downloaded_sha256"), nullableLong(row, "byte_size"),
+                row.getInt("fetch_attempt_count"), row.getString("last_fetch_error"),
+                media == null ? null : Media.valueOf(media),
+                nullableInt(row, "width"), nullableInt(row, "height"),
+                access == null ? null : Access.valueOf(access),
+                nullableResource(row, "resource_id"),
+                nullablePreparation(row, "preparation_id"),
+                row.getLong("revision"),
+                nullableOperation(row, "retain_operation_id"),
+                nullableOperation(row, "adopt_operation_id"),
+                nullableAsset(row, "adopted_asset_id"),
+                nullableVersion(row, "adopted_version_id"),
+                nullableOperation(row, "cleanup_operation_id"),
+                Instant.parse(row.getString("created_at")),
+                nullableInstant(row, "retained_at"), nullableInstant(row, "adopted_at"),
+                nullableInstant(row, "cleaned_at"), row.getString("message"));
+    }
+
+    private static Ref readRef(ResultSet row, String asset, String version) throws SQLException {
+        String assetId = row.getString(asset);
+        if (assetId == null) {
+            return null;
+        }
+        return new Ref(new AssetId(UUID.fromString(assetId)), new VersionId(UUID.fromString(
+                row.getString(version))));
+    }
+
+    private static UUID nullableUuid(ResultSet row, String column) throws SQLException {
+        String value = row.getString(column);
+        return value == null ? null : UUID.fromString(value);
+    }
+
+    private static Instant nullableInstant(ResultSet row, String column) throws SQLException {
+        String value = row.getString(column);
+        return value == null ? null : Instant.parse(value);
+    }
+
+    private static Integer nullableInt(ResultSet row, String column) throws SQLException {
+        int value = row.getInt(column);
+        return row.wasNull() ? null : value;
+    }
+
+    private static Long nullableLong(ResultSet row, String column) throws SQLException {
+        long value = row.getLong(column);
+        return row.wasNull() ? null : value;
+    }
+
+    private static OperationId nullableOperation(ResultSet row, String column) throws SQLException {
+        UUID id = nullableUuid(row, column);
+        return id == null ? null : new OperationId(id);
+    }
+
+    private static ResourceId nullableResource(ResultSet row, String column) throws SQLException {
+        UUID id = nullableUuid(row, column);
+        return id == null ? null : new ResourceId(id);
+    }
+
+    private static PreparationId nullablePreparation(ResultSet row, String column) throws SQLException {
+        UUID id = nullableUuid(row, column);
+        return id == null ? null : new PreparationId(id);
+    }
+
+    private static AssetId nullableAsset(ResultSet row, String column) throws SQLException {
+        UUID id = nullableUuid(row, column);
+        return id == null ? null : new AssetId(id);
+    }
+
+    private static VersionId nullableVersion(ResultSet row, String column) throws SQLException {
+        UUID id = nullableUuid(row, column);
+        return id == null ? null : new VersionId(id);
+    }
+
+    private static String uuid(UUID value) {
+        return value == null ? null : value.toString();
+    }
+
+    private static String operation(OperationId value) {
+        return value == null ? null : value.value().toString();
+    }
+
+    private static String instant(Instant value) {
+        return value == null ? null : value.toString();
+    }
+
+    private static String decimal(BigDecimal value) {
+        return value == null ? null : value.toPlainString();
+    }
+
+    private static String refAsset(Ref ref) {
+        return ref == null ? null : ref.asset().value().toString();
+    }
+
+    private static String refVersion(Ref ref) {
+        return ref == null ? null : ref.version().value().toString();
+    }
+}

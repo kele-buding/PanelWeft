@@ -83,6 +83,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
     private Problem loadProblem;
     private boolean recoveryDisplay;
     private boolean draftIdentity;
+    private boolean placeholderDraft;
     private RebasePreview rebasePreview;
 
     private ScriptEditorController(Session session, DraftId draftId, AssetQueryService queries,
@@ -124,6 +125,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
         controller.state.loaded(true);
         controller.state.saveStatus(SaveStatus.CLEAN);
         controller.draftIdentity = true;
+        controller.placeholderDraft = true;
         controller.loadDone.complete(null);
         return controller;
     }
@@ -436,6 +438,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
     }
 
     private void edited() {
+        placeholderDraft = false;
         invalidateRebase();
         DraftMark mark = drafts.markNewEdit(encodeRaw());
         state.sequence(mark.sequence());
@@ -786,6 +789,7 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
             state.currentVersionNumber(summary.value().currentVersionNumber());
         }
         draftIdentity = false;
+        placeholderDraft = false;
         recoveryDisplay = false;
         invalidateRebase();
         state.saveStatus(noNewerInput ? SaveStatus.SAVED : SaveStatus.DIRTY);
@@ -972,6 +976,11 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
     }
 
     public CompletionStage<Result<Detail>> refreshFromCurrent() {
+        return refreshFromCurrent(ref -> false);
+    }
+
+    /** A separate restored draft may have acquired the new writable version in this window. */
+    public CompletionStage<Result<Detail>> refreshFromCurrent(java.util.function.Predicate<Ref> ownedElsewhere) {
         if (!live() || state.readOnly() || dirty() || state.assetId() == null) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前有未保存输入"));
         }
@@ -984,10 +993,32 @@ public final class ScriptEditorController implements SaveCoordinator.Target, Aut
                 .whenComplete((detail, error) -> ui.run(() -> {
                     if (!live() || !loadToken.accepts(token) || dirty() || state.readOnly()
                             || detail == null || detail.status() != Status.OK) return;
-                    applyDetail(detail.value(), false);
+                    Ref current = detail.value().info().ref();
+                    if (state.base() != null && !state.base().equals(current) && ownedElsewhere.test(current)) {
+                        state.readOnly(true);
+                        state.currentVersionNumber(detail.value().info().currentVersionNumber());
+                    } else {
+                        applyDetail(detail.value(), false);
+                    }
                     loadSummaryCount(assetId);
                     changed();
                 }));
+    }
+
+    public boolean isUntouchedPlaceholder() {
+        return placeholderDraft && !closed && drafts.sequence() == 0 && !drafts.dirty()
+                && state.base() == null && state.assetId() == null
+                && state.name().isEmpty() && state.plot().isEmpty() && state.action().isEmpty()
+                && state.dialogue().isEmpty() && state.references().isEmpty() && state.source().isNone();
+    }
+
+    /** Removes the untouched placeholder draft; only valid before the first edit or save. */
+    public CompletionStage<Result<Unit>> cleanupPlaceholder() {
+        if (!isUntouchedPlaceholder()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "没有未编辑的占位稿"));
+        }
+        placeholderDraft = false;
+        return drafts.discardPlaceholder();
     }
 
     public CompletionStage<Result<Detail>> refreshPinned() {

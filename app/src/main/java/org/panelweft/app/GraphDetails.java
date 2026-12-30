@@ -17,7 +17,8 @@ final class GraphDetails extends ScrollPane {
     private final Label information = Ui.label("", "asset-summary");
     private final EvidencePages<VersionInfo> versions;
     private final Label kind = Ui.label("", "muted"), title = Ui.label("", "headline");
-    private final Label actual = new Label(), latest = new Label(), state = new Label();
+    private final Label actual = new Label(), latest = new Label();
+    private final FlowPane state = new FlowPane(4, 3);
     private final Label count = Ui.label("", "muted");
     private final ThumbnailView preview;
     private final ListView<Edge> neighbors = new ListView<>();
@@ -48,7 +49,6 @@ final class GraphDetails extends ScrollPane {
         var heading = Ui.row(8, Ui.label("属性", "section"), Ui.label("/", "muted"), kind,
                 Ui.spacer(), Ui.icon(Icon.RIGHT, "收起属性", () -> owner.host.panes().right(false)));
         title.setWrapText(true);
-        state.setWrapText(true);
         state.setAlignment(Pos.CENTER_RIGHT);
         state.setMinWidth(0);
         var focus = Ui.button("聚焦此版本", Icon.LOCATE, () -> owner.host.graph(owner.selected, null));
@@ -63,8 +63,8 @@ final class GraphDetails extends ScrollPane {
         neighbors.setOnKeyPressed(e -> {
             if (e.getCode() == javafx.scene.input.KeyCode.ENTER) locate(neighbors.getSelectionModel().getSelectedItem());
         });
-        var inspect = Ui.icon(Icon.FILE, "查看资产", this::asset);
-        var trace = Ui.icon(Icon.STACK, "查看依赖", () -> owner.open(View.TRACE, owner.selected));
+        var inspect = Ui.icon(Icon.FILE, "打开所选资产", this::asset);
+        var trace = Ui.icon(Icon.STACK, "追溯所选资产", () -> owner.open(View.TRACE, owner.selected));
         var review = Ui.icon(Icon.CLOCK, "查看影响", () -> owner.open(View.IMPACT, owner.selected));
         var browse = Ui.icon(Icon.HISTORY, "查看历史", this::browse);
         var actions = Ui.row(12, inspect, browse, trace, review);
@@ -93,7 +93,7 @@ final class GraphDetails extends ScrollPane {
         setDisable(true);
     }
 
-    private static HBox field(String name, Label value) {
+    private static HBox field(String name, Region value) {
         var key = new Label(name);
         key.setMinWidth(Region.USE_PREF_SIZE);
         return Ui.row(6, key, Ui.spacer(), value);
@@ -101,7 +101,7 @@ final class GraphDetails extends ScrollPane {
 
     private void asset() {
         var target = owner.labels.get(owner.selected).kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-        if (owner.host.registered(target)) {
+        if (owner.host.registered(target) || owner.host.registered(View.HISTORY)) {
             owner.open(target, owner.selected);
             return;
         }
@@ -175,18 +175,14 @@ final class GraphDetails extends ScrollPane {
         title.setText(data.name());
         title.setGraphic(Icon.kind(data.kind()).node(18));
         title.setGraphicTextGap(8);
-        title.setTooltip(new Tooltip(data.name() + "\n" + ref.asset().value()));
+        title.setTooltip(new Tooltip(data.name()));
         actual.setText("V" + data.number());
-        actual.setTooltip(new Tooltip(ref.version().value().toString()));
         latest.setText(data.current() ? actual.getText() : "查询中…");
         if (!data.current()) current.start(q -> owner.runtime.queries().summary(q, ref.asset()),
                 summary -> latest.setText("V" + summary.currentVersionNumber()),
                 error -> latest.setText(Feedback.describe(error)));
-        state.setText(GraphCanvas.state(node).replace("启用 · ", "").replace("当前版本 · ", ""));
-        state.getStyleClass().removeAll("warning", "danger", "success");
-        if (!data.active()) state.getStyleClass().add("danger");
-        else if (node.direct() || node.indirect() || !data.current()) state.getStyleClass().add("warning");
-        else if (node.reviewed()) state.getStyleClass().add("success");
+        state.getChildren().clear();
+        for (var flag : GraphStatus.all(node)) state.getChildren().add(Ui.badge(flag.label, flag.tone));
         preview.setVisible(GraphStrip.hasImage(data.kind()));
         if (preview.isVisible()) preview.show(owner.session, ref);
         expand.setDisable(!owner.expandable(node));
@@ -223,7 +219,7 @@ final class GraphDetails extends ScrollPane {
             if (info == null) { setGraphic(null); return; }
             var name = new Label(info.name());
             name.setMinWidth(0);
-            var relation = (edge.output().equals(owner.selected) ? "上游" : "下游")
+            var relation = (edge.output().equals(owner.selected) ? "上游来源" : "下游使用")
                     + "  ·  " + EvidenceViews.position(edge.link().position());
             var row = Ui.row(8, owner.icon(ref).node(), new VBox(2, name, Ui.label(relation, "muted")),
                     Ui.spacer(), Ui.label("V" + info.number(), "muted"));

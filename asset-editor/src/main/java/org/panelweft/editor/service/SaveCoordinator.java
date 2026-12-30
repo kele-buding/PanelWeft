@@ -120,6 +120,7 @@ public final class SaveCoordinator implements AutoCloseable {
     private final Map<DraftId, SaveAttempt> pendingUnknown = new LinkedHashMap<>();
     private final Map<OpKey, PendingAck> pendingAcks = new LinkedHashMap<>();
     private final Set<OpKey> acknowledging = new LinkedHashSet<>();
+    private final Map<OpKey, CompletableFuture<Result<Unit>>> deliveryWaiters = new LinkedHashMap<>();
     private final Map<OpKey, CompletableFuture<Result<Lookup>>> verifications = new LinkedHashMap<>();
     private final Set<OpKey> completed = new LinkedHashSet<>();
     private PendingCheck pendingCheck;
@@ -170,6 +171,31 @@ public final class SaveCoordinator implements AutoCloseable {
     /** Attaches the manual plan-step context; a null handoff means ordinary editing. */
     public void attachPlanStep(PlanStepHandoff handoff) {
         if (!closed) this.planStep = handoff;
+    }
+
+    /** PendingPanel must leave this key with its editor until application and delivery finish. */
+    public boolean ownsPending(PendingOperation operation) {
+        if (!live() || operation == null || operation.submitted() == null
+                || !operation.submitted().draft().equals(drafts.draftId())) return false;
+        var key = operation.key();
+        var pending = pendingUnknown.get(drafts.draftId());
+        return inFlight != null && key.equals(inFlight.key())
+                || pending != null && key.equals(pending.key())
+                || acknowledging.contains(key) || pendingAcks.containsKey(key);
+    }
+
+    /** A workbench close may proceed only after the saved receipt has been acknowledged on the UI queue. */
+    public CompletionStage<Result<Unit>> awaitDelivery(OpKey key) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!completed.contains(key)) return EditorResults.completedFailure(Code.OPERATION_MISMATCH);
+        if (acknowledging.contains(key)) return deliveryWaiters.computeIfAbsent(key, ignored -> new CompletableFuture<>());
+        if (pendingAcks.containsKey(key)) return EditorResults.completedFailure(Code.PENDING);
+        return EditorResults.completed(EditorResults.ok(Unit.DONE));
+    }
+
+    private void completeDelivery(OpKey key, Result<Unit> result) {
+        var waiter = deliveryWaiters.remove(key);
+        if (waiter != null) waiter.complete(result);
     }
 
     private void changed() {
@@ -631,6 +657,7 @@ public final class SaveCoordinator implements AutoCloseable {
         pendingAcks.put(key, new PendingAck(key, seen, displayed));
         ackProblem = EditorResults.problem(Code.PENDING, "结果交付确认失败，请重试确认", null);
         changed();
+        completeDelivery(key, EditorResults.failed(Code.PENDING));
     }
 
     private void ackSucceeded(OpKey key) {
@@ -638,6 +665,7 @@ public final class SaveCoordinator implements AutoCloseable {
         acknowledging.remove(key);
         if (pendingAcks.remove(key) != null && pendingAcks.isEmpty()) ackProblem = null;
         changed();
+        completeDelivery(key, EditorResults.ok(Unit.DONE));
     }
 
     /**
@@ -685,6 +713,7 @@ public final class SaveCoordinator implements AutoCloseable {
             } else {
                 acknowledging.remove(ack.key());
                 changed();
+                completeDelivery(ack.key(), EditorResults.failed(Code.PENDING));
                 answer.complete(EditorResults.failed(Code.PENDING, "交付确认失败，请稍后重试"));
             }
         }));
@@ -793,6 +822,9 @@ public final class SaveCoordinator implements AutoCloseable {
         if (revalidating != null) {
             revalidating.complete(EditorResults.failed(Code.SESSION_INVALID));
             revalidating = null;
+        }
+        for (var key : new ArrayList<>(deliveryWaiters.keySet())) {
+            completeDelivery(key, EditorResults.failed(Code.SESSION_INVALID));
         }
         for (var future : new ArrayList<>(verifications.values())) {
             future.complete(EditorResults.failed(Code.SESSION_INVALID));

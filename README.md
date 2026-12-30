@@ -6,12 +6,24 @@ PanelWeft 是一个面向小说漫画化的 AI 创作资产管理平台。项目
 
 ## 工程启动
 
-使用 JDK 21，在根目录运行 `./mvnw clean verify`，再运行 `java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar`。Windows 使用 `.\mvnw.cmd clean verify`。
+使用 JDK 21，在仓库根目录运行下列命令。Windows 将第一行换成 `.\mvnw.cmd -B -ntp clean verify`。
 
-在「项目」页输入名称、选择空目录完成创建，再从最近项目中打开。也可以直接打开包含 `panelweft.sqlite` 的目录。右下角「核对操作」按原操作号查询未交付结果。
+```sh
+./mvnw -B -ntp clean verify
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar
+```
 
-打开项目后，在「影响清单」勾选成稿的变更原因，点「更新预案」选择引用版本和等待关系。右击项目资源可查看历史、切版和对照。编辑器、候选审核和成品导出仍待 A、B 接入。
+**首次体验**　在欢迎窗口点「体验示例项目」，检查默认路径或浏览其他保存位置，再点「创建并打开」。PanelWeft 会离线创建独立的《潮汐邮局》。保持项目概览打开，点左侧「依赖」，搜索「乙·岸与桥」，单击结果打开依赖图。切到「变更」后图谱仍在，点待复核资产才进入对应记录。点顶部项目名可返回概览。再次点击已展开的活动栏入口可收起左侧面板。
 
+**自己的项目**　点「新建项目」，填写名称、父目录和可选简介，核对最终目录后点「创建并打开」。已有项目可双击最近记录，或打开包含 `panelweft.sqlite` 的目录。创建结果未确定时点「核对创建结果」，已创建但未打开时点「重新打开」。项目移走时在原记录点「重新定位…」选择新位置。从最近列表移除记录会保留项目文件。若欢迎窗口提示创建结果尚未确认，点「检查创建结果」。核实成功后可点「确认并打开」，也可单独「确认结果」。结果未明时保留记录并按原操作重试核对。
+
+**多个项目**　从「文件」菜单打开另一个项目，每个项目在独立窗口工作。关闭最后一个项目会回到欢迎窗口。默认启动显示欢迎窗口，重新打开项目时恢复上次有效工作区。两项都可在「应用设置」中单独调整。
+
+**创作和导入**　在「资产库」双击林遥进入设定编辑，或从「新建」选择角色、场景、道具。「导入」可预览 UTF-8 原文或逐项导入多张图片。「资产管理」提供完整列表、版本、受控预览和当前画格手修稿追加。关闭时选择「暂存草稿」，重开后从项目概览恢复。AI 生成、候选、排版与成品导出仍待 B 联调。
+
+- [UI-01 正式工作台与模块 A 联合验收](./docs/development/ui-01-integration.md) · [本轮双主题截图包](./docs/development/ui-01-integration/PanelWeft-UI01-A-screenshots.zip)
+
+- [欢迎窗口与依赖关系实窗复测](./docs/development/ui-01-finish.md) · [UI-01B 工具面板与实窗验收](./docs/development/ui-01b-workbench.md) · [工作台交互规范](./docs/design/ui-guidelines.md) · [UI 开发指南](./docs/development/ui-design-guidelines.md) · [UI-01 项目生命周期](./docs/development/ui-01-workspace-lifecycle.md)
 - [D5～D6 运行记录与《潮汐邮局》实窗演示](./docs/development/d5-d6-core.md) · [增量更新](./docs/development/update-plan.md) · [历史与版本比较](./docs/development/version-comparison.md)
 - [模块交接、联调条件与排期](./docs/development/module-integration-status.md) · [候选事务与百炼准备](./docs/development/candidate-integration.md)
 - [D1～D2 公共能力](./docs/development/d1-d2-core.md) · [D3～D4 业务服务](./docs/development/d3-d4-core.md) · [工程初始化](./docs/development/project-initialization.md)

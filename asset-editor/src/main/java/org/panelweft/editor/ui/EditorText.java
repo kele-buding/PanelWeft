@@ -1,6 +1,7 @@
 package org.panelweft.editor.ui;
 
 import java.util.UUID;
+import org.panelweft.api.Access;
 import org.panelweft.api.Code;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Problem;
@@ -22,7 +23,7 @@ public final class EditorText {
             case RESOURCE_BUSY -> "资源正被占用，请稍后重试";
             case VERSION_CONFLICT, STRUCTURE_CONFLICT -> "内容已变更，请核对差异";
             case ILLEGAL_REFERENCE, REFERENCE_CYCLE, WAIT_CYCLE -> "请检查引用与依赖关系";
-            case OPERATION_MISMATCH -> "操作号与原请求不匹配，请核对原操作";
+            case OPERATION_MISMATCH -> "结果与原请求不匹配，请核对原操作";
             case PENDING -> "操作结果待核对，请勿重复提交";
             case CREDENTIAL_UNAVAILABLE, PROVIDER_UNAVAILABLE -> "服务暂不可用，请检查配置";
             case PERSISTENCE_ERROR -> "存储操作失败，请检查项目目录";
@@ -59,5 +60,15 @@ public final class EditorText {
 
     public static String shortId(UUID id) {
         return id == null ? "" : id.toString().substring(0, 8);
+    }
+
+    static String access(Access access) {
+        return switch (access) {
+            case AVAILABLE -> "可读";
+            case MISSING -> "文件缺失";
+            case DENIED -> "无权读取";
+            case CORRUPT -> "文件损坏";
+            case UNCHECKED -> "尚未核实";
+        };
     }
 }

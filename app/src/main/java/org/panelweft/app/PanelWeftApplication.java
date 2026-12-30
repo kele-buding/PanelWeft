@@ -4,71 +4,41 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import javafx.application.Application;
 import javafx.application.Platform;
-import javafx.scene.Scene;
-import javafx.scene.control.TabPane;
 import javafx.stage.Stage;
-import org.panelweft.api.CreateProject;
-import org.panelweft.api.OperationId;
-import org.panelweft.api.ProjectId;
-import org.panelweft.api.Result;
-import org.panelweft.api.Status;
-import org.panelweft.ui.Location;
+import org.panelweft.api.*;
+import org.panelweft.ui.Typography;
+import org.panelweft.ui.View;
 
 public final class PanelWeftApplication extends Application {
-    private FxWorkbench workbench;
-    private ProjectRuntime runtime;
-    private boolean exiting;
-    private volatile boolean startupFailed;
-    private Path smokeRoot;
+    private Desktop desktop;
+    private ProjectRuntime catalog;
+    private Path home;
+    private boolean smoke;
+    private Throwable failure;
+    private Properties settings;
 
     @Override public void init() throws IOException {
-        org.panelweft.ui.Typography.initialize();
-        if (getParameters().getRaw().contains("--smoke")) {
-            smokeRoot = Files.createTempDirectory("panelweft-smoke-");
-            runtime = new ProjectRuntime(smokeRoot, List.of());
-        } else {
-            runtime = new ProjectRuntime();
-        }
+        Typography.initialize();
+        smoke = getParameters().getRaw().contains("--smoke");
+        home = smoke ? Files.createTempDirectory("panelweft-smoke-") : ProjectRuntime.userDirectory();
+        catalog = new ProjectRuntime(home, List.of());
+        settings = LocalState.read(home.resolve("desktop.properties"));
     }
 
     @Override public void start(Stage window) {
-        workbench = new FxWorkbench(runtime);
-        runtime.onLeave(workbench::prepareLeave, workbench::refreshSession);
-        EvidenceViews.install(runtime, workbench);
-        var scene = new Scene(workbench.root(), 1280, 800);
-        var stylesheet = Objects.requireNonNull(getClass().getResource("workbench.css"));
-        scene.getStylesheets().add(stylesheet.toExternalForm());
-        window.setTitle("PanelWeft");
-        window.setScene(scene);
-        window.setMinWidth(720);
-        window.setMinHeight(480);
-        window.setOnCloseRequest(event -> {
-            event.consume();
-            if (exiting) return;
-            exiting = true;
-            workbench.prepareExit().whenCompleteAsync((allowed, error) -> {
-                exiting = false;
-                if (error == null && allowed) window.hide();
-                else workbench.notifyUser("请先处理未保存的编辑、待核对的操作或正在运行的作业", Optional.empty());
-            }, Platform::runLater);
-        });
-        window.show();
-        openStartPage(StartViews.HOME).thenCompose(ignored -> {
-            if (smokeRoot != null) return smoke(window);
-            workbench.refreshPending();
-            return CompletableFuture.completedFuture(null);
-        }).exceptionally(error -> {
-            startupFailed = true;
-            Platform.exit();
-            return null;
-        });
+        desktop = new Desktop(window, home, catalog, settings);
+        desktop.start();
+        if (smoke) smoke(window).whenCompleteAsync((ignored, error) -> {
+            failure = error;
+            if (error == null) System.out.println("PanelWeft smoke passed (launcher, overview, asset library, routing, SQLite and disposal)");
+            desktop.quit();
+        }, Platform::runLater);
     }
 
     private static <T> T requireSuccess(Result<T> result) {
@@ -76,68 +46,72 @@ public final class PanelWeftApplication extends Application {
         return result.value();
     }
 
-    private CompletionStage<Void> smokeProject() {
+    private CompletionStage<Void> smoke(Stage launcher) {
+        if (!launcher.isShowing() || launcher.getScene().lookup(".welcome") == null
+                || launcher.getScene().lookup(".tab-pane") != null) throw new IllegalStateException("欢迎窗口启动失败");
         var project = new CreateProject(new ProjectId(UUID.randomUUID()), new OperationId(UUID.randomUUID()),
-                smokeRoot.resolve("project"), "工作台自检", null);
-        return runtime.projects().create(project).thenCompose(created -> {
-            var info = requireSuccess(created);
-            return runtime.projects().open(null, info.id(), info.directory());
-        }).thenComposeAsync(opened -> {
-            var session = requireSuccess(opened).session();
-            var target = EvidenceViews.at(org.panelweft.ui.View.IMPACT, session, null);
-            return openStartPage(target).thenCompose(ignored -> openStartPage(target))
-                    .thenCompose(ignored -> {
-                        var tabs = (TabPane) workbench.root().lookup(".tab-pane");
-                        if (tabs.getTabs().size() != 3 || workbench.root().lookup(".evidence") == null) {
-                            throw new IllegalStateException("影响清单没有复用工作台标签页");
-                        }
-                        return openStartPage(StartViews.HOME);
-                    }).thenCompose(ignored -> runtime.projects().close(session));
-        }, Platform::runLater)
-                .thenAccept(PanelWeftApplication::requireSuccess);
-    }
-
-    private CompletionStage<Void> openStartPage(Location target) {
-        return workbench.open(target).thenAcceptAsync(result -> {
-            if (result.status() != Status.OK) throw new IllegalStateException("工作台启动视图不可用");
+                home.resolve("project"), "工作台自检", null);
+        var key = new OpKey(project.id(), Action.CREATE_PROJECT, project.operation());
+        return catalog.create(project).thenCompose(created -> {
+            requireSuccess(created);
+            return catalog.acknowledge(Optional.empty(), key, Status.OK);
+        }).thenComposeAsync(delivered -> {
+            requireSuccess(delivered);
+            return desktop.open(project.id(), project.directory());
+        }, Platform::runLater).thenComposeAsync(opened -> {
+            requireSuccess(opened);
+            var window = desktop.windows().getFirst();
+            var host = window.host();
+            if (!host.registered(View.EDIT) || !host.registered(View.LIBRARY)) {
+                throw new IllegalStateException("资产编辑器未完成注册");
+            }
+            var tabs = host.tabs();
+            if (launcher.isShowing() || tabs.getTabs().size() != 1
+                    || !(tabs.getTabs().getFirst().getUserData() instanceof OverviewTab)) {
+                throw new IllegalStateException("项目概览未就绪");
+            }
+            var first = tabs.getTabs().getFirst();
+            var session = window.context().session();
+            var impact = EvidenceViews.at(View.IMPACT, session, null);
+            return host.open(StartViews.SETTINGS).thenCompose(result -> {
+                requireSuccess(result);
+                if (tabs.getSelectionModel().getSelectedItem() == first) throw new IllegalStateException("设置未切换");
+                return host.open(impact);
+            }).thenCompose(result -> {
+                requireSuccess(result);
+                return host.open(impact);
+            }).thenCompose(result -> {
+                requireSuccess(result);
+                if (tabs.getTabs().size() != 3 || host.root().lookup(".evidence") == null) {
+                    throw new IllegalStateException("影响清单未复用");
+                }
+                return host.open(StartViews.overview(session));
+            }).thenCompose(result -> {
+                requireSuccess(result);
+                if (tabs.getSelectionModel().getSelectedItem() != first) throw new IllegalStateException("概览未复用");
+                return host.open(EvidenceViews.at(View.LIBRARY, session, null));
+            }).thenCompose(result -> {
+                requireSuccess(result);
+                if (!(tabs.getSelectionModel().getSelectedItem().getUserData()
+                        instanceof org.panelweft.editor.ui.LibraryTab)) throw new IllegalStateException("资产管理未就绪");
+                return desktop.requestClose(window);
+            }).thenAccept(closed -> {
+                if (!closed || !launcher.isShowing() || !tabs.getTabs().isEmpty() || !desktop.windows().isEmpty()
+                        || window.runtime().session().isPresent()) throw new IllegalStateException("关闭未释放会话");
+            });
         }, Platform::runLater);
     }
 
-    private CompletionStage<Void> smoke(Stage window) {
-        var root = workbench.root();
-        var tabs = (TabPane) root.lookup(".tab-pane");
-        if (!window.isShowing() || tabs == null || tabs.getTabs().size() != 1
-                || root.lookupAll(".tool-panel").size() != 1) {
-            throw new IllegalStateException("工作台初始布局不完整");
-        }
-        var first = tabs.getSelectionModel().getSelectedItem();
-        var firstTools = root.lookup(".tool-panel");
-        return openStartPage(StartViews.SETTINGS).thenCompose(ignored -> {
-            if (tabs.getSelectionModel().getSelectedItem() == first || firstTools.getParent() != null) {
-                throw new IllegalStateException("工作台未切换标签与工具面板");
-            }
-            return openStartPage(StartViews.HOME);
-        }).thenCompose(ignored -> smokeProject()).thenRunAsync(() -> {
-            if (tabs.getTabs().size() != 2 || tabs.getSelectionModel().getSelectedItem() != first) {
-                throw new IllegalStateException("工作台未复用已有标签");
-            }
-            workbench.close();
-            if (!tabs.getTabs().isEmpty() || root.lookup(".tool-panel") != null) {
-                throw new IllegalStateException("工作台退出时未释放视图");
-            }
-            System.out.println("PanelWeft smoke passed (JavaFX, routing, SQLite create/open/close and disposal)");
-            window.hide();
-        }, Platform::runLater);
-    }
-
-    @Override public void stop() throws IOException {
-        if (workbench != null) workbench.close();
-        if (runtime != null) runtime.close();
-        if (smokeRoot != null) {
-            try (var files = Files.walk(smokeRoot)) {
+    @Override public void stop() throws Exception {
+        if (desktop != null) {
+            desktop.close();
+            desktop.awaitDisposal();
+        } else if (catalog != null) catalog.close();
+        if (smoke) {
+            try (var files = Files.walk(home)) {
                 for (var path : files.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
             }
         }
-        if (startupFailed) throw new IllegalStateException("工作台启动或冒烟检查失败");
+        if (failure != null) throw new IllegalStateException("工作台自检失败", failure);
     }
 }

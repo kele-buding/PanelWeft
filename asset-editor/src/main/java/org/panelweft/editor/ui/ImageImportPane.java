@@ -11,7 +11,6 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.TextField;
-import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
@@ -52,6 +51,7 @@ public final class ImageImportPane extends VBox {
     private final Button applyFields = Ui.button("应用修改", Icon.EDIT, this::applyFields);
     private final List<Path> chosen = new ArrayList<>();
     private final Label chosenLabel = Ui.label("尚未选择文件", "muted");
+    private final VBox itemDetails = new VBox(6);
     private boolean refreshing;
 
     public ImageImportPane(ImageImportController controller, Workbench workbench) {
@@ -62,10 +62,12 @@ public final class ImageImportPane extends VBox {
             refresh();
         });
         setSpacing(8);
-        kindBox.getItems().setAll("作为素材 IMAGE", "作为新画格 FRAME");
+        kindBox.getItems().setAll("图片素材", "新画格");
+        kindBox.setAccessibleText("导入为");
         kindBox.setValue(kindBox.getItems().getFirst());
         list.setPlaceholder(Ui.label("尚未开始导入", "muted"));
-        list.setPrefHeight(200);
+        list.setPrefHeight(214);
+        VBox.setVgrow(list, Priority.ALWAYS);
         list.setCellFactory(ignored -> new ListCell<>() {
             @Override protected void updateItem(ImportItemState item, boolean empty) {
                 super.updateItem(item, empty);
@@ -92,15 +94,19 @@ public final class ImageImportPane extends VBox {
         });
         list.getSelectionModel().selectedItemProperty().addListener((p, o, n) -> refreshFields(n));
         start.getStyleClass().add("primary");
-        var actions = Ui.toolbar(chooseFiles, kindBox, start, cancelRemaining, locate);
-        var rowActions = Ui.toolbar(confirmFormat, confirmDuplicate, abandon, verify, retryAck, retry, applyFields);
-        var editRow = Ui.row(6, Ui.label("名称*", "muted"), nameField,
-                Ui.label("来源备注", "muted"), sourceNoteField, Ui.label("变更说明", "muted"), changeNoteField);
-        HBox.setHgrow(nameField, Priority.ALWAYS);
-        HBox.setHgrow(sourceNoteField, Priority.ALWAYS);
-        HBox.setHgrow(changeNoteField, Priority.ALWAYS);
-        getChildren().addAll(Ui.label("导入图片（PNG / JPEG）", "headline"), chosenLabel, actions, progressLabel,
-                list, editRow, rowActions, statusLabel);
+        var actions = EditorLayout.actions(chooseFiles, kindBox, start, cancelRemaining, locate);
+        var rowActions = EditorLayout.actions(confirmFormat, confirmDuplicate, verify, retryAck, retry, abandon);
+        itemDetails.getChildren().addAll(EditorLayout.field("名称", nameField),
+                EditorLayout.notes(sourceNoteField, changeNoteField), applyFields);
+        for (var button : List.of(confirmFormat, confirmDuplicate, verify, retryAck, retry, abandon, locate, cancelRemaining)) {
+            button.managedProperty().bind(button.visibleProperty());
+        }
+        itemDetails.managedProperty().bind(itemDetails.visibleProperty());
+        rowActions.visibleProperty().bind(confirmFormat.visibleProperty().or(confirmDuplicate.visibleProperty())
+                .or(verify.visibleProperty()).or(retryAck.visibleProperty()).or(retry.visibleProperty()).or(abandon.visibleProperty()));
+        rowActions.managedProperty().bind(rowActions.visibleProperty());
+        getChildren().addAll(Ui.label("导入图片", "headline"), actions, EditorLayout.wrap(chosenLabel),
+                EditorLayout.wrap(progressLabel), list, EditorLayout.wrap(statusLabel), rowActions, itemDetails);
         refresh();
     }
 
@@ -112,9 +118,14 @@ public final class ImageImportPane extends VBox {
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("图片", "*.png", "*.jpg", "*.jpeg"));
         List<File> files = chooser.showOpenMultipleDialog(getScene() == null ? null : getScene().getWindow());
         if (controller.closed() || files == null || files.isEmpty()) return;
+        acceptFiles(files.stream().map(File::toPath).toList());
+    }
+
+    private void acceptFiles(List<Path> paths) {
+        if (controller.closed() || paths.isEmpty() || controller.leaveBlockReason() != null) return;
         chosen.clear();
-        for (File file : files) chosen.add(file.toPath());
-        chosenLabel.setText("已选 " + chosen.size() + " 个文件（按选择顺序串行导入）");
+        chosen.addAll(paths);
+        chosenLabel.setText("已选 " + chosen.size() + " 个文件");
         refresh();
     }
 
@@ -123,7 +134,7 @@ public final class ImageImportPane extends VBox {
             statusLabel.setText("请先选择文件");
             return;
         }
-        Kind kind = kindBox.getValue() != null && kindBox.getValue().contains("FRAME") ? Kind.FRAME : Kind.IMAGE;
+        Kind kind = kindBox.getSelectionModel().getSelectedIndex() == 1 ? Kind.FRAME : Kind.IMAGE;
         List<ImportItemInput> inputs = new ArrayList<>();
         for (Path path : chosen) {
             String fileName = path.getFileName().toString();
@@ -133,6 +144,9 @@ public final class ImageImportPane extends VBox {
         Result<org.panelweft.api.Unit> started = controller.startBatch(kind, inputs);
         if (started.status() != Status.OK) {
             workbench.notifyUser(EditorText.describe(started.problem()), Optional.ofNullable(started.problem()));
+        } else {
+            chosen.clear();
+            chosenLabel.setText("");
         }
         refresh();
     }
@@ -225,9 +239,9 @@ public final class ImageImportPane extends VBox {
         return switch (item.phase()) {
             case WAITING -> "等待";
             case PREPARING -> "准备中…";
-            case WAITING_FORMAT -> "待确认格式差异";
+            case WAITING_FORMAT -> "请确认扩展名与实际格式不一致 · " + item.prepared().image().format();
             case SUBMITTING -> "提交中…";
-            case SUCCESS -> "已完成" + (item.savedRef() == null ? "" : " · " + EditorText.shortId(item.savedRef().asset().value()));
+            case SUCCESS -> "已完成";
             case NEEDS_CONFIRM -> "待确认同名";
             case FAILED -> item.abandoned() ? "已放弃（本项）" : "失败";
             case UNKNOWN -> "结果待核对";
@@ -244,8 +258,8 @@ public final class ImageImportPane extends VBox {
             String blocked = controller.leaveBlockReason();
             if (batch == null) {
                 list.getItems().clear();
-                progressLabel.setText("尚未开始导入");
-                statusLabel.setText("选择文件后开始导入；一批只使用一种类型。");
+                progressLabel.setText("");
+                statusLabel.setText("支持 PNG 和 JPEG。每批文件按所选类型逐一导入。");
                 cancelRemaining.setDisable(true);
             } else {
                 if (list.getItems().isEmpty() || list.getItems().getFirst() != batch.items().getFirst()) {
@@ -257,13 +271,13 @@ public final class ImageImportPane extends VBox {
                 } else {
                     list.refresh();
                 }
-                progressLabel.setText("已处理 " + batch.processedCount() + " / " + batch.total() + " · " + batch.summary());
-                statusLabel.setText(blocked == null ? "本批结束，全部结果已确认。" : blocked);
+                progressLabel.setText(batch.summary());
+                statusLabel.setText(blocked == null ? "" : blocked);
                 cancelRemaining.setDisable(!batch.running());
             }
             chooseFiles.setDisable(blocked != null);
             kindBox.setDisable(blocked != null);
-            start.setDisable(blocked != null);
+            start.setDisable(blocked != null || chosen.isEmpty());
             locate.setDisable(!controller.hasPendingUnknown());
             ImportItemState item = selectedItem();
             boolean any = item != null;
@@ -277,6 +291,15 @@ public final class ImageImportPane extends VBox {
             verify.setDisable(!any || item.phase() != ImportPhase.UNKNOWN || controller.verifying(item));
             retryAck.setDisable(!any || item.pendingDelivery() == null || item.acknowledging());
             retry.setDisable(!controller.canRetry(item));
+            itemDetails.setVisible(editable);
+            cancelRemaining.setVisible(batch != null && batch.running());
+            locate.setVisible(controller.hasPendingUnknown());
+            confirmFormat.setVisible(any && item.phase() == ImportPhase.WAITING_FORMAT);
+            confirmDuplicate.setVisible(any && item.phase() == ImportPhase.NEEDS_CONFIRM);
+            verify.setVisible(any && item.phase() == ImportPhase.UNKNOWN);
+            retryAck.setVisible(any && item.pendingDelivery() != null && !item.acknowledging());
+            retry.setVisible(!retry.isDisabled());
+            abandon.setVisible(!abandon.isDisabled());
             applyFields.setDisable(!editable);
             nameField.setDisable(!editable);
             sourceNoteField.setDisable(!editable);

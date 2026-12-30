@@ -114,6 +114,7 @@ class SettingsReferenceTest {
         var removed = s1.save().toCompletableFuture().join();
         assertEquals(Status.OK, removed.status(), String.valueOf(removed.problem()));
         assertTrue(removed.value().changed());
+        assertTrue(s1.state().references().isEmpty(), "解除已提交，编辑器不再显示待解除");
         assertNotEquals(s1v1, s1.base());
         Detail s1v2 = fixture.queries().detail(new Query(session, UUID.randomUUID()), s1.base())
                 .toCompletableFuture().join().value();

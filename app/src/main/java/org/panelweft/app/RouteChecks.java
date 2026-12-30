@@ -37,8 +37,15 @@ final class RouteChecks {
             });
         });
         if (at.draft() != null && at.plan() == null) checks = checks.thenCompose(code -> code == null
-                ? runtime.drafts().read(query, at.draft()).thenApply(draft -> draft.status() != Status.OK
-                        ? draft.problem().code() : draft.value().isEmpty() ? Code.STATE_CONFLICT : null)
+                ? runtime.drafts().read(query, at.draft()).thenApply(draft -> {
+                    if (draft.status() != Status.OK) return draft.problem().code();
+                    if (draft.value().isEmpty()) return Code.STATE_CONFLICT;
+                    var head = draft.value().get().head();
+                    if (!head.id().equals(at.draft())
+                            || at.asset() != null && (head.base() == null || !head.base().asset().equals(at.asset()))
+                            || at.exact() != null && !at.exact().equals(head.base())) return Code.STATE_CONFLICT;
+                    return null;
+                })
                 : completedFuture(code));
         if (at.exact() == null && at.asset() != null) checks = checks.thenCompose(code -> code == null
                 ? runtime.queries().summary(query, at.asset()).thenApply(row -> row.status() == Status.OK

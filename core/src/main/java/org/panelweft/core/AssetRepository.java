@@ -88,13 +88,16 @@ final class AssetRepository {
 
     static Result<Batch<Summary>> search(Window window, Filter filter) {
         String kind = filter.kind() == null ? null : filter.kind().name();
-        String key = filter.fragment() == null ? "" : normalize(filter.fragment());
+        // Ignore spacing for substring search only. Stored names, duplicate checks and ordering keep name_key.
+        String key = filter.fragment() == null ? "" : normalize(filter.fragment())
+                .replace(" ", "").replace("\u3000", "").replace("\u00a0", "");
         boolean all = filter.purpose() == Purpose.TRACE ||
                 filter.purpose() == Purpose.MANAGE && filter.includeDisabled();
         return page(window, () -> sql().query(SUMMARIES + """
-                WHERE (? IS NULL OR a.kind=?) AND instr(v.name_key,?)>0 AND (a.active OR ?)
+                WHERE (? IS NULL OR a.kind=?) AND (a.active OR ?)
+                  AND (?='' OR instr(replace(replace(replace(v.name_key,' ',''),char(12288),''),char(160),''),?)>0)
                 ORDER BY v.name_key,a.id LIMIT ? OFFSET ?
-                """, row -> summary(row, filter.purpose()), kind, kind, key, all ? 1 : 0,
+                """, row -> summary(row, filter.purpose()), kind, kind, all ? 1 : 0, key, key,
                 (long) window.limit() + 1, window.offset()));
     }
 

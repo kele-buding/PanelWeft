@@ -195,6 +195,34 @@ class GraphLayoutTest {
         assertEquals(chain.size() * (WIDTH + GAP_X) - GAP_X, line.width());
     }
 
+    @Test void automaticViewKeepsTheAnchorAndItsNeighbourReadableWhileExplicitFitShowsAll() {
+        var start = ref(0);
+        var next = ref(1);
+        var end = ref(2);
+        var graph = compute(start, List.of(start, next, end), List.of(edge(start, next), edge(next, end)));
+        for (var anchor : List.of(start, next, end)) {
+            var automatic = graph.viewport(517, 435, anchor, true);
+            var selected = graph.positions().get(anchor);
+            var neighbor = graph.positions().get(next);
+            assertEquals(.85, automatic.scale());
+            for (var point : List.of(selected, neighbor)) {
+                assertTrue(automatic.x() + automatic.scale() * point.x() >= 0);
+                assertTrue(automatic.x() + automatic.scale() * point.right() <= 517);
+            }
+            var fitted = graph.viewport(517, 435, anchor, false);
+            assertTrue(fitted.scale() < automatic.scale());
+            assertTrue(fitted.x() > 0 && fitted.x() + graph.width() * fitted.scale() <= 517);
+        }
+        assertEquals(graph.viewport(1050, 600, end, false), graph.viewport(1050, 600, start, true));
+    }
+
+    @Test void combinedMarkersAndHistoricalStatusAreDistinctFromTheSelection() {
+        var all = new GraphQuery.Node(new Caption(ref(1), Kind.PROP, "旧稿", 1, false, false),
+                true, true, true, false);
+        assertEquals("已停用 · 历史版本 · 直接影响 · 间接影响 · 已复核（保留）", GraphStatus.describe(all));
+        assertEquals("已启用 · 当前版本", GraphStatus.describe(node(ref(2), Kind.IMAGE)));
+    }
+
     @Test void interruptionDuringLayoutAbortsWithoutClearingTheWorkersFlag() {
         var edges = new AbstractList<Edge>() {
             @Override public Edge get(int index) {

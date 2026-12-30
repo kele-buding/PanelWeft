@@ -164,8 +164,8 @@ public final class AssetBrowserController implements AutoCloseable {
     public void pin(Ref exact) {
         if (closed || exact == null) return;
         long token = detailToken.next();
-        resetVersions();
-        detail = new AssetDetailState(exact.asset(), exact, null, List.of(), LoadPhase.LOADING, null);
+        if (!exact.asset().equals(versionsAsset)) resetVersions();
+        detail = new AssetDetailState(exact.asset(), exact, null, versionsFor(exact.asset()), LoadPhase.LOADING, null);
         changed();
         CompletionStage<Result<Detail>> stage = queries.detail(new Query(session, UUID.randomUUID()), exact);
         EditorResults.guard(stage).whenComplete((result, error) -> ui.run(() -> {

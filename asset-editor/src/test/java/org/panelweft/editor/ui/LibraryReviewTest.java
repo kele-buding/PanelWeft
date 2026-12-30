@@ -222,6 +222,12 @@ class LibraryReviewTest {
         ui.drain();
         assertTrue(images.hasPendingUnknown());
         var item = images.batch().items().getFirst();
+        var operation = new PendingOperation(item.currentKey(), null, null, images.batch().batchId(),
+                item.prepared().image().id(), null, null, null, Status.UNKNOWN, java.time.Instant.now());
+        assertTrue(tab.ownsPending(operation));
+        var unrelated = new PendingOperation(item.currentKey(), null, null, UUID.randomUUID(),
+                item.prepared().image().id(), null, null, null, Status.UNKNOWN, java.time.Instant.now());
+        assertFalse(tab.ownsPending(unrelated));
         tab.deactivate();
         tab.returnToLibrary();
         tab.close();
@@ -229,6 +235,7 @@ class LibraryReviewTest {
         assertFalse(images.closed());
         assertTrue(resources.released().isEmpty());
         ok(images.verifyItem(item));
+        assertFalse(tab.ownsPending(operation));
         assertEquals(Leave.CLEAN, ok(tab.requestLeave()));
         tab.returnToLibrary();
         ui.drain();

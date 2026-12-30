@@ -93,15 +93,18 @@ public final class PlanProbe {
             search.setText("岸与桥");
             search.fireEvent(new javafx.event.ActionEvent());
         });
-        until(() -> tree.getExpandedItemCount() == 3);
+        until(() -> tree.getExpandedItemCount() == 3 && tree.lookupAll(".tree-cell").stream()
+                .anyMatch(n -> n instanceof TreeCell<?> c && c.getIndex() == 2
+                        && c.lookup(".tree-asset") instanceof Label label && label.getText().contains("岸与桥")));
         change(() -> {
             tree.requestFocus();
             tree.getSelectionModel().select(1);
             tree.fireEvent(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.DOWN, false, false, false, false));
             check(tree.getSelectionModel().getSelectedIndex() == 2, "Keyboard selection");
-            var nav = window.host.root().lookupAll(".button").stream().filter(Button.class::isInstance)
-                    .map(Button.class::cast).filter(b -> "资产依赖图".equals(b.getAccessibleText())).findFirst().orElseThrow();
-            nav.fire();
+            var cell = tree.lookupAll(".tree-cell").stream()
+                    .filter(n -> n instanceof TreeCell<?> c && c.getIndex() == 2 && !c.isEmpty())
+                    .map(TreeCell.class::cast).findFirst().orElseThrow();
+            LifecycleProbe.openMenu(cell, "查看依赖图");
         });
         until(() -> window.active() instanceof GraphTab tab && tab.ready() && tab.exact.equals(demo.page()));
         change(() -> {
@@ -111,7 +114,7 @@ public final class PlanProbe {
             tree.fireEvent(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.DOWN, false, false, false, false));
             tree.fireEvent(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.ENTER, false, false, false, false));
         });
-        until(() -> window.active() instanceof TraceTab && window.active().exact.equals(demo.page()));
+        until(() -> window.active() instanceof HistoryTab && window.active().exact.equals(demo.page()));
         var opened = fx(window::active);
         window.open(list);
         change(() -> {
@@ -201,7 +204,9 @@ public final class PlanProbe {
         ok(fx(() -> window.host.open(EvidenceViews.plan(demo.session(), flow.plan, confirmed.getLast().spec().id()))));
         until(() -> tab == window.active() && table().getSelectionModel().getSelectedIndex() == 1);
         pair("steps");
-        press("依赖图");
+        press("查看依赖图");
+        until(() -> window.active() instanceof GraphTab graph && graph.ready());
+        change(() -> window.host.panes().right(true));
         until(() -> window.active() instanceof GraphTab graph && graph.ready()
                 && graph.inspector().lookup("#graph-step") instanceof Button btn && btn.isVisible()
                 && btn.getText().equals("页面换图 · 等待前置"));

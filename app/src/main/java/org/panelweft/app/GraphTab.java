@@ -35,9 +35,10 @@ final class GraphTab extends EvidenceTab {
     Set<Edge> marked = Set.of();
     long queryNanos, layoutNanos;
     private Issue issue;
-    private boolean revealPath;
+    private boolean revealPath, expired;
     UUID planId;
     private Subscription stepEvents;
+    private final Subscription changes;
 
     void plan(UUID id) {
         if (stepEvents != null) stepEvents.close();
@@ -80,7 +81,7 @@ final class GraphTab extends EvidenceTab {
         });
         more.setOnAction(e -> increase());
         more.setVisible(false);
-        var menu = Ui.describe(new MenuButton("", Icon.MORE.node(), home, more, dots), "更多图谱操作");
+        var menu = Ui.describe(new MenuButton("", Icon.MORE.node(), home, more, dots), "更多依赖图操作");
         menu.setOnShowing(e -> dots.setSelected(host.panes().dots()));
         menu.getStyleClass().add("graph-menu");
         clear.getStyleClass().add("soft");
@@ -88,10 +89,30 @@ final class GraphTab extends EvidenceTab {
         var path = Ui.icon(Icon.GRAPH, "在影响清单中选择路径高亮", () -> open(View.IMPACT, selected));
         path.visibleProperty().bind(clear.visibleProperty().not());
         path.managedProperty().bind(path.visibleProperty());
-        var toolbar = new ToolBar(direction, new Label("深度"), depth, count, Ui.spacer(), clear, path,
-                Ui.icon(Icon.LAYOUT, "自动布局", this::restart),
-                Ui.icon(Icon.LOCATE, "定位所选", () -> canvas.center(selected)),
-                Ui.icon(Icon.REFRESH, "刷新", this::reload), menu);
+        var layout = flat("自动布局", Icon.LAYOUT, this::restart);
+        var locate = flat("定位所选", Icon.LOCATE, () -> canvas.center(selected));
+        var reload = flat("刷新", Icon.REFRESH, this::reload);
+        compact(820, layout, locate, reload);
+        var commands = List.of(path, clear, layout, locate, reload);
+        var inline = Ui.row(5, commands.toArray(Node[]::new));
+        // The native overflow popup does not label icon-only buttons. Keep a named command for each.
+        var compact = root.widthProperty().lessThan(600);
+        inline.visibleProperty().bind(compact.not());
+        inline.managedProperty().bind(inline.visibleProperty());
+        count.visibleProperty().bind(root.widthProperty().greaterThan(440));
+        count.managedProperty().bind(count.visibleProperty());
+        for (var command : commands) {
+            var item = new MenuItem(command == clear ? "清除高亮" : command.getAccessibleText());
+            item.setOnAction(e -> command.fire());
+            item.visibleProperty().bind(compact.and(command.visibleProperty()));
+            menu.getItems().add(item);
+        }
+        var fit = new MenuItem("适应窗口", Icon.FIT.node());
+        fit.setOnAction(e -> canvas.fit());
+        fit.visibleProperty().bind(compact);
+        menu.getItems().add(fit);
+        menu.setId("graph-more");
+        var toolbar = new ToolBar(direction, new Label("深度"), depth, count, Ui.spacer(), inline, menu);
         toolbar.getStyleClass().add("toolbar");
         root.setTop(toolbar);
         scale.setMinWidth(40);
@@ -102,16 +123,16 @@ final class GraphTab extends EvidenceTab {
         zoom.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         StackPane.setAlignment(zoom, Pos.BOTTOM_RIGHT);
         StackPane.setMargin(zoom, new Insets(12));
-        var legend = Ui.row(6, text("来源", "muted"), Icon.ARROW.node(14), text("成稿", "muted"),
-                text("    版本变化", "muted", "warning"), text("  停用", "muted", "danger"));
+        var legend = Ui.row(4, text("来源", "muted"), Icon.ARROW.node(14), text("用于制作成稿", "muted"));
+        legend.getStyleClass().add("graph-direction");
         legend.setMouseTransparent(true);
-        legend.visibleProperty().bind(root.widthProperty().greaterThan(445));
         legend.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         StackPane.setAlignment(legend, Pos.BOTTOM_LEFT);
-        StackPane.setMargin(legend, new Insets(0, 0, 20, 18));
+        StackPane.setMargin(legend, new Insets(0, 0, 16, 14));
         root.setCenter(new StackPane(canvas, legend, zoom));
         root.getBottom().visibleProperty().bind(status.textProperty().isNotEmpty());
         root.getBottom().managedProperty().bind(root.getBottom().visibleProperty());
+        changes = TraceChanges.observe(this);
     }
 
     Node inspector() { return inspector; }
@@ -132,8 +153,9 @@ final class GraphTab extends EvidenceTab {
     void focus(Issue issue) {
         this.issue = issue;
         revealPath = issue != null;
-        selected = exact;
+        expired = false;
         if (issue != null) {
+            selected = exact;
             expanded.clear();
             collapsed.clear();
             direction.getSelectionModel().selectFirst();
@@ -219,6 +241,13 @@ final class GraphTab extends EvidenceTab {
                 work.add(path);
                 path.whenCompleteAsync((edges, fault) -> {
                     if (!alive() || generation != ticket) return;
+                    if (fault == null && edges.status() != Status.OK && edges.problem().code() == Code.STALE_QUERY) {
+                        // Drop the obsolete evidence, never draw it against a new snapshot.
+                        issue = null;
+                        expired = true;
+                        refresh();
+                        return;
+                    }
                     if (fault != null || edges.status() != Status.OK) {
                         failed(fault == null ? edges.problem().code() : Code.INTERNAL);
                         return;
@@ -279,7 +308,8 @@ final class GraphTab extends EvidenceTab {
         labels.clear();
         view.nodes().forEach((ref, data) -> labels.put(ref, data.caption()));
         if (!view.nodes().containsKey(selected)) selected = exact;
-        host.title(this, name(exact) + " · 图谱");
+        var center = labels.get(exact);
+        host.title(this, center.name() + " V" + center.number() + " · 依赖图");
         count.setText(scene.nodes().size() + " 个版本    " + scene.edges().size() + " 处引用");
         more.setVisible(view.truncated() && limit < 1000);
         if (issue != null) {
@@ -291,9 +321,13 @@ final class GraphTab extends EvidenceTab {
         inspector.setDisable(false);
         pictures.display();
         host.docks();
-        canvas.display(view, geometry, selected, highlight, reset);
+        canvas.display(view, geometry, exact, selected, highlight, reset);
         reset = false;
         select(selected, false);
+        if (expired) {
+            expired = false;
+            status.setText("引用或复核记录已变化，已取消旧高亮。请在影响清单重新选择路径。");
+        }
     }
 
     void select(Ref ref, boolean openEditor) {
@@ -303,7 +337,6 @@ final class GraphTab extends EvidenceTab {
         var data = node.caption();
         inspector.select(ref, node);
         pictures.select(ref);
-        host.highlight(ref);
         canvas.selected(ref);
         status.setText(scene.truncated() ? "已达 " + limit + " 节点，请缩小深度或切换中心"
                 : scene.edges().isEmpty() ? "当前范围没有可见引用" : "");
@@ -319,6 +352,7 @@ final class GraphTab extends EvidenceTab {
     }
 
     @Override public void close() {
+        changes.close();
         super.close();
         cancel();
         if (stepEvents != null) stepEvents.close();

@@ -4,6 +4,7 @@ import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
+import javafx.stage.Modality;
 import javafx.stage.Window;
 
 public final class Ui {
@@ -67,6 +68,7 @@ public final class Ui {
     public static Alert confirmation(Window owner, String title, String message) {
         var alert = new Alert(Alert.AlertType.CONFIRMATION, message, ButtonType.YES, ButtonType.NO);
         alert.initOwner(owner);
+        if (owner != null) alert.initModality(Modality.WINDOW_MODAL);
         alert.setHeaderText(title);
         alert.setTitle(title);
         alert.setGraphic(Icon.WARNING.node(22));

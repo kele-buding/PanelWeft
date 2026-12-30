@@ -1,0 +1,39 @@
+.overview .overview-page { -fx-padding: 19 24 24 24; }
+.overview .overview-heading {
+    -fx-padding: 0 0 9 0;
+    -fx-border-width: 0 0 1 0;
+    -fx-border-color: -pw-line;
+}
+.overview .overview-heading .headline { -fx-font-size: 22px; }
+.overview .section { -fx-font-size: 15px; }
+.overview .overview-path {
+    -fx-text-fill: -pw-muted;
+    -fx-font-size: 12px;
+    -fx-padding: 1 2;
+}
+.overview .overview-item {
+    -fx-padding: 4 7;
+    -fx-alignment: center-left;
+    -fx-graphic-text-gap: 0;
+    -fx-min-height: 32;
+}
+.overview .overview-item:hover .label, .overview .overview-picture:hover, .overview .overview-path:hover {
+    -fx-text-fill: -pw-accent;
+}
+.overview .overview-item.attention .glyph { -fx-stroke: -pw-warning; }
+.overview .overview-item.danger-text .glyph { -fx-stroke: -pw-danger; }
+.overview .overview-picture {
+    -fx-padding: 3 3 6 3;
+    -fx-font-size: 12px;
+    -fx-graphic-text-gap: 6;
+}
+.overview .toggle-button {
+    -fx-min-height: 24;
+    -fx-padding: 2 9;
+    -fx-font-size: 12px;
+    -fx-border-radius: 4;
+    -fx-background-radius: 4;
+}
+.overview .overview-empty { -fx-padding: 5 0 8 0; }
+.overview .overview-unavailable { -fx-padding: 5 0; }
+.overview .overview-unavailable .label { -fx-text-fill: -pw-muted; }

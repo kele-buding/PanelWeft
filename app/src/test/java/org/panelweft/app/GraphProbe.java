@@ -7,6 +7,7 @@ import javafx.event.Event;
 import javafx.scene.control.Tab;
 import javafx.scene.paint.Color;
 import org.panelweft.api.*;
+import org.panelweft.editor.ui.EditTab;
 import org.panelweft.ui.Theme;
 import org.panelweft.ui.View;
 
@@ -80,16 +81,25 @@ public final class GraphProbe {
         check(fx(() -> !offline.scene.nodes().get(disabled.actual()).caption().active()), "Disabled link");
         click(offline, disabled.actual());
         window.capture(out.resolve("disabled.png"));
+        // A missing exact version must keep the diagram and provide actionable feedback.
+        var original = disabled.actual();
         fx(() -> {
-            var point = offline.geometry.positions().get(disabled.actual());
-            var canvas = offline.canvas;
-            canvas.click(canvas.screenX(point.x() + 12), canvas.screenY(point.y() + 12), true);
-            check(window.active() == offline && window.host.root().lookupAll(".label").stream()
-                    .anyMatch(n -> n instanceof javafx.scene.control.Label label
-                            && label.getText() != null && label.getText().contains("对应编辑器尚未接入")),
-                    "Unavailable editor must keep the selected diagram and provide feedback");
+            offline.open(View.EDIT, new Ref(original.asset(), new VersionId(UUID.randomUUID())));
             return null;
         });
+        until(() -> window.active() == offline && window.host.root().lookupAll(".label").stream()
+                .anyMatch(n -> n instanceof javafx.scene.control.Label label
+                        && Feedback.describe(Code.VERSION_MISSING).equals(label.getText())));
+        fx(() -> {
+            var point = offline.geometry.positions().get(original);
+            var canvas = offline.canvas;
+            canvas.click(canvas.screenX(point.x() + 12), canvas.screenY(point.y() + 12), true);
+            return null;
+        });
+        until(() -> window.tabs().getSelectionModel().getSelectedItem().getUserData() instanceof EditTab tab
+                && tab.ready() && original.equals(tab.baseRef()));
+        check(fx(() -> offline.selected.equals(original) && window.tabs().getTabs().stream()
+                .anyMatch(tab -> tab.getUserData() == offline)), "Editor replaced the diagram");
         var selected = graph(story.page(), null);
         configure(selected, 1, 1, 100);
         check(fx(() -> selected.scene.nodes().size()) == 3, "Depth one");
@@ -225,7 +235,7 @@ public final class GraphProbe {
     public static void main(String[] args) throws Exception {
         var base = Files.createTempDirectory("panelweft-graph-");
         var out = Files.createDirectories(Path.of(args[0]));
-        Platform.startup(() -> {});
+        Platform.startup(() -> Platform.setImplicitExit(false));
         try (var runtime = new ProjectRuntime(base.resolve("catalog"), List.of())) {
             var story = DemoProject.seed(runtime, base.resolve("潮汐邮局"));
             var probe = new GraphProbe(runtime);

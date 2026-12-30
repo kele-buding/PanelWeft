@@ -67,6 +67,7 @@ public final class ThumbnailView extends StackPane implements AutoCloseable {
     private void update() {
         if (request != null) request.close();
         request = null;
+        Motion.cancel(image);
         image.setImage(null);
         placeholder.setVisible(true);
         message.setVisible(false);
@@ -80,6 +81,7 @@ public final class ThumbnailView extends StackPane implements AutoCloseable {
             pseudoClassStateChanged(BUSY, preview.busy());
             pseudoClassStateChanged(ERROR, preview.image() == null && !preview.busy() && !preview.empty());
             image.setImage(preview.image());
+            if (preview.image() != null) Motion.image(image);
             placeholder.setVisible(preview.image() == null);
             message.setText(preview.message());
             message.setVisible(!preview.empty() && !preview.message().isBlank());

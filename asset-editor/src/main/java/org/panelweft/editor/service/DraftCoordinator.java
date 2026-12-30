@@ -181,6 +181,36 @@ public final class DraftCoordinator implements DraftSink, AutoCloseable {
         putNow(new DraftMark(draftId, sequence), latestSnapshot);
     }
 
+    /** Flush the approved edit only. A newer keystroke invalidates the close request. */
+    public CompletionStage<Result<Unit>> keepCurrent() {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!dirty || savePaused || conflict || latestSnapshot == null) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        var mark = new DraftMark(draftId, sequence);
+        Edit snapshot = latestSnapshot;
+        if (inFlight != null && inFlight.mark.sequence() < sequence) {
+            return inFlight.future.thenCompose(previous -> {
+                if (previous.status() != Status.OK) {
+                    return EditorResults.completed(new Result<>(previous.status(), null, previous.problem()));
+                }
+                if (mark.sequence() != sequence || snapshot != latestSnapshot) {
+                    return EditorResults.completedFailure(Code.STATE_CONFLICT);
+                }
+                return keepCurrent();
+            });
+        }
+        return putNow(mark, snapshot).thenApply(result -> {
+            if (result.status() != Status.OK) return new Result<>(result.status(), null, result.problem());
+            if (!live() || !dirty || savePaused || conflict || mark.sequence() != sequence
+                    || snapshot != latestSnapshot || lastAckedSequence != sequence
+                    || !sameStoredEdit(lastStoredSnapshot, snapshot)) {
+                return EditorResults.failed(Code.STATE_CONFLICT);
+            }
+            return EditorResults.ok(Unit.DONE);
+        });
+    }
+
     private static <T> CompletionStage<Result<T>> write(Supplier<CompletionStage<Result<T>>> send) {
         try {
             return EditorResults.guardWrite(send.get());

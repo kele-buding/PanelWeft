@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.panelweft.api.*;
 
@@ -28,7 +29,7 @@ final class ProjectCatalog implements AutoCloseable {
         }
     }
 
-    record Recent(ProjectId id, Path directory) {}
+    record Recent(ProjectId id, Path directory, String name, Instant opened) {}
 
     ProjectCatalog(Path root) throws IOException, SQLException {
         Files.createDirectories(root);
@@ -36,6 +37,7 @@ final class ProjectCatalog implements AutoCloseable {
         if (Files.isSymbolicLink(file)) throw new IOException("Invalid catalog");
         db = DriverManager.getConnection("jdbc:sqlite:" + file.toUri().toASCIIString());
         try (var statement = db.createStatement()) {
+            statement.execute("PRAGMA busy_timeout=5000");
             statement.execute("PRAGMA synchronous=FULL");
             statement.execute("""
                     CREATE TABLE IF NOT EXISTS creation_index(
@@ -54,6 +56,14 @@ final class ProjectCatalog implements AutoCloseable {
                     CREATE TABLE IF NOT EXISTS recent_project(
                         project_id TEXT PRIMARY KEY, directory TEXT NOT NULL, opened TEXT NOT NULL
                     ) STRICT""");
+            // Legacy recent_project.opened also includes creation times. Only a successful
+            // exclusive open supplies reliable display metadata.
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS recent_display(
+                        project_id TEXT PRIMARY KEY REFERENCES recent_project(project_id) ON DELETE CASCADE,
+                        name TEXT NOT NULL, opened TEXT NOT NULL
+                    ) STRICT""");
+            statement.execute("PRAGMA foreign_keys=ON");
         } catch (SQLException e) {
             db.close();
             throw e;
@@ -88,11 +98,17 @@ final class ProjectCatalog implements AutoCloseable {
     }
 
     void success(Entry entry) {
+        transaction(() -> {
+            finish(entry, null);
+            remember(entry.key().project(), entry.directory());
+        });
+    }
+
+    private void transaction(Runnable work) {
         try {
             db.setAutoCommit(false);
             try {
-                finish(entry, null);
-                remember(entry.key().project(), entry.directory());
+                work.run();
                 db.commit();
             } catch (RuntimeException | SQLException failure) {
                 db.rollback();
@@ -139,9 +155,42 @@ final class ProjectCatalog implements AutoCloseable {
                 id.value().toString(), path.toString(), TIME.format(Instant.now()));
     }
 
+    /** Only a known success may follow a move. An uncertain initialization stays at its authorized path. */
+    Optional<Entry> movedCreation(ProjectInfo info) {
+        return query("""
+                SELECT * FROM creation_index WHERE project_id=? AND directory<>?
+                AND stage='FINAL' AND status='OK' AND delivered=0""",
+                ProjectCatalog::entry, info.id().value().toString(), info.directory().toString()).stream().findFirst();
+    }
+
+    void opened(ProjectInfo info, Optional<Entry> verifiedReceipt) {
+        transaction(() -> {
+            remember(info.id(), info.directory());
+            verifiedReceipt.ifPresent(entry -> update("""
+                    UPDATE creation_index SET directory=?
+                    WHERE project_id=? AND operation_id=? AND digest=? AND directory=?
+                    AND stage='FINAL' AND status='OK' AND delivered=0""",
+                    info.directory().toString(), info.id().value().toString(), operation(entry.key()),
+                    entry.digest(), entry.directory().toString()));
+            update("""
+                    INSERT INTO recent_display(project_id,name,opened)
+                    SELECT project_id,?,opened FROM recent_project WHERE project_id=? AND directory=?
+                    ON CONFLICT(project_id) DO UPDATE SET name=excluded.name, opened=excluded.opened""",
+                    info.name(), info.id().value().toString(), info.directory().toString());
+        });
+    }
+
+    boolean forget(ProjectId id, Path directory) {
+        return update("DELETE FROM recent_project WHERE project_id=? AND directory=?",
+                id.value().toString(), directory.toString()) == 1;
+    }
+
     List<Recent> recent() {
-        return query("SELECT project_id,directory FROM recent_project ORDER BY opened DESC,project_id",
-                r -> new Recent(new ProjectId(UUID.fromString(r.getString(1))), Path.of(r.getString(2))));
+        return query("""
+                SELECT p.project_id,p.directory,d.name,d.opened FROM recent_project p
+                LEFT JOIN recent_display d ON d.project_id=p.project_id ORDER BY p.opened DESC,p.project_id""",
+                r -> new Recent(new ProjectId(UUID.fromString(r.getString(1))), Path.of(r.getString(2)),
+                        r.getString(3), r.getString(4) == null ? null : Instant.parse(r.getString(4))));
     }
 
     @FunctionalInterface

@@ -13,7 +13,7 @@ import org.panelweft.ui.*;
 final class ImpactTab extends EvidenceTab {
     private final TableView<Issue> table = new TableView<>();
     private final Map<UUID, Issue> selection = new LinkedHashMap<>();
-    private final Button plan = flat("更新预案", Icon.LAYOUT, () -> host.plan(List.copyOf(selection.values())));
+    private final Button plan = flat("更新预案", Icon.LAYOUT, this::startPlan);
     private final List<Issue> loaded = new ArrayList<>();
     private final ComboBox<String> filter = new ComboBox<>();
     private final Label totals = text("", "muted");
@@ -27,10 +27,11 @@ final class ImpactTab extends EvidenceTab {
     private final Button nextPath = flat("更多路径", Icon.MORE, () -> loadPaths(false));
     private final Button submit = Ui.button("确认本项", Icon.CHECK, this::decide);
     private final Button recheck = flat("重新核实", Icon.REFRESH, this::recheck);
-    private final Button trace = flat("查看依赖", Icon.LOCATE, () -> open(View.TRACE, selected().output()));
-    private final Button source = flat("引用版本", Icon.FILE, () -> open(View.TRACE, selected().actual()));
+    private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, selected().output()));
+    private final Button source = flat("打开引用版本", Icon.BOOK, () -> open(View.EDIT, selected().actual()));
     private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
-    private final HBox controls = line(trace, source, highlight, nextPath, recheck);
+    private final Button openAsset = flat("打开成稿", Icon.FILE, () -> open(View.EDIT, selected().output()));
+    private final HBox controls = line(openAsset, trace, source, highlight, nextPath, recheck);
     private final HBox choices = line(decision, reason, submit);
     private record Form(long revision, int choice, String reason) {}
     private final Map<UUID, Form> forms = new HashMap<>();
@@ -44,6 +45,7 @@ final class ImpactTab extends EvidenceTab {
     private String pathStatus = "";
     private UUID focused;
     private final Label preflight = text("");
+    private final Label planHint = text("", "accent");
     private final Button verify = Ui.icon(Icon.PAGE, "核实导出资源", this::verifyExport);
     private final ExportPreflight checks;
     private final Subscription notices;
@@ -78,7 +80,11 @@ final class ImpactTab extends EvidenceTab {
             bar.getChildren().add(all);
         }
         compact(680, more);
-        root.setTop(new VBox(bar, preflight));
+        planHint.setWrapText(true);
+        planHint.setPadding(new javafx.geometry.Insets(4, 12, 4, 12));
+        planHint.visibleProperty().bind(planHint.textProperty().isNotEmpty());
+        planHint.managedProperty().bind(planHint.visibleProperty());
+        root.setTop(new VBox(bar, planHint, preflight));
         reload.setOnFinished(e -> {
             if (visible && alive() && !deliveryBusy() && !checks.pending()) refresh();
         });
@@ -154,7 +160,7 @@ final class ImpactTab extends EvidenceTab {
         choices.getStyleClass().add("issue-review");
         controls.setSpacing(4);
         controls.setMinWidth(Region.USE_PREF_SIZE);
-        compact(950, trace, source, nextPath);
+        compact(1050, openAsset, trace, source, nextPath);
         compact(710, recheck, highlight);
         Ui.describe(submit, "确认本项");
         compact(410, submit);
@@ -303,11 +309,11 @@ final class ImpactTab extends EvidenceTab {
                 }
                 menu.show(inspect, Side.BOTTOM, 0, 0);
             });
-            row.getChildren().addAll(inspect, Icon.ARROW.node(), assetLink(edges.getLast().link().input()));
+            row.getChildren().addAll(inspect, text("间接引用", "muted"), assetLink(edges.getLast().link().input()));
         } else {
             for (var edge : edges) {
                 var position = text(EvidenceViews.position(edge.link().position()), "edge-position");
-                row.getChildren().addAll(position, Icon.ARROW.node(14), assetLink(edge.link().input()));
+                row.getChildren().addAll(position, text("引用", "muted"), assetLink(edge.link().input()));
             }
         }
         return row;
@@ -329,6 +335,34 @@ final class ImpactTab extends EvidenceTab {
             case DISABLED -> "停用引用";
             case BROKEN -> "引用断点";
         };
+    }
+
+    void setFilter(IssueKind type) {
+        planHint.setText("");
+        if (type == null) filter.getSelectionModel().selectFirst();
+        else filter.getSelectionModel().select(kind(type));
+    }
+
+    void guidePlan() {
+        setFilter(null);
+        planHint.setText("勾选待处理的变更原因，再点「更新预案」选择处理方式和输入版本。");
+    }
+
+    private void startPlan() {
+        planHint.setText("");
+        host.plan(List.copyOf(selection.values()));
+    }
+
+    Location contextLocation() {
+        return detail == null ? location() : EvidenceViews.at(View.IMPACT, session, detail.output());
+    }
+
+    // The side panel supplies identity, never a Decision or a cached revision.
+    void focusIssue(UUID id) {
+        if (deliveryBusy()) return;
+        setFilter(null);
+        focused = id;
+        if (!loaded.isEmpty()) display();
     }
 
     private Issue selected() { return table.getSelectionModel().getSelectedItem(); }
@@ -396,7 +430,7 @@ final class ImpactTab extends EvidenceTab {
             heading.setTooltip(new Tooltip(name(exact) + "  ·  复核记录"));
         }
         totals.setText((list.more() ? "已加载 " : "") + count + " 份成稿  /  " + items.size() + " 个原因");
-        table.setPlaceholder(text("当前范围内没有匹配的问题", "muted"));
+        table.setPlaceholder(text(list.more() ? "已加载的记录中暂无匹配项，请加载更多" : "当前范围内没有匹配的问题", "muted"));
         // Replacing TableView items can emit transient null/first-item selections. Preserve a still
         // visible detail and its paths, including the user's in-progress decision and path cursor.
         var row = items.stream().filter(i -> i.id().equals(focused)).findFirst()
@@ -410,6 +444,7 @@ final class ImpactTab extends EvidenceTab {
             displaying = false;
         }
         show(row);
+        if (row != null && exact != null) table.scrollTo(row);
         if (row == null) {
             pathStatus = "清单已更新";
             status();
@@ -421,6 +456,7 @@ final class ImpactTab extends EvidenceTab {
 
         // The immutable row already contains the complete issue history. Only its paths need a query.
         detail = issue;
+        if (visible && alive()) host.contextChanged(this);
         pathPages.clear();
         pathStatus = "";
         controls.setVisible(issue != null);
