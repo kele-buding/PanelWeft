@@ -129,6 +129,58 @@ class PageDraftCoordinatorTest {
         assertEquals(9, coordinator.formalSequence());
     }
 
+    @Test
+    void beginEditReservesASequenceBeforeAnyDraftStore() {
+        var drafts = new ScriptedDrafts();
+        var id = new DraftId(UUID.randomUUID());
+        var coordinator = new PageDraftCoordinator(drafts, id);
+
+        DraftMark reserved = coordinator.beginEdit();
+
+        assertEquals(1, reserved.sequence());
+        assertEquals(1, coordinator.localSequence());
+        assertTrue(coordinator.dirty());
+        assertTrue(drafts.marks.isEmpty());
+        var stored = coordinator.store(SESSION, reserved, new PageOrder(1, List.of()));
+        assertEquals(1, drafts.marks.getFirst().sequence());
+        drafts.responses.getFirst().complete(PageResults.ok(
+                new DraftHead(id, 1, Kind.PAGE, null, NOW)));
+        assertEquals(Status.OK, await(stored).status());
+        assertEquals(1, coordinator.localSequence());
+        assertEquals(1, coordinator.savedSequence());
+        assertEquals(Status.FAILED, coordinator.store(SESSION,
+                new DraftMark(id, 2), new PageOrder(1, List.of()))
+                .toCompletableFuture().join().status());
+        assertEquals(Status.FAILED, coordinator.store(SESSION,
+                new DraftMark(new DraftId(UUID.randomUUID()), 1), new PageOrder(1, List.of()))
+                .toCompletableFuture().join().status());
+        assertEquals(1, drafts.marks.size());
+    }
+
+    @Test
+    void discardDelegatesCoreDiscardAndClosesTheDraftSession() {
+        var drafts = new ScriptedDrafts();
+        var id = new DraftId(UUID.randomUUID());
+        var coordinator = new PageDraftCoordinator(drafts, id);
+        DraftMark reserved = coordinator.beginEdit();
+        var stored = coordinator.store(SESSION, reserved, new PageOrder(1, List.of()));
+        drafts.responses.getFirst().complete(PageResults.ok(
+                new DraftHead(id, 1, Kind.PAGE, null, NOW)));
+        assertEquals(Status.OK, await(stored).status());
+
+        var discarded = await(coordinator.discard(SESSION));
+
+        assertEquals(Status.OK, discarded.status());
+        assertTrue(coordinator.discarded());
+        assertFalse(coordinator.dirty());
+        assertEquals(1, drafts.discardCalls);
+        assertEquals(1, drafts.discardThrough.sequence());
+        var after = await(coordinator.store(SESSION, new PageOrder(1, List.of())));
+        assertEquals(Status.FAILED, after.status());
+        assertEquals(org.panelweft.api.Code.STATE_CONFLICT, after.problem().code());
+        assertThrows(IllegalStateException.class, coordinator::beginEdit);
+    }
+
     private static <T> T await(CompletionStage<T> stage) {
         return stage.toCompletableFuture().join();
     }
@@ -137,6 +189,8 @@ class PageDraftCoordinatorTest {
         final List<DraftMark> marks = new ArrayList<>();
         final List<Edit> edits = new ArrayList<>();
         final List<CompletableFuture<Result<DraftHead>>> responses = new ArrayList<>();
+        int discardCalls;
+        DraftMark discardThrough;
 
         @Override
         public CompletionStage<Result<Batch<DraftHead>>> list(Window window, AssetId asset) {
@@ -160,7 +214,9 @@ class PageDraftCoordinatorTest {
 
         @Override
         public CompletionStage<Result<Unit>> discard(Session session, DraftMark through) {
-            throw new UnsupportedOperationException();
+            discardCalls++;
+            discardThrough = through;
+            return CompletableFuture.completedFuture(PageResults.ok(Unit.DONE));
         }
     }
 }

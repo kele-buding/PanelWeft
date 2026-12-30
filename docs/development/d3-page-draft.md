@@ -25,7 +25,9 @@
   正式完整性校验和布局切换。按 B-S2-02 任务卡，**暂禁有图缩格**：`STACKED` 任一侧
   仍有画格时拒绝改 `SINGLE`；保留位置必须显式给出 `TOP` 或 `BOTTOM`。
 - `generation/page/PageDraftCoordinator`：稳定 `DraftId`、单调 `sequence`、本地/草稿/正式
-  三层下界、暂存应答乱序过滤、恢复已存草稿后继续递增、正式保存期间新输入保持脏。
+  三层下界、暂存应答乱序过滤、恢复已存草稿后继续递增、正式保存期间新输入保持脏；
+  `beginEdit()` 在内存编辑发生时立即占用序号，`store(session, mark, edit)` 不重复占号，
+  支持同一快照稍后暂存或跳过暂存直接正式保存。
 - `generation/page/PageEditService`：
   - 新页读取 `StructureService.order(PAGES)` 得到页序修订，建立空单格草稿；
   - 已有页读取 `AssetQueryService.detail`，核对 `Kind.PAGE`、可读性、`PageLayout` 和
@@ -48,6 +50,8 @@
 - `PagePreviewLoader`：通过 `AssetQueryService.detail` 找到 `FRAME` 的 `ImageContent`，再用
   `ResourceService.acquire(ReadUse.PREVIEW)` 读取图像字节与 `ImageInfo`；每张图立即关闭
   `ImageHandle`，空槽跳过，不可读原图返回失败，不直接访问项目文件。
+- `PageDraftCoordinator.discard`：仅在明确放弃后调用 `DraftService.discard`，成功后会话
+  进入终止态；之后 `beginEdit`/`store` 被拒绝，不能把旧稿重新写回。
 
 ## 本地测试证据
 
@@ -59,9 +63,9 @@
 `PageLayoutModelTest` 4 项：单/双格结构、草稿空槽、正式完整性、槽位选择、显式
 `keepFrom`、单→双、暂禁有图缩格、空双格缩单。
 
-`PageDraftCoordinatorTest` 4 项：新稿从 0 开始、仅成功推进已保存下界、迟到低序号
+`PageDraftCoordinatorTest` 6 项：新稿从 0 开始、仅成功推进已保存下界、迟到低序号
 不覆盖高序号、失败/UNKNOWN 不推进、恢复 seq7 后续写 seq8/9、正式保存成功时保留
-保存期间的新输入。
+保存期间的新输入、`beginEdit` 先占号再做暂存、放弃草稿后拒绝继续写。
 
 `PageEditServiceTest` 11 项：新页读页序修订、已有页绑定 base/linkRevision、恢复草稿
 身份与序列、新页保存使用 `Write.submitted` 与 `orderRevision` 且成功后才清 dirty、
@@ -76,7 +80,7 @@
 `PagePreviewLoaderTest` 3 项：双格经预览端口读取并关闭句柄、空槽不查询也不读取、
 后续画格不可读时失败且前一张句柄已关闭。
 
-结果：`generation` 69 项、根工程 clean verify 170 项通过，失败/错误/跳过均为 0。
+结果：`generation` 71 项、根工程 clean verify 172 项通过，失败/错误/跳过均为 0。
 测试使用冻结接口的替身，不代表真实 Core 页面实现已联验。
 
 ## 尚未完成（B-S2-02 仍未验收）

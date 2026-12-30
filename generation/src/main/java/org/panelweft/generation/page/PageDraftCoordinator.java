@@ -11,6 +11,7 @@ import org.panelweft.api.Edit;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
+import org.panelweft.api.Unit;
 
 /**
  * One page-edit session's draft sequence state. Drafts remain Core-owned; this class only keeps
@@ -25,6 +26,7 @@ public final class PageDraftCoordinator {
     private long savedSequence;
     private long formalSequence;
     private DraftHead latestHead;
+    private boolean discarded;
 
     public PageDraftCoordinator(DraftService drafts, DraftId draftId) {
         this.drafts = Objects.requireNonNull(drafts, "drafts");
@@ -55,25 +57,62 @@ public final class PageDraftCoordinator {
     }
 
     public synchronized boolean dirty() {
-        return localSequence > formalSequence;
+        return !discarded && localSequence > formalSequence;
     }
 
     public synchronized DraftHead latestHead() {
         return latestHead;
     }
 
-    /** Reserve the next draft sequence and persist one immutable edit snapshot. */
+    public synchronized boolean discarded() {
+        return discarded;
+    }
+
+    /**
+     * Reserve the next sequence immediately when an in-memory edit happens. The UI may then save
+     * this immutable snapshot later, or skip the draft put and submit the current mark formally.
+     */
+    public synchronized DraftMark beginEdit() {
+        if (discarded) {
+            throw new IllegalStateException("draft has been discarded");
+        }
+        return new DraftMark(draftId, ++localSequence);
+    }
+
+    /** Reserve the next sequence and persist one immutable edit snapshot. */
     public CompletionStage<Result<DraftHead>> store(Session session, Edit edit) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(edit, "edit");
-        long sequence;
-        synchronized (this) {
-            sequence = ++localSequence;
+        try {
+            return store(session, beginEdit(), edit);
+        } catch (IllegalStateException closed) {
+            return java.util.concurrent.CompletableFuture.completedFuture(PageResults.failed(
+                    org.panelweft.api.Code.STATE_CONFLICT, "草稿已放弃，不能继续暂存"));
         }
-        long expectedSequence = sequence;
+    }
+
+    /** Persist an already reserved edit sequence without allocating another one. */
+    public CompletionStage<Result<DraftHead>> store(Session session, DraftMark expected,
+                                                     Edit edit) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(edit, "edit");
+        long expectedSequence = expected.sequence();
+        synchronized (this) {
+            if (discarded) {
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                        PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
+                                "草稿已放弃，不能继续暂存"));
+            }
+            if (!draftId.equals(expected.draft()) || expectedSequence > localSequence) {
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                        PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
+                                "草稿序列不属于当前编辑"));
+            }
+        }
         CompletionStage<Result<DraftHead>> stored;
         try {
-            stored = drafts.put(session, new DraftMark(draftId, sequence), edit);
+            stored = drafts.put(session, expected, edit);
             if (stored == null) {
                 return java.util.concurrent.CompletableFuture.completedFuture(PageResults.failed(
                         org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿暂存没有返回结果"));
@@ -103,6 +142,42 @@ public final class PageDraftCoordinator {
                 }
             }
             return result;
+        });
+    }
+
+    /** Explicitly abandon the whole current draft session after user confirmation. */
+    public CompletionStage<Result<Unit>> discard(Session session) {
+        Objects.requireNonNull(session, "session");
+        long through;
+        synchronized (this) {
+            if (discarded) {
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                        PageResults.ok(Unit.DONE));
+            }
+            through = localSequence;
+        }
+        CompletionStage<Result<Unit>> result;
+        try {
+            result = drafts.discard(session, new DraftMark(draftId, through));
+            if (result == null) {
+                return java.util.concurrent.CompletableFuture.completedFuture(PageResults.failed(
+                        org.panelweft.api.Code.PERSISTENCE_ERROR, "放弃草稿没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            return java.util.concurrent.CompletableFuture.completedFuture(PageResults.failed(
+                    org.panelweft.api.Code.PERSISTENCE_ERROR, "放弃草稿失败"));
+        }
+        return result.handle((saved, failure) -> {
+            if (failure != null || saved == null) {
+                return PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR,
+                        "放弃草稿失败");
+            }
+            if (saved.status() == Status.OK) {
+                synchronized (this) {
+                    discarded = true;
+                }
+            }
+            return saved;
         });
     }
 
