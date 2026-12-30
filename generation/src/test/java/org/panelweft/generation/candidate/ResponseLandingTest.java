@@ -524,10 +524,12 @@ class ResponseLandingTest {
             assertNotNull(oldClaim);
 
             var recoveryFetcher = new GateFetcher();
-            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
-                    recoveryFetcher, rig.service, CLOCK);
-            var first = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
-            var second = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            var reopenedSession = rig.newSession();
+            var reopenedSupport = rig.reopenedSupport();
+            var reopened = new RemoteImageDownloadService(rig.repository, reopenedSupport,
+                    recoveryFetcher, rig.landingFor(reopenedSupport), CLOCK);
+            var first = reopened.download(reopenedSession, rig.taskId, 1).toCompletableFuture();
+            var second = reopened.download(reopenedSession, rig.taskId, 1).toCompletableFuture();
             recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
             CompletableFuture.anyOf(first, second).get(5, TimeUnit.SECONDS);
             var busy = first.isDone() ? first : second;
@@ -568,9 +570,12 @@ class ResponseLandingTest {
             oldFetcher.entered.get(5, TimeUnit.SECONDS);
 
             var recoveryFetcher = new GateFetcher();
-            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
-                    recoveryFetcher, rig.service, CLOCK);
-            var recovered = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            var reopenedSession = rig.newSession();
+            var reopenedSupport = rig.reopenedSupport();
+            var reopened = new RemoteImageDownloadService(rig.repository, reopenedSupport,
+                    recoveryFetcher, rig.landingFor(reopenedSupport), CLOCK);
+            var recovered = reopened.download(reopenedSession, rig.taskId, 1)
+                    .toCompletableFuture();
             recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
             String newClaim = rig.remote().fetchClaim();
             assertNotNull(newClaim);
@@ -610,9 +615,12 @@ class ResponseLandingTest {
             oldFetcher.entered.get(5, TimeUnit.SECONDS);
 
             var recoveryFetcher = new GateFetcher();
-            var reopened = new RemoteImageDownloadService(rig.repository, rig.support,
-                    recoveryFetcher, rig.service, CLOCK);
-            var recovered = reopened.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            var reopenedSession = rig.newSession();
+            var reopenedSupport = rig.reopenedSupport();
+            var reopened = new RemoteImageDownloadService(rig.repository, reopenedSupport,
+                    recoveryFetcher, rig.landingFor(reopenedSupport), CLOCK);
+            var recovered = reopened.download(reopenedSession, rig.taskId, 1)
+                    .toCompletableFuture();
             recoveryFetcher.entered.get(5, TimeUnit.SECONDS);
             String newClaim = rig.remote().fetchClaim();
             assertNotNull(newClaim);
@@ -637,6 +645,148 @@ class ResponseLandingTest {
                     new RawImage(Media.PNG, png())));
             assertEquals(Status.OK, recovered.get(5, TimeUnit.SECONDS).status());
             assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void anotherServiceInTheSameSessionCannotTakeOverAnActiveFetch() throws Exception {
+        try (var rig = new Rig("remote-same-session-active-fetch", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var firstFetcher = new GateFetcher();
+            var firstService = new RemoteImageDownloadService(rig.repository, rig.support,
+                    firstFetcher, rig.service, CLOCK);
+            var firstPending = firstService.download(rig.session, rig.taskId, 1)
+                    .toCompletableFuture();
+            firstFetcher.entered.get(5, TimeUnit.SECONDS);
+            String claim = rig.remote().fetchClaim();
+            assertNotNull(claim);
+            int fetchAttempts = rig.remote().fetchAttemptCount();
+
+            var secondFetcher = new GateFetcher();
+            var secondService = new RemoteImageDownloadService(rig.repository, rig.support,
+                    secondFetcher, rig.service, CLOCK);
+            var refused = await(secondService.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, refused.status());
+            assertEquals(Code.RESOURCE_BUSY, refused.problem().code());
+            assertEquals(0, secondFetcher.calls.get());
+            assertEquals(claim, rig.remote().fetchClaim());
+            assertEquals(fetchAttempts, rig.remote().fetchAttemptCount());
+            assertNull(rig.remote().fetchedAt());
+            assertNull(rig.candidate().downloadedSha256());
+
+            firstFetcher.pending.complete(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            assertEquals(Status.OK, firstPending.get(5, TimeUnit.SECONDS).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(1, firstFetcher.calls.get());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void duplicateDownloadWhileLandingIsPausedIsBusyAndLeavesClaimUntouched()
+            throws Exception {
+        try (var rig = new Rig("remote-duplicate-during-landing", 1024 * 1024)) {
+            rig.addRemoteReference(
+                    "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+            var fetcher = new GateFetcher();
+            var gate = new WriteGate(rig.storage, false);
+            var download = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.withGate(gate), CLOCK);
+            var first = download.download(rig.session, rig.taskId, 1).toCompletableFuture();
+            fetcher.entered.get(5, TimeUnit.SECONDS);
+            fetcher.pending.complete(CandidateResults.ok(new RawImage(Media.PNG, png())));
+            gate.paused.get(5, TimeUnit.SECONDS);
+
+            String claim = rig.remote().fetchClaim();
+            assertNotNull(claim);
+            assertNull(rig.remote().fetchedAt());
+            assertEquals(CandidateRecord.State.DOWNLOADING, rig.candidate().state());
+
+            var duplicate = await(download.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, duplicate.status());
+            assertEquals(Code.RESOURCE_BUSY, duplicate.problem().code());
+            assertEquals(claim, rig.remote().fetchClaim());
+            assertNull(rig.remote().fetchedAt());
+            assertEquals(CandidateRecord.State.DOWNLOADING, rig.candidate().state());
+
+            gate.resume.complete(null);
+            assertEquals(Status.OK, first.get(5, TimeUnit.SECONDS).status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(1, fetcher.calls.get());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void finishResultFailureIsPropagatedAndRetryOnlyFinishesThePreparedCandidate()
+            throws Exception {
+        try (var rig = new Rig("remote-finish-result-failure", 1024 * 1024)) {
+            String claim = seedPreparedRecoveryClaim(rig);
+            var faulty = new FaultyTransactions(rig.storage);
+            var faultySupport = new ProjectTxSupport(faulty);
+            var fetcher = new GateFetcher();
+            var flaky = new RemoteImageDownloadService(rig.repository, faultySupport, fetcher,
+                    rig.service, CLOCK);
+            faulty.failWithResult = true;
+
+            var failed = await(flaky.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, failed.status());
+            assertEquals(Code.PERSISTENCE_ERROR, failed.problem().code());
+            assertEquals(claim, rig.remote().fetchClaim());
+            assertNull(rig.remote().fetchedAt());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertEquals(0, fetcher.calls.get());
+
+            var retry = new RemoteImageDownloadService(rig.repository, rig.support, fetcher,
+                    rig.service, CLOCK);
+            var recovered = await(retry.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.OK, recovered.status());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(0, fetcher.calls.get());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+        }
+    }
+
+    @Test
+    void finishExceptionIsPropagatedAndRetryOnlyFinishesThePreparedCandidate()
+            throws Exception {
+        try (var rig = new Rig("remote-finish-exception", 1024 * 1024)) {
+            String claim = seedPreparedRecoveryClaim(rig);
+            var faulty = new FaultyTransactions(rig.storage);
+            var flaky = new RemoteImageDownloadService(rig.repository,
+                    new ProjectTxSupport(faulty), new GateFetcher(), rig.service, CLOCK);
+            faulty.failWithException = true;
+
+            var failed = await(flaky.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.FAILED, failed.status());
+            assertEquals(claim, rig.remote().fetchClaim());
+            assertNull(rig.remote().fetchedAt());
+            assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+
+            var retry = new RemoteImageDownloadService(rig.repository, rig.support,
+                    new GateFetcher(), rig.service, CLOCK);
+            var recovered = await(retry.download(rig.session, rig.taskId, 1));
+
+            assertEquals(Status.OK, recovered.status());
+            assertNotNull(rig.remote().fetchedAt());
+            assertNull(rig.remote().fetchClaim());
+            assertEquals(1, rig.resources.prepareCalls.get());
             assertEquals(1, rig.count("gen_call"));
         }
     }
@@ -760,6 +910,39 @@ class ResponseLandingTest {
         }
     }
 
+    /** Injects write failures before the real transaction to exercise B24-08 result and exception paths. */
+    private static final class FaultyTransactions implements ProjectTransactions {
+        private final ProjectTransactions delegate;
+        boolean failWithResult;
+        boolean failWithException;
+
+        FaultyTransactions(ProjectTransactions delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public <T> CompletionStage<T> read(UUID project, UUID session, Supplier<T> work) {
+            return delegate.read(project, session, work);
+        }
+
+        @Override
+        public <T> CompletionStage<T> write(UUID project, UUID session, Supplier<T> work,
+                                            Predicate<T> commitIf) {
+            if (failWithException) {
+                failWithException = false;
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("injected finishing failure"));
+            }
+            if (failWithResult) {
+                failWithResult = false;
+                @SuppressWarnings("unchecked") T failed = (T) CandidateResults.failed(
+                        Code.PERSISTENCE_ERROR, "injected finishing result");
+                return CompletableFuture.completedFuture(failed);
+            }
+            return delegate.write(project, session, work, commitIf);
+        }
+    }
+
     private static byte[] png() throws IOException {
         BufferedImage image = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
@@ -769,6 +952,18 @@ class ResponseLandingTest {
 
     private static <T> T await(CompletionStage<T> stage) {
         return stage.toCompletableFuture().join();
+    }
+
+    private String seedPreparedRecoveryClaim(Rig rig) throws IOException {
+        rig.addRemoteReference(
+                "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/result.png?Expires=1");
+        var landed = await(rig.service.land(rig.session, rig.taskId, 1,
+                List.of(new RawImage(Media.PNG, png()))));
+        assertEquals(Status.OK, landed.status());
+        assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
+        String claim = UUID.randomUUID().toString();
+        rig.putFetchClaim(claim);
+        return claim;
     }
 
     private final class Rig implements AutoCloseable {
@@ -806,6 +1001,33 @@ class ResponseLandingTest {
         ResponseLandingService withGate(WriteGate gate) {
             return new ResponseLandingService(repository, new ProjectTxSupport(gate),
                     resources, store, CLOCK);
+        }
+
+        /** A reopened project binds a new Session; route test calls through the same open file. */
+        Session newSession() {
+            return new Session(session.project(), new SessionId(UUID.randomUUID()));
+        }
+
+        ProjectTxSupport reopenedSupport() {
+            ProjectTransactions alias = new ProjectTransactions() {
+                @Override
+                public <T> CompletionStage<T> read(UUID project, UUID newSessionId,
+                                                    Supplier<T> work) {
+                    return storage.read(project, session.id().value(), work);
+                }
+
+                @Override
+                public <T> CompletionStage<T> write(UUID project, UUID newSessionId,
+                                                     Supplier<T> work, Predicate<T> commitIf) {
+                    return storage.write(project, session.id().value(), work, commitIf);
+                }
+            };
+            return new ProjectTxSupport(alias);
+        }
+
+        ResponseLandingService landingFor(ProjectTxSupport reopenedSupport) {
+            return new ResponseLandingService(repository, reopenedSupport, resources, store,
+                    CLOCK);
         }
 
         private void seedPendingResponse() {
@@ -870,6 +1092,15 @@ class ResponseLandingTest {
             await(support.write(session, () -> {
                 assertTrue(repository.insertRemoteImage(session, new RemoteImageRecord(
                         candidateId, url, Media.PNG, 0, null, NOW, null, null)));
+                return CandidateResults.<Unit>ok(Unit.DONE);
+            }, result -> result.status() == Status.OK));
+        }
+
+        void putFetchClaim(String claim) {
+            await(support.write(session, () -> {
+                assertEquals(1, sql().update(
+                        "UPDATE gen_remote_image SET fetch_claim=? WHERE candidate_id=?",
+                        claim, candidateId.value().toString()));
                 return CandidateResults.<Unit>ok(Unit.DONE);
             }, result -> result.status() == Status.OK));
         }

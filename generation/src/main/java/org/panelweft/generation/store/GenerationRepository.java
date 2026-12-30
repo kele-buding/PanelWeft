@@ -737,6 +737,24 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
+    public boolean markRemoteFetched(Session session, CandidateId candidateId, UUID claim,
+                                     Instant fetchedAt, CandidateRecord.State expectedState) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(fetchedAt, "fetchedAt");
+        Objects.requireNonNull(expectedState, "expectedState");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetched_at=?,last_fetch_error=NULL,fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state=?)
+                """, fetchedAt.toString(), candidateId.value().toString(), claim.toString(),
+                session.project().value().toString(), expectedState.name()) == 1;
+    }
+
     public boolean releaseRemoteFetchClaim(Session session, CandidateId candidateId,
                                            UUID claim) {
         Objects.requireNonNull(session, "session");
@@ -751,6 +769,23 @@ public final class GenerationRepository {
                                  AND t.project_id=?)
                 """, candidateId.value().toString(), claim.toString(),
                 session.project().value().toString()) == 1;
+    }
+
+    public boolean releaseRemoteFetchClaim(Session session, CandidateId candidateId,
+                                           UUID claim, CandidateRecord.State expectedState) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(expectedState, "expectedState");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state=?)
+                """, candidateId.value().toString(), claim.toString(),
+                session.project().value().toString(), expectedState.name()) == 1;
     }
 
     public boolean clearRemoteFetchClaim(Session session, CandidateId candidateId) {

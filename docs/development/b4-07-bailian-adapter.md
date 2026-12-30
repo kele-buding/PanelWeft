@@ -96,3 +96,56 @@
 `GenerationRepository.java` 冲突；解决时保留 #20 的候选登记、保留/拒绝操作，同时保留 #24
 的 `gen_remote_image` 读取、领取、接管、失败/成功回写及 `fetch_claim` 条件，不删除任一侧
 方法或放宽 `current_attempt_no`/`EXPECTED`/旧 claim 条件。
+
+## 2026-12-30 二次复审整改：B24-07/B24-08/B24-09
+
+### B24-07 落地期间重复请求不能清掉原领取
+
+- `RemoteImageDownloadService` 的活跃标记不再按单实例保存，而是以
+  `Session + candidateId` 为键共享；`download()` 读完上下文后先查活跃表，再按候选状态
+  分支。落地、准备期间同 session 的重复 `download()` 直接返回 `RESOURCE_BUSY`，
+  根本不进入 `recoverStored()`。
+- `recoverStored()` 也先登记恢复内的活跃标记；只有 `landing.recover()` 返回 `OK` 才继续
+  收尾。返回 `RESOURCE_BUSY`/`UNKNOWN`/冲突时原样返回，不清领取、不写 `fetched_at`。
+- 收尾不再使用 `clearRemoteFetchClaim(session,candidateId)` 和
+  `markRemoteFetched(session,candidateId,time)` 这两个无身份重载。新增按
+  `fetch_claim=旧领取 AND candidate.state=预期状态` 的
+  `markRemoteFetched(..., expectedState)` / `releaseRemoteFetchClaim(..., expectedState)`；
+  `finishAfterLanding` 与恢复成功后的收尾都走这个条件写回。
+
+### B24-08 收尾 Result 非 OK 必须传回
+
+- 删除原先忽略 `saved.status()` 的 `markFetchedIfStored`。`finishRecovered` 的
+  `transactions.write` 成功但 Result 为失败值时，返回该失败结果，而不是原来的落地成功；
+  条件更新未命中返回 `STATE_CONFLICT`，数据库异常由 `download` 外层转为
+  `PERSISTENCE_ERROR`。
+- 失败后候选仍 `RETAIN_PENDING`，原领取和已取得的准备结果保留。再次 `download` 只重做
+  `landing.recover()` 的本地收尾；不重新 GET、不重新 prepare、不重新推理。
+
+### B24-09 同一 Session 的多个服务实例共享活跃领取
+
+- 活跃领取从实例字段改为静态共享表 `Session -> candidateId -> token`。相同 Session 下
+  实例 A 在途 GET/落地/准备/最终提交期间，实例 B（甚至同一服务的第二次调用）在
+  `download()` 的入口即返回 `RESOURCE_BUSY`，领取不变，合计仍只有一次 GET。
+- 旧 Session 失效、项目重开并绑定新 Session 后，新 Session 不在旧活跃键里；这才允许按
+  `takeOverRemoteFetch` 的旧 claim 条件做并发接管，仍只有一个入口成功。
+- 旧 Session 的迟到成功/失败回调仍因旧 claim 与候选状态条件失败，不可污染新领取。
+
+新增 `ResponseLandingTest` 4 项：
+
+- `anotherServiceInTheSameSessionCannotTakeOverAnActiveFetch`：同 Session 的第二个服务
+  在 A 卡于 GET 时返回 `RESOURCE_BUSY`，GET 次数 0，原 claim/次数/时间戳不变，放行 A 后
+  A `OK`、RETAIN_PENDING、prepare 1 次、`gen_call` 仍 1；
+- `duplicateDownloadWhileLandingIsPausedIsBusyAndLeavesClaimUntouched`：`WriteGate`
+  在落地首个事务提交后暂停，候选 DOWNLOADING 时同服务重复请求返回忙，claim 与
+  `fetched_at` 不变；放行后原请求 `OK`，只发生一次 GET、一次 prepare、`gen_call` 1；
+- `finishResultFailureIsPropagatedAndRetryOnlyFinishesThePreparedCandidate`：对已准备候选
+  注入收尾 Result `PERSISTENCE_ERROR`，调用方收到失败且 claim/`fetched_at` 保留；解除后
+  重试只补收尾成功，GET=0、prepare 仍 1、`gen_call` 仍 1；
+- `finishExceptionIsPropagatedAndRetryOnlyFinishesThePreparedCandidate`：同一收尾注入数据库
+  异常后失败并可重试成功，未重复下载/准备/推理。
+
+同时把既有 3 条“重启接管”回归改为重开后的新 Session（测试支持层将新 Session 路由到同一
+打开库的已绑定事务入口），以区分同 Session 活跃拒绝与新 Session 旧领取接管；旧成功/旧失败
+隔离断言保留。`ResponseLandingTest` 26 项；`generation` 79 项；根 `clean verify` **616 项**
+通过，0 失败/错误/跳过。上述均为本地替身/受控事务回环，未调用真实百炼、未用真实密钥。
