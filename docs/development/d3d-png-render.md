@@ -54,20 +54,67 @@
   snapshot 的页面时返回 `INVALID_ARGUMENT` 且不 acquire；
 - 按 page.number 查 9 成功，查 1 失败；确认页码不取列表下标。
 
-结果：`generation` **109 项**、根工程 clean verify **646 项**通过，失败/错误/跳过均为 0。
-测试使用 `ResourceService`/`ImageHandle` 替身和小型合成 PNG，不是真实 Core 导出联验。
+渲染增量验证时：`generation` **109 项**、根工程 clean verify **646 项**通过，失败/错误/跳过
+均为 0。测试使用 `ResourceService`/`ImageHandle` 替身和小型合成 PNG，不是真实 Core 导出联验。
 
 合成样张（由 `PageRenderer` 直接渲染，图像为测试合成色块，不是 D4 正式项目输出）：
 
 ![B-S2-05 合成样张](assets/b2-05-page-render-sample.png)
 
+## 发布编排增量（同一 B-S2-05）
+
+### 代码框架
+
+- `ExportPlan`：由 `PlatformService.inspectOutput` 返回的本次 `OutputTarget`（含 path、
+  exists、stamp、temporary）与冻结 `ExportPage` 一一对应，并绑定 session、confirmation、
+  profile。`inspectDefault` 只用 `PlatformService.exportDirectory` 的授权目录，建议文件名
+  `PanelWeft-样稿-0001.png` / `PanelWeft-成品-0001.png`（页码来自 ExportPage.number）。
+- `ExportBatch`：逐文件 `FileOutcome(pageNumber, path, state, problem)`，状态
+  `PUBLISHED/FAILED/NOT_PUBLISHED/UNKNOWN`，另有整体 `failure` 与 `leaseReleased`；
+  `allPublished()` 只在全部 PUBLISHED 且 lease 已释放时为 true。
+- `ExportService`：
+  - `inspect` / `inspectDefault`：逐页调用 inspectOutput 取得临时文件与 stamp；任一检查失败
+    时对已取得的 seen 顺序 `abandon` 并释放 snapshot lease，返回失败、不泄漏 grant；
+  - `publish(session, plan, overwriteConfirmedStamps)`：每个 `seen.exists()` 的 stamp 都
+    必须由调用方明确列入确认集，否则整批返回 FORBIDDEN、零 target 写入，并 abandon 全部
+    临时；随后逐页渲染到 `seen.temporary()`，回读字节与 PNG 解码尺寸，全部通过后才按页序
+    逐件 `platform.publish(session, temporary, seen, seen.exists())`；
+  - 第二页 publish 失败时停止：此前 PUBLISHED、当前 FAILED/UNKNOWN、后面 NOT_PUBLISHED
+    逐文件列出；明确 FAILED 的当前页和后面页调用 abandon，已发布文件不撤销，lease 在
+    所有出口 finally 释放；UNKNOWN/PENDING 不废弃原 seen 临时，留待原份核对；
+  - `cancel`：授权尚未返回时对所有 target 调用 abandon 并释放 lease。
+  - 导出目录/文件名仅是 B 内部建议规则；最终授权仍由 `PlatformService.inspectOutput` 判断。
+
+### 本轮测试
+
+`ExportServiceTest` 8 项：
+
+- inspectDefault + publish：两张 300×400 PNG 发布到建议路径，逐文件 PUBLISHED，
+  leaseReleased=true，逐页临时文件已被平台发布移走，release 恰好一次；
+- 目标已存在但无 stamp 确认：整批 NOT_PUBLISHED/FORBIDDEN，旧字节完全不变，publish 调用 0，
+  所有临时 abandon；
+- 提交 seen.stamp 的确认：覆盖成功，旧字节被新 PNG 替换，publish 的 overwrite=true；
+- 第 2 页原件缺失：整批中止，第 1 页 NOT_PUBLISHED、第 2 页 FAILED，零 publish 调用，
+  两个临时文件均删除，lease 释放；
+- 3 页时第 2 页 publish 返回 STATE_CONFLICT：结果 PUBLISHED/FAILED/NOT_PUBLISHED，
+  已发布文件保留，后两页临时已 abandon，lease 释放；
+- 第 2 页 publish UNKNOWN：第 1 页 PUBLISHED、第 2 页 UNKNOWN、临时保留待核对，
+  lease 释放；
+- cancel：所有临时删除并释放 lease；
+- inspect 第 2 页被拒：第 1 页已得 grant 被 abandon、无残留 grant、lease 释放。
+
+`ExportServiceTest` 8 项通过后：`generation` **117 项**，根工程 clean verify **654 项**通过，
+失败/错误/跳过均为 0。测试使用 `PlatformService`/`ResourceService` 替身与临时目录，不替代
+app 的 `OutputPlatform` 真件验证。
+
 ## 尚未完成（B-S2-05 未验收）
 
-- 没有写 `PlatformService.inspectOutput` 的临时文件路径、PNG 回读校验、
-  `publish`/`abandon`、覆盖确认、逐文件发布清单与部分失败报告；这些是 B-S2-05 的下一增量。
 - 没有把 `PageRenderer` 接入 PageTab 预览：现有预览仍用 JavaFX ImageView + 同一
   PagePreviewGeometry；字号/字体/背景/页码函数尚未真正同一实现。
-- 没有写 PNG `pHYs`/DPI 元数据，`PageRenderProfile.dpi` 本轮未消费。
-- 没有异常/取消时整批释放 snapshot lease 的编排（应由上层导出流程 finally 完成）。
-- 未与真实 Core `freezeExport`、真实 `ResourceService.acquire(EXPORT)` 资源联验，也未
-  完成 D4 断网正式页输出、D5 真件保护或跨平台独立查看器验证。
+- 没有写 PNG `pHYs`/DPI 元数据，`PageRenderProfile.dpi` 仍未消费。
+- 没有 TaskManager/取消令牌/导出标签页与逐步进度；`ExportService` 的 cancel 仅提供内部入口。
+- 没有针对 UNKNOWN publish 的“按原 OutputTarget 重新核对/重试”编排；当前保留临时与 grant，
+  需上层按平台凭据处理，不能换新号绕过。
+- 未与真实 Core `freezeExport`、真实 `ResourceService.acquire(EXPORT)` 及 app
+  `OutputPlatform.inspectOutput/publish/abandon` 联验；未完成 D4 断网正式页输出、
+  D5 真件保护或跨平台独立查看器验证。
