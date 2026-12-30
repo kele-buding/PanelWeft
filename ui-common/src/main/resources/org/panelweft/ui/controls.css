@@ -1,0 +1,146 @@
+.root {
+    -fx-font-size: 13px;
+    -fx-base: -pw-panel;
+    -fx-background: -pw-paper;
+    -fx-control-inner-background: -pw-paper;
+    -fx-control-inner-background-alt: -pw-paper;
+    -fx-background-color: -pw-paper;
+    -fx-text-base-color: -pw-ink;
+    -fx-text-background-color: -pw-ink;
+    -fx-text-inner-color: -pw-ink;
+    -fx-selection-bar: -pw-selected;
+    -fx-selection-bar-non-focused: -pw-selected;
+    -fx-accent: -pw-accent;
+    -fx-focus-color: -pw-accent;
+    -fx-faint-focus-color: transparent;
+    -fx-box-border: -pw-line;
+    -fx-inner-border: -pw-line;
+    -fx-mark-color: -pw-muted;
+    -fx-body-color: -pw-paper;
+    -fx-shadow-highlight-color: transparent;
+}
+.label, .button, .toggle-button, .cell, .check-box, .radio-button,
+.menu-button > .label, .menu-item > .label, .hyperlink { -fx-text-fill: -pw-ink; }
+.glyph { -fx-fill: transparent; -fx-stroke: -pw-muted; }
+.headline { -fx-font-size: 18px; -fx-font-weight: bold; }
+.tool-title, .section, .project-name { -fx-font-size: 14px; -fx-font-weight: bold; }
+.muted, .hint, .subtitle { -fx-font-size: 12px; -fx-text-fill: -pw-muted; }
+.badge { -fx-font-size: 12px; -fx-background-radius: 4; -fx-background-color: -pw-panel; -fx-padding: 2 6; }
+.label.warning { -fx-text-fill: -pw-warning; }
+.label.success { -fx-text-fill: -pw-success; }
+.label.error, .label.danger { -fx-text-fill: -pw-danger; }
+.label.accent, .hyperlink { -fx-text-fill: -pw-accent; }
+.error .glyph, .danger .glyph { -fx-stroke: -pw-danger; }
+.warning .glyph { -fx-stroke: -pw-warning; }
+.success .glyph { -fx-stroke: -pw-success; }
+.accent .glyph, .hyperlink .glyph, .selected .glyph { -fx-stroke: -pw-accent; }
+.button, .toggle-button, .menu-button, .combo-box-base, .text-input, .spinner, .choice-box {
+    -fx-border-radius: 5; -fx-background-radius: 5; -fx-background-insets: 0;
+    -fx-border-color: -pw-line; -fx-border-width: 1; -fx-background-color: -pw-paper;
+    -fx-text-fill: -pw-ink; -fx-min-height: 28px; -fx-padding: 4 10; -fx-graphic-text-gap: 6;
+}
+.button, .toggle-button, .menu-button { -fx-cursor: hand; }
+.button:focused, .toggle-button:focused, .menu-button:focused, .combo-box-base:focused,
+.text-input:focused, .spinner:focused, .spinner:contains-focus, .choice-box:focused {
+    -fx-border-color: -pw-accent;
+}
+.button.flat, .icon-button, .toolbar .button, .toolbar .toggle-button, .toolbar .menu-button {
+    -fx-background-color: transparent; -fx-border-color: transparent; -fx-padding: 3 8;
+}
+.button.icon-button, .toolbar .icon-button {
+    -fx-padding: 4; -fx-min-width: 28; -fx-min-height: 28; -fx-graphic-text-gap: 0;
+}
+.flat:focused, .icon-button:focused, .toolbar .button:focused, .toolbar .toggle-button:focused {
+    -fx-border-color: -pw-accent;
+}
+.button:hover, .toggle-button:hover, .menu-button:hover, .combo-box-base:hover, .flat:hover,
+.toolbar .button:hover, .toolbar .menu-button:hover, .toolbar .toggle-button:hover, .icon-button:hover {
+    -fx-background-color: -pw-hover;
+}
+.button:armed, .toggle-button:selected, .button.selected, .toolbar .toggle-button:selected, .button.soft {
+    -fx-background-color: -pw-selected; -fx-text-fill: -pw-accent; -fx-border-color: transparent;
+}
+.toggle-button:selected .glyph, .button.soft .glyph { -fx-stroke: -pw-accent; }
+.button.primary, .toolbar .button.primary, .button.danger {
+    -fx-background-color: -pw-accent; -fx-text-fill: -pw-paper; -fx-border-color: transparent; -fx-font-weight: bold;
+}
+.button.danger { -fx-background-color: -pw-danger; }
+.button.primary:hover, .button.danger:hover { -fx-opacity: .87; }
+.button.primary .glyph, .button.danger .glyph { -fx-stroke: -pw-paper; }
+.button:disabled, .menu-button:disabled, .toggle-button:disabled, .combo-box:disabled { -fx-opacity: .44; }
+.text-input { -fx-prompt-text-fill: -pw-muted; -fx-highlight-fill: -pw-selected; -fx-highlight-text-fill: -pw-ink; }
+.text-area, .spinner, .combo-box-base, .menu-button, .choice-box { -fx-padding: 0; }
+.text-area .content, .text-area:focused .content { -fx-background-color: -pw-paper; -fx-background-insets: 0; }
+.text-area .content { -fx-padding: 8; }
+.combo-box .list-cell, .choice-box .label, .menu-button > .label { -fx-padding: 4 8; -fx-text-fill: -pw-ink; }
+.combo-box .arrow-button, .choice-box .open-button, .menu-button .arrow-button { -fx-padding: 0 8 0 2; }
+.spinner .text-field { -fx-border-width: 0; -fx-background-color: transparent; -fx-min-height: 26; -fx-padding: 2 6; }
+.spinner .increment-arrow-button, .spinner .decrement-arrow-button {
+    -fx-background-color: transparent; -fx-padding: 2 6; -fx-min-width: 18;
+}
+.spinner .increment-arrow-button:hover, .spinner .decrement-arrow-button:hover { -fx-background-color: -pw-hover; }
+.menu-bar, .menu-bar .container { -fx-background-color: transparent; -fx-padding: 0; }
+.menu-bar .menu { -fx-padding: 5 10; -fx-border-color: transparent; -fx-background-color: transparent; }
+.menu-bar .menu > .label { -fx-padding: 0; }
+.menu-bar .menu:hover, .menu-bar .menu:showing, .menu-item:focused {
+    -fx-background-color: -pw-hover; -fx-background-radius: 4;
+}
+.menu-item { -fx-padding: 5 12; }
+.menu-up-arrow, .menu-down-arrow, .context-menu .arrow { -fx-background-color: -pw-muted; }
+.context-menu, .combo-box-popup .list-view {
+    -fx-background-color: -pw-paper; -fx-background-insets: 0; -fx-padding: 4;
+    -fx-border-color: -pw-line; -fx-border-radius: 6; -fx-background-radius: 6; -fx-effect: none;
+}
+.tooltip {
+    -fx-background-color: -pw-ink; -fx-background-radius: 4; -fx-text-fill: -pw-paper;
+    -fx-font-size: 12px; -fx-padding: 6 9; -fx-effect: none;
+}
+.toolbar {
+    -fx-background-color: -pw-paper; -fx-border-color: transparent transparent -pw-line transparent;
+    -fx-padding: 5 10; -fx-min-height: 40; -fx-alignment: center-left;
+}
+.split-pane, .scroll-pane, .list-view, .tree-view, .table-view {
+    -fx-background-insets: 0; -fx-padding: 0; -fx-background-color: -pw-paper;
+}
+.split-pane > .split-pane-divider { -fx-padding: 0 1.5; -fx-background-color: -pw-line; -fx-background-insets: 0 1; }
+.split-pane:vertical > .split-pane-divider { -fx-padding: 1.5 0; -fx-background-insets: 1 0; }
+.split-pane > .split-pane-divider:hover { -fx-background-color: -pw-accent; -fx-background-insets: 0; }
+.split-pane > .split-pane-divider .horizontal-grabber, .split-pane > .split-pane-divider .vertical-grabber {
+    -fx-background-color: transparent; -fx-padding: 0;
+}
+.scroll-pane > .viewport, .scroll-pane .corner, .virtual-flow .corner { -fx-background-color: transparent; }
+.scroll-bar, .scroll-bar .track, .scroll-bar .track-background { -fx-background-color: transparent; -fx-padding: 0; }
+.scroll-bar .increment-button, .scroll-bar .decrement-button, .scroll-bar .increment-arrow, .scroll-bar .decrement-arrow {
+    -fx-background-color: transparent; -fx-padding: 0;
+}
+.scroll-bar:vertical { -fx-pref-width: 10; }
+.scroll-bar:horizontal { -fx-pref-height: 10; }
+.scroll-bar .thumb { -fx-background-color: -pw-muted; -fx-background-radius: 6; -fx-background-insets: 2; -fx-opacity: .48; }
+.scroll-bar .thumb:hover { -fx-opacity: .86; }
+.tree-cell, .list-cell, .table-row-cell {
+    -fx-padding: 5 8; -fx-background-color: transparent; -fx-background-insets: 0; -fx-text-fill: -pw-ink;
+}
+.table-row-cell { -fx-padding: 0; -fx-cell-size: 34; }
+.table-view .table-cell { -fx-border-color: transparent; -fx-padding: 5 10; -fx-alignment: center-left; }
+.table-view .column-header-background, .table-view .column-header, .table-view .filler {
+    -fx-background-color: -pw-panel; -fx-border-color: transparent transparent -pw-line transparent;
+}
+.table-view .column-header .label { -fx-padding: 6 10; -fx-font-size: 12px; -fx-text-fill: -pw-muted; -fx-alignment: center-left; }
+.tree-cell:filled:hover, .list-cell:filled:hover, .table-row-cell:filled:hover { -fx-background-color: -pw-hover; }
+.tree-cell:filled:selected, .list-cell:filled:selected, .table-row-cell:filled:selected {
+    -fx-background-color: -pw-selected; -fx-text-fill: -pw-accent;
+}
+.tree-cell:selected .glyph, .tree-cell:selected .label, .list-cell:selected .label, .table-row-cell:selected .table-cell {
+    -fx-stroke: -pw-accent; -fx-text-fill: -pw-accent;
+}
+.tree-cell .tree-disclosure-node .arrow { -fx-background-color: -pw-muted; }
+.separator .line { -fx-border-width: 1 0 0 0; -fx-border-color: -pw-line; }
+.separator:vertical .line { -fx-border-width: 0 1 0 0; }
+.titled-pane > .title { -fx-background-color: -pw-panel; -fx-padding: 6 8; -fx-font-weight: bold; }
+.titled-pane > .content { -fx-background-color: -pw-paper; -fx-border-color: -pw-line; -fx-padding: 8; }
+.dialog-pane, .dialog-pane:header .header-panel { -fx-background-color: -pw-paper; -fx-padding: 12; }
+.dialog-pane .header-panel .label { -fx-font-size: 16px; -fx-font-weight: bold; }
+.dialog-pane > .content.label { -fx-padding: 12; -fx-wrap-text: true; }
+.thumbnail-view { -fx-background-color: -pw-panel; -fx-background-radius: 5; }
+.thumbnail-message { -fx-text-fill: -pw-muted; -fx-font-size: 12px; }
+.thumbnail-view:error .thumbnail-message { -fx-text-fill: -pw-danger; }

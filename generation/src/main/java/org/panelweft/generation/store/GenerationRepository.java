@@ -413,7 +413,7 @@ public final class GenerationRepository {
         return sql().update("""
                 UPDATE gen_candidate SET state='TEMP_READY',temp_ref=?,downloaded_sha256=?,
                        byte_size=?,message=?,last_fetch_error=NULL,revision=revision+1
-                 WHERE candidate_id=? AND state IN ('DOWNLOADING','TEMP_READY')
+                 WHERE candidate_id=? AND state='DOWNLOADING'
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
                 """, tempRef, sha256, byteSize, message, candidateId.value().toString(),
@@ -469,18 +469,20 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidateUnreadable(Session session, CandidateId candidateId,
+    public boolean markCandidateUnreadable(Session session, CandidateRecord expected,
                                            String errorCode, String message) {
         Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(expected, "expected");
         return sql().update("""
                 UPDATE gen_candidate SET state='UNREADABLE',last_fetch_error=?,message=?,
                        revision=revision+1
-                 WHERE candidate_id=? AND state IN ('EXPECTED','DOWNLOADING','TEMP_READY','PREPARING')
+                 WHERE candidate_id=? AND task_id=? AND attempt_no=? AND state=? AND revision=?
+                   AND state IN ('EXPECTED','DOWNLOADING','TEMP_READY')
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, errorCode, message, candidateId.value().toString(),
-                session.project().value().toString()) == 1;
+                """, errorCode, message, expected.candidateId().value().toString(),
+                expected.taskId().value().toString(), expected.attemptNo(), expected.state().name(),
+                expected.revision(), session.project().value().toString()) == 1;
     }
 
     public boolean insertCall(Session session, CallRecord call) {
@@ -493,7 +495,13 @@ public final class GenerationRepository {
                     sent_evidence,remote_outcome,provider_request_id,http_status,error_code,
                     started_at,remote_ack_at,ended_at,input_tokens,output_tokens,total_tokens,
                     reported_image_count,cost_amount,currency,usage_source
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                )
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                  FROM gen_send_intent i
+                  JOIN gen_task t ON t.task_id=i.task_id
+                 WHERE i.intent_id=? AND i.task_id=? AND i.attempt_no=? AND i.call_no=?
+                   AND i.mode=? AND i.endpoint_id=? AND i.model=? AND t.project_id=?
+                ON CONFLICT DO NOTHING
                 """,
                 call.callId().toString(), call.intentId().toString(),
                 call.taskId().value().toString(), call.attemptNo(), call.callNo(),
@@ -503,7 +511,11 @@ public final class GenerationRepository {
                 call.startedAt().toString(), instant(call.remoteAckAt()), instant(call.endedAt()),
                 call.inputTokens(), call.outputTokens(), call.totalTokens(),
                 call.reportedImageCount(), decimal(call.costAmount()), call.currency(),
-                call.usageSource()) == 1;
+                call.usageSource(),
+                call.intentId().toString(), call.taskId().value().toString(),
+                call.attemptNo(), call.callNo(), call.mode().name(),
+                call.endpointId().toString(), call.model(),
+                session.project().value().toString()) == 1;
     }
 
     public CallRecord findCallByIntent(Session session, UUID intentId) {
@@ -529,7 +541,11 @@ public final class GenerationRepository {
                   JOIN gen_call c ON c.intent_id=i.intent_id AND c.task_id=i.task_id
                                 AND c.attempt_no=i.attempt_no AND c.call_no=i.call_no
                  WHERE t.task_id=? AND t.current_attempt_no=? AND t.project_id=?
+                   AND t.state='RUNNING' AND a.phase IN ('RESPONSE_RECEIVED','DELIVERING')
                    AND a.remote_outcome='SUCCEEDED'
+                   AND i.mode=t.endpoint_mode AND i.endpoint_id=t.endpoint_id
+                   AND i.model=t.endpoint_model AND i.config_revision=t.config_revision
+                   AND c.mode=i.mode AND c.endpoint_id=i.endpoint_id AND c.model=i.model
                    AND i.state='CONFIRMED_SENT'
                    AND i.send_evidence IN ('PROVIDER_RESPONSE','PROVIDER_RECORD')
                    AND c.remote_outcome='SUCCEEDED'
