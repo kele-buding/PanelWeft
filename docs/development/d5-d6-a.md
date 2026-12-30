@@ -37,3 +37,38 @@ Windows 11 x86-64、JDK 25 运行（`--release 21`）、Maven Wrapper：
 - **未做真实 JavaFX 实窗冒烟与真实 Core 联调**：本环境未启动图形窗口；`asset-editor` 测试按模块边界使用模块替身（`StructureFlowDouble`/`ScriptSaveFlowDouble`/`PlanFlowDouble` 等），真实 Core 的 `saveNovel`/`saveShots`/`UpdatePlanService` 事务与 `J15/J19～J22` 联调留待 D7/组长同版复验。
 - **P1 未纳入 D5～D6 范围**：分镜复制与安全移除（A14）、会话撤销/重做（A13）、离线自动分章（A02-P1）未实现；`ShotOrderPlanner` 预留 `removed` 参数但本阶段恒为空，控制器不含复制/移除命令。
 - **已知小限制**：计划反馈 `acknowledge` 失败时不保留本地重试键（依赖项目 `pending`/重开核对）；分镜筛选命中依据来自 Core 当前版详情，未保存的本地引用修改不参与筛选（符合设计）。脚本/分镜列表在只读历史版本下不提供保存。
+
+## 2026-12-30 PR #25 复审：合入 main 与正式工作台联合验证
+
+按组长 PR #25 评审（`CHANGES_REQUESTED`）处理：将最新 `origin/main`（`f703384`，PR #23 合并点）以普通 merge 合入 `feature/module-aa`，逐处解决冲突；未整体接受 ours/theirs，未改动冻结公共接口，未重构工作台架构。上文「需组长装配/未做实窗口」随 main 已接入模块 A 而解除。
+
+### 冲突解决（与评审表 4 个文件一致）
+
+- `EditTab.java`：保留 main 的 `onChanged`/`otherWriter`/`isReadOnly`/`ready`/`displayTitle`/`baseRef`/`draftId`/`sequence`/`leaveBlocked`/`cleanupPlaceholder`/`ownsPending`/`keepDraft`、草稿恢复与 `scanPending` 交付保护、关闭保护、事件刷新（`refreshPointer`/`refreshFromCurrent(ownedElsewhere)`/`refreshPinned`）、`execute(SAVE)` 等待 `awaitDelivery`；同时接入 #25 的 SCRIPT/SHOT 编辑器、`PlanStepHandoff`、`LeaveCoordinator` 与计划内定位。位置/标签身份沿用 main 规则（资产当前版/精确历史版/草稿定位），离开保护走 main 的保存/暂存/放弃/取消四选一，不重复确认。
+- `LibraryToolPaneProvider.java`：保留 main 的「新建」「导入」菜单与「资产管理」导入入口，仅在「新建」菜单追加「新建脚本」「新建分镜」。
+- `NovelEditorPane.java`：保留 main 的 `EditorLayout` 布局与导入/章节定位；保留 #25 的「保留组合版 M」「采用章当前版 C」按钮并纳入 `saveActions` 可见性绑定。
+- `SaveCoordinator.java`：`close()` 同时完成 #25 的 `revalidating` 与 main 的 `deliveryWaiters`（等待者以 `SESSION_INVALID` 结束），继续清空 `verifications`；`DraftSink`/`PlanStepHandoff` 门控与 `awaitDelivery`/`pendingAcknowledgements` 共存。
+- 路由：`EditorRoutes.editable` 增加 `Kind.SCRIPT`/`Kind.SHOT`，资产库/资源树可从正式工作台进入剧本与分镜编辑器；同步更新 `EditorRoutesTest`。
+
+### 正式工作台联合验证
+
+探针：`app/src/test/java/org/panelweft/app/EditorD5D6Probe.java`。使用真实 `Desktop`/`FxWorkbench`/`EditTab`/`LibraryTab`/编辑器与真实 SQLite 项目，仅原生文件选择框以返回路径注入（同 `EditorImportProbe`）。分两个独立 JVM 进程运行 `phase1` 与 `phase2` 验证重启。
+
+1. 从资产库分别打开角色、场景、道具编辑器，再次打开同一资产定位到已有标签（EditTab 数不增）。
+2. 通过工作台「导入原文…」导入 UTF-8 小说，定位并编辑章节标题/正文，保存后核对写回。
+3. 新建剧本、填写名称/剧情/动作、保存，切走后再从资产库重新打开核对内容（复用同一标签）。
+4. 新建多个分镜、填写内容、上移调序、保存，关闭后重开核对全序。
+5. 为分镜选择角色（林遥）、场景（灯塔湾）与脚本（退潮前后）确切版本，保存后重开核对关联与顺序。
+6. 在多个标签间切换，切回后未保存内容仍在。
+7. 未保存时关闭编辑器触发离开保护：取消后内容保留；「放弃修改」丢弃；「暂存草稿」关闭并保留草稿。
+8. 同时打开同一资产的当前可写版与历史只读版，不误用同一标签，历史版本只读且无保存。
+9. 关闭项目并退出后，在新 JVM 进程启动正式应用，从最近项目打开同一项目，剧本/分镜内容、顺序与关联可重新打开且一致。
+
+结果：phase1 第 1～8 项 PASS，phase2 第 9 项 PASS。截图见 `docs/development/d5-d6-a/`：`script.png`、`shot-edit.png`、`shot-refs.png`、`current-history.png`、`restart.png`。
+
+### 构建与未覆盖
+
+- 修订提交：本记录所在提交（merge 提交 `bfc14c0` 之后）。
+- 同步的 main SHA：`f703384`（Merge pull request #23 from kele-buding/feature/B-S2-01）。
+- `./mvnw -o -B -ntp clean verify`：9 个模块全部 SUCCESS；共 634 项通过（core-api 12、persistence 12、test-support 25、core 77、ui-common 11、asset-editor 251、generation 55、app 191），失败/错误/跳过 0；`app/target/panelweft.jar --smoke` 通过。
+- 未覆盖/受限：原生文件选择框未做真实点击（以选择边界注入，同既有探针）；真实 Windows DPI/多屏缩放下布局未逐档截图；与 B/组长的同版三方联合联测仍由组长安排；P1 复制/安全移除、撤销重做、自动分章仍未纳入。
