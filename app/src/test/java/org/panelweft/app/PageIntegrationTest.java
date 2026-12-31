@@ -518,22 +518,40 @@ class PageIntegrationTest {
     private ExportConfirmation confirm(PageRange range) {
         var preview = value(preflight.preview(session, range));
         assertFalse(preview.sampleRequired());
-        assertHolds(0);
+        assertHolds(null);
         var confirmation = value(preflight.confirm(session, range, preview, false));
-        assertHolds((int) confirmation.snapshot().pages().stream()
-                .flatMap(page -> page.originals().stream()).distinct().count());
+        assertHolds(confirmation.snapshot());
         return confirmation;
     }
 
-    private void assertHolds(int expected) {
-        int actual = SqliteProjectStorage.inspect(project, () -> SqliteProjectStorage.sql().query(
-                "SELECT count(*) FROM resource_hold WHERE purpose IN ('READ','EXPORT')",
-                row -> row.getInt(1)).getFirst());
-        assertEquals(expected, actual);
+    private void assertHolds(ExportSnapshot active) {
+        record Hold(String purpose, String resource, String holder, String sessionId) {}
+        var expected = active == null ? List.<Hold>of() : active.pages().stream()
+                .flatMap(page -> page.originals().stream()).distinct()
+                .map(id -> new Hold("EXPORT", id.value().toString(), active.lease().toString(),
+                        session.id().value().toString()))
+                .sorted(java.util.Comparator.comparing(Hold::resource)).toList();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            var holds = SqliteProjectStorage.inspect(project, () -> SqliteProjectStorage.sql().query("""
+                    SELECT purpose, resource_id, holder, session_id FROM resource_hold
+                    WHERE purpose IN ('READ','EXPORT') ORDER BY resource_id
+                    """, row -> new Hold(row.getString(1), row.getString(2), row.getString(3), row.getString(4))));
+            assertEquals(expected, holds.stream().filter(h -> h.purpose().equals("EXPORT")).toList());
+            // Handle.close() invalidates the stream immediately but queues READ deletion on the writer.
+            if (holds.size() == expected.size()) return;
+            if (System.nanoTime() >= deadline) fail("READ holds remained after image handles closed: " + holds);
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                fail("Interrupted while waiting for READ cleanup", interrupted);
+            }
+        }
     }
 
     private void assertClean(ExportPlan plan) throws Exception {
-        assertHolds(0);
+        assertHolds(null);
         for (var target : plan.targets()) {
             assertFalse(Files.exists(target.seen().temporary()));
             var grant = root.resolve("索引/output-recovery").resolve(target.seen().stamp() + ".grant");
@@ -584,14 +602,14 @@ class PageIntegrationTest {
         assertFalse(first.sampleRequired());
         revise(frame, 0x882233);
         assertEquals(Code.VERSION_CONFLICT, await(preflight.confirm(session, ALL, first, true)).problem().code());
-        assertHolds(0);
+        assertHolds(null);
 
         var preview = value(preflight.preview(session, ALL));
         assertTrue(preview.sampleRequired());
         assertEquals(page, preview.pages().getFirst().page());
         assertFalse(preview.pages().getFirst().unresolved().isEmpty());
         assertEquals(Code.STATE_CONFLICT, await(preflight.confirm(session, ALL, preview, false)).problem().code());
-        assertHolds(0);
+        assertHolds(null);
         var confirmed = value(preflight.confirm(session, ALL, preview, true));
         var plan = value(exporter.inspectDefault(session, confirmed, PROFILE));
         var batch = await(exporter.publish(session, plan, Set.of()));
@@ -680,7 +698,7 @@ class PageIntegrationTest {
         for (var requested : List.of(List.of(path), List.of(path, path), List.of(path, root.resolve("越界.png")))) {
             var result = await(exporter.inspect(session, confirm(ALL), PROFILE, requested));
             assertNotEquals(Status.OK, result.status());
-            assertHolds(0);
+            assertHolds(null);
             try (var files = Files.list(dir)) {
                 assertTrue(files.findAny().isEmpty());
             }
