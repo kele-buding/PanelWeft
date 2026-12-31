@@ -108,6 +108,7 @@ class PngPageRendererTest {
         assertEquals(Status.FAILED, result.status());
         assertEquals(Code.RESOURCE_UNREADABLE, result.problem().code());
         assertTrue(result.problem().message().contains("尺寸"));
+        assertEquals(List.of(resource), resources.reinspected);
         assertTrue(resources.handles.getFirst().closed);
     }
 
@@ -161,6 +162,23 @@ class PngPageRendererTest {
         assertEquals(9, found.value().number());
         assertEquals(Status.FAILED, missing.status());
         assertEquals(Code.INVALID_ARGUMENT, missing.problem().code());
+    }
+
+    @Test
+    void cancelledRenderClosesLateHandleWithoutTakingTheCallersLease() throws Exception {
+        ResourceStub resources = new ResourceStub();
+        ResourceId id = new ResourceId(UUID.randomUUID());
+        resources.add(id, png(8, 8, Color.RED), 8, 8, Access.AVAILABLE);
+        resources.delayed = new CompletableFuture<>();
+        var page = new ExportPage(1, ref(), PageLayoutModel.single(ref()), List.of(id), List.of());
+        var snapshot = new ExportSnapshot(UUID.randomUUID(), SESSION, 1L, List.of(page), false);
+        var reply = new PngPageRenderer(resources).render(SESSION, snapshot, page, PROFILE)
+                .toCompletableFuture();
+        assertTrue(reply.cancel(false));
+        Handle handle = resources.handles.getFirst();
+        assertTrue(resources.delayed.complete(PageResults.ok(handle)));
+        assertTrue(handle.closed);
+        assertEquals(0, resources.releaseCalls.get());
     }
 
     @Test
@@ -233,6 +251,8 @@ class PngPageRendererTest {
         final List<ReadImage> acquires = new ArrayList<>();
         final List<Handle> handles = new ArrayList<>();
         final AtomicInteger releaseCalls = new AtomicInteger();
+        CompletableFuture<Result<ImageHandle>> delayed;
+        final List<ResourceId> reinspected = new ArrayList<>();
 
         void add(ResourceId id, byte[] bytes, int width, int height, Access access) {
             entries.put(id, new Entry(bytes, new ImageInfo(id, Media.PNG, width, height,
@@ -253,6 +273,7 @@ class PngPageRendererTest {
             }
             Handle handle = new Handle(entry.info, entry.bytes);
             handles.add(handle);
+            if (delayed != null) return delayed;
             return CompletableFuture.completedFuture(PageResults.ok(handle));
         }
 
@@ -263,7 +284,8 @@ class PngPageRendererTest {
 
         @Override
         public CompletionStage<Result<ImageInfo>> inspect(Query query, ResourceId id) {
-            throw new UnsupportedOperationException();
+            reinspected.add(id);
+            return CompletableFuture.completedFuture(PageResults.ok(entries.get(id).info));
         }
 
         @Override

@@ -3,12 +3,12 @@ package org.panelweft.generation.page;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BiFunction;
 
 import org.panelweft.api.Access;
 import org.panelweft.api.AssetQueryService;
@@ -46,83 +46,77 @@ public final class ExportPreflightService {
 
     public CompletionStage<Result<ExportFingerprint>> preview(Session session,
                                                               PageRange requested) {
-        Objects.requireNonNull(session, "session");
-        PageRange range = normalize(requested);
-        return freeze(session, range).thenCompose(result -> {
-            if (result.status() != Status.OK) {
-                return completed(PageResults.copyFailure(result));
-            }
-            ExportSnapshot snapshot = result.value();
-            Result<ExportFingerprint> checked = checkSnapshot(session, range, snapshot);
-            if (checked.status() != Status.OK) {
-                return releaseAfter(session, snapshot.lease(), checked);
-            }
-            return verifyImages(session, snapshot).exceptionally(failure ->
-                            PageResults.failed(Code.PERSISTENCE_ERROR, "导出原件预检异常"))
-                    .thenCompose(verified -> {
-                if (verified.status() != Status.OK) {
-                    return releaseAfter(session, snapshot.lease(),
-                            PageResults.<ExportFingerprint>copyFailure(verified));
-                }
-                return releaseAfter(session, snapshot.lease(),
-                        PageResults.ok(checked.value()));
-            });
-        });
+        return preflight(session, normalize(requested), null, false,
+                (snapshot, fingerprint) -> fingerprint);
     }
 
     public CompletionStage<Result<ExportConfirmation>> confirm(
             Session session, PageRange requested, ExportFingerprint previous,
             boolean sampleConfirmed) {
-        Objects.requireNonNull(session, "session");
         Objects.requireNonNull(previous, "previous");
         PageRange range = normalize(requested);
         if (!range.equals(previous.range())) {
             return completed(PageResults.failed(Code.INVALID_ARGUMENT,
                     "确认范围与预览范围不一致，请重新预览"));
         }
-        return freeze(session, range).thenCompose(result -> {
-            if (result.status() != Status.OK) {
-                return completed(PageResults.<ExportConfirmation>copyFailure(result));
-            }
-            ExportSnapshot snapshot = result.value();
-            Result<ExportFingerprint> checked = checkSnapshot(session, range, snapshot);
-            if (checked.status() != Status.OK) {
-                return releaseAfter(session, snapshot.lease(),
-                        PageResults.<ExportConfirmation>copyFailure(checked));
-            }
-            if (!checked.value().equals(previous)) {
-                Result<ExportConfirmation> changed = new Result<>(Status.CHECK, null,
-                        new Problem(Code.VERSION_CONFLICT,
-                                "导出快照自预览后发生变化，请重新预览并确认", null,
-                                UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(),
-                                null));
-                return releaseAfter(session, snapshot.lease(), changed);
-            }
-            if (snapshot.sampleRequired() && !sampleConfirmed) {
-                return releaseAfter(session, snapshot.lease(),
-                        PageResults.<ExportConfirmation>failed(Code.STATE_CONFLICT,
-                                "本次导出需要样稿，必须单独确认这是样稿"));
-            }
-            return verifyImages(session, snapshot).exceptionally(failure ->
-                            PageResults.failed(Code.PERSISTENCE_ERROR, "导出原件预检异常"))
-                    .thenCompose(verified -> {
-                if (verified.status() != Status.OK) {
-                    return releaseAfter(session, snapshot.lease(),
-                            PageResults.<ExportConfirmation>copyFailure(verified));
-                }
-                try {
-                    return completed(PageResults.ok(new ExportConfirmation(snapshot,
-                            checked.value(), sampleConfirmed)));
-                } catch (RuntimeException invalid) {
-                    return releaseAfter(session, snapshot.lease(),
-                            PageResults.<ExportConfirmation>failed(Code.STATE_CONFLICT,
-                                    "导出确认数据已变化"));
-                }
-            });
-        });
+        return preflight(session, range, previous, sampleConfirmed,
+                (snapshot, fingerprint) -> new ExportConfirmation(snapshot, fingerprint, sampleConfirmed));
     }
 
-    /** Release the lease held by a successful confirmation after rendering/publishing ends. */
+    /** The reply may be cancelled. The private chain must still close handles and return the lease. */
+    private <T> CompletionStage<Result<T>> preflight(
+            Session session, PageRange range, ExportFingerprint previous, boolean sampleConfirmed,
+            BiFunction<ExportSnapshot, ExportFingerprint, T> deliver) {
+        Objects.requireNonNull(session, "session");
+        var reply = new CompletableFuture<Result<T>>();
+        ExportCleanup.call(() -> queries.freezeExport(new Query(session, UUID.randomUUID()), range),
+                PageResults.failed(Code.PERSISTENCE_ERROR, "导出冻结失败")).thenAccept(frozen -> {
+            if (frozen.status() != Status.OK) {
+                reply.complete(PageResults.copyFailure(frozen));
+                return;
+            }
+            ExportSnapshot snapshot = frozen.value();
+            if (!session.equals(snapshot.session())) {
+                reply.complete(PageResults.failed(Code.SESSION_INVALID, "导出快照不属于当前会话"));
+                return;
+            }
+            // An accepted confirmation is the only way to transfer the lease to the caller.
+            completed(snapshot).thenCompose(value -> check(session, range, value, previous,
+                            sampleConfirmed, reply))
+                    .thenApply(checked -> checked.status() == Status.OK
+                            ? PageResults.ok(deliver.apply(snapshot, checked.value()))
+                            : PageResults.<T>copyFailure(checked))
+                    .exceptionally(error -> PageResults.failed(Code.PERSISTENCE_ERROR, "导出原件预检异常"))
+                    .thenAccept(result -> {
+                        if (previous != null && result.status() == Status.OK && reply.complete(result)) {
+                            return;
+                        }
+                        ExportCleanup.release(resources, session, snapshot.lease())
+                                .thenAccept(cleanup -> cleanup.deliver(reply, result));
+                    });
+        });
+        return reply;
+    }
+
+    private CompletionStage<Result<ExportFingerprint>> check(
+            Session session, PageRange range, ExportSnapshot snapshot, ExportFingerprint previous,
+            boolean sampleConfirmed, CompletableFuture<?> reply) {
+        Result<ExportFingerprint> checked = checkSnapshot(range, snapshot);
+        if (checked.status() != Status.OK) return completed(checked);
+        if (previous != null && !checked.value().equals(previous)) {
+            return completed(new Result<>(Status.CHECK, null, new Problem(Code.VERSION_CONFLICT,
+                    "导出快照自预览后发生变化，请重新预览并确认", null,
+                    UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(), null)));
+        }
+        if (previous != null && snapshot.sampleRequired() && !sampleConfirmed) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT,
+                    "本次导出需要样稿，必须单独确认这是样稿"));
+        }
+        return verifyImages(session, snapshot, reply).thenApply(verified ->
+                verified.status() == Status.OK ? checked : PageResults.copyFailure(verified));
+    }
+
+    /** Release an unused confirmation. Inspection consumes it even if no target can be authorized. */
     public CompletionStage<Result<Unit>> releaseConfirmation(Session session,
                                                               ExportConfirmation confirmation) {
         Objects.requireNonNull(session, "session");
@@ -130,29 +124,13 @@ public final class ExportPreflightService {
         if (!session.equals(confirmation.snapshot().session())) {
             return completed(PageResults.failed(Code.SESSION_INVALID, "导出确认不属于当前会话"));
         }
-        return releaseExport(session, confirmation.snapshot().lease());
+        if (!confirmation.take()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "导出确认已使用"));
+        }
+        return ExportCleanup.delivery(ExportCleanup.release(resources, session, confirmation.snapshot().lease()));
     }
 
-    private CompletionStage<Result<ExportSnapshot>> freeze(Session session, PageRange range) {
-        CompletionStage<Result<ExportSnapshot>> frozen;
-        try {
-            frozen = queries.freezeExport(new Query(session, UUID.randomUUID()), range);
-            if (frozen == null) {
-                return completed(PageResults.failed(Code.PERSISTENCE_ERROR,
-                        "导出冻结没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            return completed(PageResults.failed(Code.PERSISTENCE_ERROR, "导出冻结失败"));
-        }
-        return frozen.exceptionally(failure -> PageResults.failed(
-                Code.PERSISTENCE_ERROR, "导出冻结失败"));
-    }
-
-    private Result<ExportFingerprint> checkSnapshot(Session session, PageRange range,
-                                                     ExportSnapshot snapshot) {
-        if (snapshot == null || !session.equals(snapshot.session())) {
-            return PageResults.failed(Code.SESSION_INVALID, "导出快照不属于当前会话");
-        }
+    private Result<ExportFingerprint> checkSnapshot(PageRange range, ExportSnapshot snapshot) {
         List<ExportPage> pages = snapshot.pages();
         if (pages.isEmpty()) {
             return PageResults.failed(Code.STATE_CONFLICT, "导出范围没有页面");
@@ -199,51 +177,26 @@ public final class ExportPreflightService {
         }
     }
 
-    private CompletionStage<Result<Unit>> verifyImages(Session session, ExportSnapshot snapshot) {
-        List<ResourceRef> refs = new ArrayList<>();
+    private CompletionStage<Result<Unit>> verifyImages(
+            Session session, ExportSnapshot snapshot, CompletableFuture<?> reply) {
+        CompletionStage<Result<Unit>> stage = completed(PageResults.ok(Unit.DONE));
         for (ExportPage page : snapshot.pages()) {
             for (int index = 0; index < page.layout().slots().size(); index++) {
-                refs.add(new ResourceRef(page.number(),
-                        page.layout().slots().get(index).position(),
-                        page.originals().get(index)));
-            }
-        }
-        return verifyAt(session, snapshot.lease(), refs, 0);
-    }
-
-    private CompletionStage<Result<Unit>> verifyAt(Session session, UUID lease,
-                                                    List<ResourceRef> refs, int index) {
-        if (index >= refs.size()) return completed(PageResults.ok(Unit.DONE));
-        ResourceRef ref = refs.get(index);
-        CompletionStage<Result<ImageHandle>> acquired;
-        try {
-            acquired = resources.acquire(new Query(session, UUID.randomUUID()),
-                    new ReadImage(ref.resource(), ReadUse.EXPORT, null, null, lease));
-            if (acquired == null) {
-                return completed(PageResults.failed(Code.RESOURCE_UNREADABLE,
-                        ref.where() + "原件读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            return completed(PageResults.failed(Code.RESOURCE_UNREADABLE,
-                    ref.where() + "原件读取失败"));
-        }
-        return acquired.exceptionally(failure -> PageResults.failed(
-                        Code.RESOURCE_UNREADABLE, ref.where() + "原件读取失败"))
-                .thenCompose(result -> {
-                    if (result.status() != Status.OK) {
-                        return completed(locatedFailure(result, ref.where()));
-                    }
-                    ImageHandle handle = result.value();
-                    if (handle == null) {
-                        return completed(PageResults.failed(Code.RESOURCE_UNREADABLE,
-                                ref.where() + "原件不可读"));
-                    }
-                    Result<Unit> checked = readHandle(handle, ref.where());
-                    if (checked.status() != Status.OK) {
-                        return completed(checked);
-                    }
-                    return verifyAt(session, lease, refs, index + 1);
+                var ref = new ResourceRef(page.number(), page.layout().slots().get(index).position(),
+                        page.originals().get(index));
+                stage = stage.thenCompose(previous -> {
+                    if (previous.status() != Status.OK) return completed(previous);
+                    if (reply.isDone()) return completed(PageResults.failed(Code.CANCELLED, "预检已取消"));
+                    return ExportCleanup.call(() -> resources.acquire(new Query(session, UUID.randomUUID()),
+                                    new ReadImage(ref.resource(), ReadUse.EXPORT, null, null, snapshot.lease())),
+                            PageResults.failed(Code.RESOURCE_UNREADABLE, "原件读取失败"))
+                            .thenApply(result -> result.status() == Status.OK
+                                    ? readHandle(result.value(), ref.where())
+                                    : locatedFailure(result, ref.where()));
                 });
+            }
+        }
+        return stage;
     }
 
     private static Result<Unit> readHandle(ImageHandle handle, String where) {
@@ -280,31 +233,6 @@ public final class ExportPreflightService {
                 UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(), null));
     }
 
-    private <T> CompletionStage<Result<T>> releaseAfter(Session session, UUID lease,
-                                                         Result<T> outcome) {
-        return releaseExport(session, lease).thenApply(released -> {
-            if (released.status() != Status.OK) {
-                return PageResults.copyFailure(released);
-            }
-            return outcome;
-        });
-    }
-
-    private CompletionStage<Result<Unit>> releaseExport(Session session, UUID lease) {
-        CompletionStage<Result<Unit>> released;
-        try {
-            released = resources.releaseExport(session, lease);
-            if (released == null) {
-                return completed(PageResults.failed(Code.PERSISTENCE_ERROR,
-                        "导出占用释放没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            return completed(PageResults.failed(Code.PERSISTENCE_ERROR, "导出占用释放失败"));
-        }
-        return released.exceptionally(failure -> PageResults.failed(
-                Code.PERSISTENCE_ERROR, "导出占用释放失败"));
-    }
-
     private static PageRange normalize(PageRange requested) {
         return requested == null ? new PageRange(null, null) : requested;
     }
@@ -323,7 +251,7 @@ public final class ExportPreflightService {
         }
     }
 
-    private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
+    private static <T> CompletionStage<T> completed(T result) {
         return CompletableFuture.completedFuture(result);
     }
 }

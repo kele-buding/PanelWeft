@@ -95,8 +95,9 @@ public final class PngPageRenderer {
             return completed(PageResults.failed(Code.INVALID_ARGUMENT,
                     "导出页面原件数与槽位数不一致"));
         }
+        // A cancelled consumer must not suppress the continuation that closes a late ImageHandle.
         return loadSlot(session, snapshot, page, layout, profile, 0,
-                new EnumMap<>(Position.class));
+                new EnumMap<>(Position.class)).thenApply(result -> result);
     }
 
     public CompletionStage<Result<RenderedPng>> render(Session session, ExportSnapshot snapshot,
@@ -144,7 +145,12 @@ public final class PngPageRenderer {
                     }
                     Result<BufferedImage> decoded = decode(handle, page, slot.position());
                     if (decoded.status() != Status.OK) {
-                        return completed(PageResults.copyFailure(decoded));
+                        // The stream can be readable while the decoded pixels are invalid. Ask Core
+                        // to recheck the resource without substituting its reply for the render error.
+                        return ExportCleanup.call(() -> resources.inspect(
+                                        new Query(session, UUID.randomUUID()), resource),
+                                PageResults.failed(Code.RESOURCE_UNREADABLE, "原件复验失败"))
+                                .thenApply(ignored -> PageResults.copyFailure(decoded));
                     }
                     images.put(slot.position(), decoded.value());
                     return loadSlot(session, snapshot, page, layout, profile, index + 1, images);

@@ -205,6 +205,96 @@ class ExportPreflightServiceTest {
         assertEquals(List.of(firstLease, keptLease), resources.released);
     }
 
+    @Test
+    void cancelledPreviewAndConfirmationReturnLateFreezeToItsOriginalSession() {
+        for (boolean confirm : List.of(false, true)) {
+            var s = scenario();
+            var frozen = s.snapshot(UUID.randomUUID(), 2, false, List.of());
+            var queries = new FreezeStub();
+            queries.deferred = new CompletableFuture<>();
+            var resources = new ResourceStub();
+            resources.add(s.topResource, Access.AVAILABLE);
+            resources.add(s.bottomResource, Access.AVAILABLE);
+            var service = new ExportPreflightService(queries.proxy, resources.proxy);
+            var reply = (confirm ? service.confirm(SESSION, ALL, ExportFingerprint.of(ALL, frozen), false)
+                    : service.preview(SESSION, ALL)).toCompletableFuture();
+            assertTrue(reply.cancel(false));
+            assertTrue(queries.deferred.complete(PageResults.ok(frozen)));
+            assertEquals(List.of(frozen.lease()), resources.released);
+            assertEquals(List.of(SESSION), resources.releaseSessions);
+            assertTrue(resources.handles.stream().allMatch(handle -> handle.closed));
+        }
+    }
+
+    @Test
+    void closingWindowDuringImageCheckClosesLateHandleThenReleasesLease() {
+        for (boolean confirm : List.of(true, false)) {
+            var s = scenario();
+            var frozen = s.snapshot(UUID.randomUUID(), 2, false, List.of());
+            var queries = new FreezeStub();
+            queries.results.add(PageResults.ok(frozen));
+            var resources = new ResourceStub();
+            resources.add(s.topResource, Access.AVAILABLE);
+            resources.add(s.bottomResource, Access.AVAILABLE);
+            resources.deferred = new CompletableFuture<>();
+            var service = new ExportPreflightService(queries.proxy, resources.proxy);
+            var reply = (confirm ? service.confirm(SESSION, ALL, ExportFingerprint.of(ALL, frozen), false)
+                    : service.preview(SESSION, ALL)).toCompletableFuture();
+            assertTrue(reply.cancel(false));
+            assertTrue(resources.released.isEmpty());
+            assertTrue(resources.deferred.complete(PageResults.ok(resources.handles.getFirst())));
+            assertTrue(resources.handles.stream().allMatch(handle -> handle.closed));
+            assertEquals(List.of(frozen.lease()), resources.released);
+            assertEquals(List.of(SESSION), resources.releaseSessions);
+        }
+    }
+
+    @Test
+    void confirmationBelongsToOneSessionAndMayOnlyBeReleasedOnce() {
+        var s = scenario();
+        var frozen = s.snapshot(UUID.randomUUID(), 2, false, List.of());
+        var resources = new ResourceStub();
+        var service = new ExportPreflightService(new FreezeStub().proxy, resources.proxy);
+        var confirmation = new ExportConfirmation(frozen, ExportFingerprint.of(ALL, frozen), false);
+        var other = new Session(SESSION.project(), new SessionId(UUID.randomUUID()));
+        assertEquals(Code.SESSION_INVALID, await(service.releaseConfirmation(other, confirmation)).problem().code());
+        assertTrue(resources.released.isEmpty());
+        assertEquals(Status.OK, await(service.releaseConfirmation(SESSION, confirmation)).status());
+        assertEquals(Status.FAILED, await(service.releaseConfirmation(SESSION, confirmation)).status());
+        assertEquals(List.of(frozen.lease()), resources.released);
+    }
+
+    @Test
+    void oldSnapshotCannotBeAdoptedOrReleasedByAnotherSession() {
+        var old = scenario().snapshot(UUID.randomUUID(), 2, false, List.of());
+        var queries = new FreezeStub();
+        queries.deferred = new CompletableFuture<>();
+        var resources = new ResourceStub();
+        var service = new ExportPreflightService(queries.proxy, resources.proxy);
+        var newSession = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var reply = service.preview(newSession, ALL);
+        queries.deferred.complete(PageResults.ok(old));
+        assertEquals(Code.SESSION_INVALID, await(reply).problem().code());
+        assertTrue(resources.released.isEmpty());
+        assertTrue(resources.acquires.isEmpty());
+    }
+
+    @Test
+    void exceptionalAcquireAndReleaseFailureKeepBothProblems() {
+        var frozen = scenario().snapshot(UUID.randomUUID(), 2, false, List.of());
+        var queries = new FreezeStub();
+        queries.results.add(PageResults.ok(frozen));
+        var resources = new ResourceStub();
+        resources.failAcquire = true;
+        resources.failRelease = true;
+        var service = new ExportPreflightService(queries.proxy, resources.proxy);
+        var result = await(service.confirm(SESSION, ALL, ExportFingerprint.of(ALL, frozen), false));
+        assertEquals(Code.RESOURCE_UNREADABLE, result.problem().code());
+        assertTrue(result.problem().message().contains("上格"));
+        assertTrue(result.problem().message().contains("lease error"));
+        assertEquals(List.of(frozen.lease()), resources.released);
+    }
+
     private static Scenario scenario() {
         Ref pageRef = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
         Ref topFrame = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
@@ -232,12 +322,14 @@ class ExportPreflightServiceTest {
         final Deque<Result<ExportSnapshot>> results = new ArrayDeque<>();
         final List<PageRange> ranges = new ArrayList<>();
         int freezeCalls;
+        CompletableFuture<Result<ExportSnapshot>> deferred;
         final AssetQueryService proxy = (AssetQueryService) Proxy.newProxyInstance(
                 AssetQueryService.class.getClassLoader(),
                 new Class<?>[]{AssetQueryService.class}, (self, method, args) -> {
                     if (method.getName().equals("freezeExport")) {
                         freezeCalls++;
                         ranges.add((PageRange) args[1]);
+                        if (deferred != null) return deferred;
                         if (results.isEmpty()) {
                             throw new IllegalStateException("no scripted freeze result");
                         }
@@ -252,6 +344,10 @@ class ExportPreflightServiceTest {
         final List<ReadImage> acquires = new ArrayList<>();
         final List<Handle> handles = new ArrayList<>();
         final List<UUID> released = new ArrayList<>();
+        final List<Session> releaseSessions = new ArrayList<>();
+        CompletableFuture<Result<ImageHandle>> deferred;
+        boolean failAcquire;
+        boolean failRelease;
         final java.util.Set<ResourceId> busy = new java.util.HashSet<>();
         final ResourceService proxy = (ResourceService) Proxy.newProxyInstance(
                 ResourceService.class.getClassLoader(),
@@ -259,6 +355,7 @@ class ExportPreflightServiceTest {
                     if (method.getName().equals("acquire")) {
                         ReadImage request = (ReadImage) args[1];
                         acquires.add(request);
+                        if (failAcquire) return CompletableFuture.failedFuture(new IllegalStateException());
                         if (busy.contains(request.id())) {
                             return CompletableFuture.completedFuture(PageResults.failed(
                                     Code.RESOURCE_BUSY, "export budget busy"));
@@ -270,10 +367,14 @@ class ExportPreflightServiceTest {
                         }
                         Handle handle = new Handle(info);
                         handles.add(handle);
+                        if (deferred != null && handles.size() == 1) return deferred;
                         return CompletableFuture.completedFuture(PageResults.ok(handle));
                     }
                     if (method.getName().equals("releaseExport")) {
                         released.add((UUID) args[1]);
+                        releaseSessions.add((Session) args[0]);
+                        if (failRelease) return CompletableFuture.completedFuture(
+                                PageResults.failed(Code.PERSISTENCE_ERROR, "lease error"));
                         return CompletableFuture.completedFuture(PageResults.ok(Unit.DONE));
                     }
                     throw new UnsupportedOperationException(method.getName());
