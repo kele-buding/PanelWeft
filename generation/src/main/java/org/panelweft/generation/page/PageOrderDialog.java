@@ -2,7 +2,6 @@ package org.panelweft.generation.page;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 
 import javafx.scene.Node;
@@ -18,7 +17,6 @@ final class PageOrderDialog extends PageCommandDialog {
     private final Session session;
     private final PageOrderService service;
     private final AssetQueryService queries;
-    private final AssetCommandService commands;
     private final ListView<AssetId> pages = new ListView<>();
     private final Map<AssetId, String> names = new HashMap<>();
     private final Button up = Ui.button("上移", Icon.UP, () -> move(-1));
@@ -28,24 +26,16 @@ final class PageOrderDialog extends PageCommandDialog {
     private PageOrderEditing editing;
     private boolean conflict;
 
-    static Optional<Receipt> show(Node owner, Session session, PageOrderService service,
-                                   AssetQueryService queries, AssetCommandService commands) {
-        return show(owner, session, service, queries, commands, null);
+    static void show(Node owner, PageCommandDelivery delivery, AssetQueryService queries, DraftId draft) {
+        var dialog = new PageOrderDialog(owner, delivery, queries);
+        dialog.open(() -> dialog.load(draft));
     }
 
-    static Optional<Receipt> show(Node owner, Session session, PageOrderService service,
-                                   AssetQueryService queries, AssetCommandService commands, DraftId draft) {
-        var dialog = new PageOrderDialog(owner, session, service, queries, commands);
-        return dialog.open(() -> dialog.load(draft));
-    }
-
-    private PageOrderDialog(Node owner, Session session, PageOrderService service,
-                            AssetQueryService queries, AssetCommandService commands) {
-        super(owner, "调整页序", "保存页序", "order-submit");
-        this.session = session;
-        this.service = service;
+    private PageOrderDialog(Node owner, PageCommandDelivery delivery, AssetQueryService queries) {
+        super(owner, "调整页序", "保存页序", "order-submit", delivery);
+        this.session = delivery.session;
+        this.service = delivery.tools.orders();
         this.queries = queries;
-        this.commands = commands;
         pages.setId("order-list");
         pages.setPrefHeight(238);
         pages.setPlaceholder(Ui.label("项目暂无正式页面", "muted"));
@@ -146,8 +136,8 @@ final class PageOrderDialog extends PageCommandDialog {
         return editing != null && !conflict && editing.staged();
     }
 
-    @Override CompletionStage<Result<Receipt>> write(OperationId id, boolean lookup) {
-        var answer = lookup ? service.reconcile(editing, id, commands) : service.submit(editing, id);
+    @Override CompletionStage<Result<Receipt>> write(OperationId id) {
+        var answer = service.submit(editing, id, delivery);
         return answer.thenApply(result -> result.status() == Status.OK
                 ? PageResults.ok(result.value().receipt()) : PageResults.copyFailure(result));
     }

@@ -44,6 +44,7 @@ import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Code;
 import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
+import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Layout;
@@ -98,6 +99,9 @@ public final class PageTab implements WorkspaceTab {
     private final Button replace = new Button("逐格换图…");
     private final Button order = new Button("页序…");
     private final Button export = new Button("导出 PNG…");
+    private final Button reviewCommandButton = new Button("核对原提交");
+    private PageCommandDelivery delivery;
+    private boolean checkingCommand;
     private Draft otherDraft;
     private boolean inDialog;
     private boolean discarding;
@@ -180,11 +184,13 @@ public final class PageTab implements WorkspaceTab {
             replace.setId("page-swap");
             order.setId("page-order");
             export.setId("page-export");
-            replace.setOnAction(e -> withDialog(this::replaceSlots));
-            order.setOnAction(e -> withDialog(this::changeOrder));
+            reviewCommandButton.setId("page-review-command");
+            reviewCommandButton.setOnAction(e -> reviewCommand());
+            replace.setOnAction(e -> startCommand(true));
+            order.setOnAction(e -> startCommand(false));
             export.setOnAction(e -> withDialog(() -> ExportDialog.show(root, location.session(),
                     tools.preflight(), tools.exports(), PROFILE)));
-            actions.getChildren().addAll(replace, order, export);
+            actions.getChildren().addAll(replace, order, export, reviewCommandButton);
         }
         actions.setPrefWrapLength(340);
 
@@ -236,7 +242,7 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private void withDialog(Runnable show) {
-        if (disposed || inDialog || saving || savingDraft || pending != null || loading) return;
+        if (disposed || inDialog || delivery != null || saving || savingDraft || pending != null || loading) return;
         inDialog = true;
         updateControls();
         try {
@@ -250,60 +256,175 @@ public final class PageTab implements WorkspaceTab {
         }
     }
 
-    private void replaceSlots() {
-        if (dirty() && editing.preservesArtwork()) {
+    private void startCommand(boolean swap) {
+        if (disposed || inDialog || delivery != null || saving || savingDraft || pending != null || loading) return;
+        if (swap && dirty() && editing.preservesArtwork()) {
             status.setText("请先保存版式与页名，再逐格换图");
             return;
         }
-        if (dirty() && !Ui.confirmation(root.getScene().getWindow(), "核对在途修改",
-                "正式页已保存。请在逐格换图中重新确认画格。换图成功后将采用确认的正式格位，保留未保存的页名。")
-                .showAndWait().filter(javafx.scene.control.ButtonType.YES::equals).isPresent()) return;
-        Ref base = otherDraft == null ? editing.base() : otherDraft.head().base();
-        var result = ReplacementDialog.show(root, location.session(), base, location.position(),
-                location.step(), tools.replacements(), queries, tools.drafts(),
-                otherDraft == null ? null : otherDraft.head().id(), previewLoader);
-        if (disposed || result.isEmpty()) return;
-        var saved = result.get().versions().getFirst().saved();
-        if (dirty()) {
-            var previous = editing;
-            loading = true;
-            stopAutosave();
-            service.readPage(new Query(previous.session(), UUID.randomUUID()), saved).thenAcceptAsync(read -> {
-                if (disposed) return;
-                loading = false;
-                if (read.status() != Status.OK) {
-                    status.setText("换图已提交，读取新版本失败。旧稿已保留，请重新打开核对。");
+        Ref base = swap ? (otherDraft == null ? editing.base() : otherDraft.head().base()) : null;
+        var asset = swap ? base.asset() : null;
+        var receiver = new PageCommandDelivery(location.session(), tools);
+        delivery = receiver;
+        stopAutosave();
+        status.setText("正在检查项目待核对操作…");
+        updateControls();
+        receiver.discover(asset).thenAcceptAsync(found -> {
+            if (!owns(receiver)) return;
+            if (found.status() != Status.OK) {
+                status.setText(found.problem().message());
+            } else if (found.value().isPresent()) {
+                status.setText(receiver.restore(found.value().get())
+                        ? "项目中有尚未交付的操作，请先核对原提交。" : "已有未决提交，请在原页签核对。");
+            } else if (PageCommand.busy(receiver.session, asset)) {
+                status.setText("已有未决提交，请在原页签核对。");
+            } else {
+                status.setText("");
+                inDialog = true;
+                try {
+                    var draft = otherDraft == null ? null : otherDraft.head().id();
+                    if (!swap) {
+                        PageOrderDialog.show(root, receiver, queries, draft);
+                    } else if (!dirty() || Ui.confirmation(root.getScene().getWindow(), "核对在途修改",
+                            "正式页已保存。请在逐格换图中重新确认画格。换图成功后将采用确认的正式格位，保留未保存的页名。")
+                            .showAndWait().filter(javafx.scene.control.ButtonType.YES::equals).isPresent()) {
+                        ReplacementDialog.show(root, receiver, base, location.position(), location.step(),
+                                queries, draft, previewLoader);
+                    }
+                } finally {
+                    inDialog = false;
+                }
+                if (!owns(receiver)) return;
+                if (receiver.pending()) {
+                    if (receiver.terminal() != null) {
+                        applyCommand(receiver);
+                        return;
+                    }
+                    status.setText("提交结果尚未确认，原操作已保留在本页签。请核对原提交，勿重复提交。");
+                }
+            }
+            if (!receiver.pending()) releaseCommand();
+            else updateControls();
+        }, Platform::runLater);
+    }
+
+    private boolean owns(PageCommandDelivery receiver) {
+        return !disposed && delivery == receiver && receiver.session.equals(location.session());
+    }
+
+    private void reviewCommand() {
+        var receiver = delivery;
+        if (receiver == null || !receiver.pending() || checkingCommand || inDialog || disposed) return;
+        checkingCommand = true;
+        updateControls();
+        if (receiver.terminal() != null) {
+            applyCommand(receiver);
+            return;
+        }
+        status.setText("正在核对原提交…");
+        receiver.lookup().whenCompleteAsync((reply, error) -> {
+            if (!owns(receiver)) return;
+            if (error != null || reply == null || receiver.accept(reply, true).status() == Status.UNKNOWN) {
+                checkingCommand = false;
+                status.setText("暂时无法核实结果，已保留原操作，请稍后继续核对。");
+                updateControls();
+                return;
+            }
+            applyCommand(receiver);
+        }, Platform::runLater);
+    }
+
+    private void applyCommand(PageCommandDelivery receiver) {
+        checkingCommand = true;
+        updateControls();
+        var result = receiver.terminal();
+        if (receiver.displayed() || result.status() != Status.OK) {
+            if (result.status() != Status.OK) status.setText(result.problem().message() + " 已保留原草稿，请重新核对。");
+            acknowledgeCommand(receiver);
+        } else if (receiver.swap()) {
+            var binding = result.value().versions().getFirst();
+            var saved = binding.saved();
+            service.readPage(new Query(receiver.session, UUID.randomUUID()), saved).thenAcceptAsync(read -> {
+                if (!owns(receiver)) return;
+                if (read.status() != Status.OK || read.value().info().versionNumber() != binding.versionNumber()) {
+                    checkingCommand = false;
+                    status.setText("换图已提交，未能核实新页版。已保留原稿，请重试核对。");
                     updateControls();
                     return;
                 }
                 var detail = read.value();
-                editing = new PageEditing(previous.session(), saved, null, detail.linkRevision(), null,
-                        previous.name(), (PageLayout) detail.content(), previous.drafts(), detail,
-                        previous.sourceNote(), previous.changeNote());
+                boolean keepInput = dirty();
+                boolean current = saved.equals(detail.info().current());
+                if (current && receiver.sameDraft(otherDraft) && (!keepInput || !receiver.restored())) {
+                    var coordinator = keepInput ? editing.drafts() : new PageDraftCoordinator(tools.drafts(),
+                            new DraftId(UUID.randomUUID()), receiver.session, PageEdit.class, false);
+                    editing = new PageEditing(receiver.session, saved, null, detail.linkRevision(), null,
+                            keepInput ? editing.name() : detail.name(), (PageLayout) detail.content(), coordinator,
+                            detail, keepInput ? editing.sourceNote() : null, keepInput ? editing.changeNote() : null);
+                    otherDraft = null;
+                    history.clear();
+                    rememberSavedLocation();
+                    applyFormFields();
+                    if (keepInput) markEdited();
+                    updateSlots();
+                    refreshPreview();
+                }
+                status.setText("换图已核实，正式页版 V" + binding.versionNumber()
+                        + (!current ? "。已有更新版本，请重新打开当前页核对。" : "")
+                        + (keepInput ? "。当前未保存输入已保留。" : ""));
+                acknowledgeCommand(receiver);
+            }, Platform::runLater);
+        } else {
+            long revision = result.value().structureRevision();
+            if (!receiver.sameDraft(otherDraft) || editing != null && (editing.base() != null || dirty())) {
+                status.setText("已核实原页序提交，回执修订为 " + revision);
+                acknowledgeCommand(receiver);
+                return;
+            }
+            // Refresh a blank form only after the authoritative order is readable. Retain the
+            // previous draft and retry the binding, never the write, if that read fails.
+            var fresh = new Location(View.PAGE, receiver.session, null, null, null, null,
+                    null, null, null, null, null, null);
+            service.open(fresh).thenAcceptAsync(read -> {
+                if (!owns(receiver)) return;
+                if (read.status() != Status.OK || read.value().orderRevision() < revision) {
+                    checkingCommand = false;
+                    status.setText("页序已提交，尚未读到最新页序，请重试核对。");
+                    updateControls();
+                    return;
+                }
+                editing = read.value();
+                otherDraft = null;
                 history.clear();
-                rememberSavedLocation();
+                rememberDraft(fresh);
                 applyFormFields();
-                markEdited();
                 updateSlots();
                 refreshPreview();
-                autoStore();
+                status.setText("已核实原页序提交，当前正式修订为 " + editing.orderRevision());
+                acknowledgeCommand(receiver);
             }, Platform::runLater);
-            return;
         }
-        load(new Location(View.PAGE, location.session(), saved.asset(), null, null, null,
-                null, null, null, null, null, null));
     }
 
-    private void changeOrder() {
-        var result = PageOrderDialog.show(root, location.session(), tools.orders(), queries,
-                tools.commands(), otherDraft == null ? null : otherDraft.head().id());
-        if (disposed || result.isEmpty()) return;
-        if (otherDraft != null || editing.base() == null && !dirty()) {
-            load(new Location(View.PAGE, location.session(), null, null, null, null,
-                    null, null, null, null, null, null));
-        } else {
-            status.setText("页序已更新");
-        }
+    private void acknowledgeCommand(PageCommandDelivery receiver) {
+        receiver.acknowledge().whenCompleteAsync((ok, error) -> {
+            if (!owns(receiver)) return;
+            if (Boolean.TRUE.equals(ok)) {
+                releaseCommand();
+                autoStore();
+            } else {
+                checkingCommand = false;
+                status.setText("已核实结果，交付确认未完成。请重试确认，原操作不会重发。");
+                updateControls();
+            }
+        }, Platform::runLater);
+    }
+
+    private void releaseCommand() {
+        delivery = null;
+        checkingCommand = false;
+        updateControls();
+        if (dirty()) scheduleAutosave();
     }
 
     private void load(Location target) {
@@ -456,13 +577,19 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private boolean editable() {
-        return editing != null && !editing.readOnly() && !disposed && !loading && !discarded && !discarding && !inDialog;
+        return editing != null && !editing.readOnly() && !disposed && !loading && !discarded && !discarding && !inDialog && delivery == null;
     }
 
     private void updateControls() {
         boolean ready = editable();
         boolean commands = ready && !saving && !savingDraft && pending == null;
-        boolean staged = !inDialog && !disposed && otherDraft != null;
+        boolean staged = !inDialog && !disposed && otherDraft != null && delivery == null;
+        boolean review = delivery != null && delivery.pending() && !inDialog;
+        reviewCommandButton.setVisible(review);
+        reviewCommandButton.setManaged(review);
+        reviewCommandButton.setDisable(!review || checkingCommand || disposed);
+        if (review) reviewCommandButton.setText(delivery.displayed() ? "重试交付确认"
+                : delivery.swap() ? "核对原换图" : "核对原页序");
         replace.setDisable(!(commands && editing.base() != null || staged && otherDraft.edit() instanceof Swap));
         order.setDisable(!(commands && (editing.base() != null || !dirty()) && location.step() == null
                 || staged && otherDraft.edit() instanceof PageOrder));
@@ -943,6 +1070,16 @@ public final class PageTab implements WorkspaceTab {
         if (pending != null) {
             return completed(PageResults.<Leave>unknown("上次保存结果尚未确认，请先核对原操作号"));
         }
+        if (delivery != null) {
+            var receiver = delivery;
+            if (!receiver.pending() || dirty() || checkingCommand && receiver.terminal() != null) {
+                return completed(PageResults.unknown("请先在页签核对原换图或页序操作"));
+            }
+            // A clean tab may close only if the exact key and draft are recoverable from Core.
+            return receiver.recorded().thenApplyAsync(durable -> durable && owns(receiver)
+                    && (!checkingCommand || receiver.terminal() == null) && !dirty() ? PageResults.ok(Leave.CLEAN)
+                    : PageResults.unknown("未核实持久记录，请先在本页签核对原提交"), Platform::runLater);
+        }
         if (!dirty()) return completed(PageResults.ok(Leave.CLEAN));
         long sequence = editing.drafts().localSequence();
         CompletionStage<Result<Boolean>> asking;
@@ -1028,7 +1165,7 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public void activate(Location target) {
-        if (disposed || loading) return;
+        if (disposed || loading || delivery != null) return;
         if (otherDraft != null) {
             if (target.draft() == null && !inDialog) load(target);
             return;
@@ -1072,6 +1209,7 @@ public final class PageTab implements WorkspaceTab {
     public void close() {
         stopAutosave();
         changed = null;
+        if (delivery != null) delivery.detach();
         disposed = true;
         loadGeneration++;
         previewGeneration++;

@@ -9,9 +9,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 
-import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.Code;
@@ -20,7 +18,6 @@ import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
-import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.Order;
 import org.panelweft.api.OrderKind;
@@ -42,8 +39,6 @@ import org.panelweft.api.Write;
 public final class PageOrderService {
     private final StructureService structures;
     private final DraftService drafts;
-    private record Submission(Write write, PageOrder order) {}
-    private final ConcurrentHashMap<DraftId, Submission> pending = new ConcurrentHashMap<>();
 
     public PageOrderService(StructureService structures, DraftService drafts) {
         this.structures = Objects.requireNonNull(structures, "structures");
@@ -136,6 +131,11 @@ public final class PageOrderService {
 
     public CompletionStage<Result<PageOrderSubmission>> submit(PageOrderEditing editing,
                                                                  OperationId operationId) {
+        return submit(editing, operationId, null);
+    }
+
+    CompletionStage<Result<PageOrderSubmission>> submit(PageOrderEditing editing, OperationId operationId,
+                                                        PageCommandDelivery delivery) {
         Objects.requireNonNull(editing, "editing");
         Objects.requireNonNull(operationId, "operationId");
         if (editing.drafts().discarded()) {
@@ -155,11 +155,10 @@ public final class PageOrderService {
         }
         PageOrder order = new PageOrder(editing.revision(), editing.local());
         Write write = new Write(editing.session(), operationId, null, mark, null);
-        Submission submission = new Submission(write, order);
-        Submission previous = pending.putIfAbsent(mark.draft(), submission);
-        if (previous != null && !previous.equals(submission)) {
-            return completed(PageResults.unknown("前次页序提交尚待原操作核对，未再次提交"));
-        }
+        var submission = PageCommand.freeze(write, order, editing.localChanged());
+        var reserved = submission.reserve(editing.session());
+        if (reserved.status() != Status.OK) return completed(PageResults.copyFailure(reserved));
+        if (delivery != null) delivery.start(submission, editing.drafts());
         CompletionStage<Result<Receipt>> called;
         try {
             called = Objects.requireNonNull(structures.reorderPages(write, order));
@@ -173,38 +172,20 @@ public final class PageOrderService {
     /** Look up only the original write. A receipt has no draft marker, so never bind an arbitrary key. */
     public CompletionStage<Result<PageOrderSubmission>> reconcile(PageOrderEditing editing,
             OperationId operationId, AssetCommandService commands) {
-        Submission submission = pending.get(editing.draftId());
-        if (submission == null || !submission.write().session().equals(editing.session())
-                || !submission.write().id().equals(operationId)
-                || submission.write().submitted().sequence() != editing.stagedSequence()
-                || !submission.order().equals(new PageOrder(editing.revision(), editing.local()))) {
+        var submission = PageCommand.find(editing.session(), editing.draftId());
+        if (submission == null || !submission.key().id().equals(operationId)
+                || submission.mark().sequence() != editing.stagedSequence()
+                || !new PageOrder(editing.revision(), editing.local()).equals(submission.edit())) {
             return completed(PageResults.unknown("请使用原页序和原操作号核对"));
         }
-        OpKey key = new OpKey(editing.session().project(), Action.ORDER_PAGES, operationId);
-        return PageBatches.safe(() -> commands.receipt(new Query(editing.session(), UUID.randomUUID()), key),
-                "页序回执查询失败").thenApply(found -> {
-            if (found.status() != Status.OK || !key.equals(found.value().key())) {
-                return PageResults.unknown("页序结果待核对，保留原操作号");
-            }
-            return finish(editing, submission, found.value().outcome());
-        });
+        return submission.lookup(editing.session(), commands).thenApply(reply -> finish(editing, submission, reply));
     }
 
-    private Result<PageOrderSubmission> finish(PageOrderEditing editing, Submission submission,
-                                                Result<Receipt> result) {
-        if (result.status() == Status.UNKNOWN) return PageResults.copyFailure(result);
-        if (result.status() != Status.OK) {
-            pending.remove(editing.draftId(), submission);
-            return PageResults.copyFailure(result);
-        }
-        Receipt receipt = result.value();
-        OpKey expected = new OpKey(editing.session().project(), Action.ORDER_PAGES, submission.write().id());
-        if (!expected.equals(receipt.key()) || receipt.structureRevision() == null
-                || receipt.structureRevision() < editing.revision()) {
-            return PageResults.unknown("页序回执与本次操作不匹配，保留原操作号");
-        }
-        editing.drafts().formalSaveSucceeded(submission.write().submitted());
-        pending.remove(editing.draftId(), submission);
+    private Result<PageOrderSubmission> finish(PageOrderEditing editing, PageCommand submission,
+                                                Result<Receipt> reply) {
+        var result = submission.finish(editing.session(), editing.drafts(), reply);
+        if (result.status() != Status.OK) return PageResults.copyFailure(result);
+        var receipt = result.value();
         var next = new PageOrderEditing(editing.session(), receipt.structureRevision(),
                 editing.local(), editing.local(), editing.drafts(), -1, -1);
         return PageResults.ok(new PageOrderSubmission(next, receipt));

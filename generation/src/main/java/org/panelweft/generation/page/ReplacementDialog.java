@@ -7,7 +7,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 
@@ -59,35 +58,22 @@ final class ReplacementDialog extends PageCommandDialog {
     private ReplacementDraft staged;
     private Swap restored;
 
-    static Optional<Receipt> show(Node owner, Session session, Ref page, Position position, UUID step,
-                                  ReplacementService service, AssetQueryService queries, DraftService drafts) {
-        return show(owner, session, page, position, step, service, queries, drafts, null);
+    static void show(Node owner, PageCommandDelivery delivery, Ref page, Position position, UUID step,
+                     AssetQueryService queries, DraftId id, PagePreviewLoader loader) {
+        var dialog = new ReplacementDialog(owner, delivery, page, position, step, queries, loader);
+        dialog.open(() -> dialog.load(id));
     }
 
-    static Optional<Receipt> show(Node owner, Session session, Ref page, Position position, UUID step,
-                                  ReplacementService service, AssetQueryService queries, DraftService drafts,
-                                  DraftId id) {
-        return show(owner, session, page, position, step, service, queries, drafts, id, null);
-    }
-
-    static Optional<Receipt> show(Node owner, Session session, Ref page, Position position, UUID step,
-                                  ReplacementService service, AssetQueryService queries, DraftService drafts,
-                                  DraftId id, PagePreviewLoader loader) {
-        var dialog = new ReplacementDialog(owner, session, page, position, step, service, queries, drafts, loader);
-        return dialog.open(() -> dialog.load(id));
-    }
-
-    private ReplacementDialog(Node owner, Session session, Ref page, Position position, UUID step,
-                               ReplacementService service, AssetQueryService queries, DraftService drafts,
-                               PagePreviewLoader loader) {
-        super(owner, "逐格换图", "确认换图", "swap-submit");
-        this.session = session;
+    private ReplacementDialog(Node owner, PageCommandDelivery delivery, Ref page, Position position,
+                              UUID step, AssetQueryService queries, PagePreviewLoader loader) {
+        super(owner, "逐格换图", "确认换图", "swap-submit", delivery);
+        this.session = delivery.session;
         this.page = page;
         this.position = position;
         this.step = step;
-        this.service = service;
+        this.service = delivery.tools.replacements();
         this.queries = queries;
-        this.drafts = drafts;
+        this.drafts = delivery.tools.drafts();
         this.loader = loader;
         preview.setId("swap-preview");
     }
@@ -322,9 +308,8 @@ final class ReplacementDialog extends PageCommandDialog {
 
     @Override boolean ready() { return staged != null; }
 
-    @Override CompletionStage<Result<Receipt>> write(OperationId id, boolean lookup) {
-        return lookup ? service.reconcile(session, coordinator, staged, id)
-                : service.commit(session, coordinator, staged, id, step);
+    @Override CompletionStage<Result<Receipt>> write(OperationId id) {
+        return service.commit(session, coordinator, staged, id, step, delivery);
     }
 
     @Override void failed(Result<?> result) {

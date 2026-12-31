@@ -244,8 +244,10 @@ public final class PageDraftCoordinator {
                 PageResults.failed(org.panelweft.api.Code.FORBIDDEN, "只读版本不能放弃草稿"));
         long through;
         synchronized (this) {
-            if (pending != null || updatingOrder != null) return java.util.concurrent.CompletableFuture.completedFuture(
-                    PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT, "请先核对原保存"));
+            if (pending != null || updatingOrder != null || PageCommand.find(session, draftId) != null) {
+                return java.util.concurrent.CompletableFuture.completedFuture(
+                        PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT, "请先核对原保存"));
+            }
             if (discarded) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         PageResults.ok(Unit.DONE));

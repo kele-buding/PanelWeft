@@ -12,10 +12,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 
 import org.panelweft.api.Access;
-import org.panelweft.api.Action;
 import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
@@ -34,7 +32,6 @@ import org.panelweft.api.Issue;
 import org.panelweft.api.IssueKind;
 import org.panelweft.api.IssueState;
 import org.panelweft.api.Kind;
-import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.PageLayout;
 import org.panelweft.api.Position;
@@ -58,8 +55,6 @@ public final class ReplacementService {
     private final AssetQueryService queries;
     private final DependencyService dependencies;
     private final AssetCommandService commands;
-    private record Submission(Write write, Swap swap) {}
-    private final ConcurrentHashMap<DraftId, Submission> pending = new ConcurrentHashMap<>();
 
     public ReplacementService(AssetQueryService queries, DependencyService dependencies,
                               AssetCommandService commands) {
@@ -357,6 +352,12 @@ public final class ReplacementService {
     public CompletionStage<Result<Receipt>> commit(Session session, PageDraftCoordinator drafts,
                                                     ReplacementDraft preview,
                                                     OperationId operationId, UUID step) {
+        return commit(session, drafts, preview, operationId, step, null);
+    }
+
+    CompletionStage<Result<Receipt>> commit(Session session, PageDraftCoordinator drafts,
+                                            ReplacementDraft preview, OperationId operationId, UUID step,
+                                            PageCommandDelivery delivery) {
         if (session == null || drafts == null || preview == null || operationId == null) {
             return completed(PageResults.failed(Code.INVALID_ARGUMENT, "换图提交参数不完整"));
         }
@@ -376,10 +377,10 @@ public final class ReplacementService {
                     "换图稿已被更新的输入替代，请重新预览并确认"));
         }
         Write write = new Write(session, operationId, null, preview.submitted(), step);
-        Submission submission = new Submission(write, preview.swap());
-        if (pending.putIfAbsent(drafts.draftId(), submission) != null) {
-            return completed(PageResults.unknown("上次换图结果尚待原操作核对，未再次提交"));
-        }
+        var submission = PageCommand.freeze(write, preview.swap(), true);
+        var reserved = submission.reserve(session);
+        if (reserved.status() != Status.OK) return completed(PageResults.copyFailure(reserved));
+        if (delivery != null) delivery.start(submission, drafts);
         CompletionStage<Result<Receipt>> called;
         try {
             called = Objects.requireNonNull(commands.replaceSlots(write, preview.swap()));
@@ -388,7 +389,7 @@ public final class ReplacementService {
         }
         return called.handle((result, failure) -> failure != null || result == null
                 ? PageResults.unknown("页面换图结果未确认，保留原操作号")
-                : finish(drafts, submission, result));
+                : submission.finish(session, drafts, result));
     }
 
     /** Only a matching original key and draft binding may advance the formal sequence. */
@@ -403,42 +404,18 @@ public final class ReplacementService {
         if (drafts.discarded() || !drafts.draftId().equals(preview.submitted().draft())) {
             return completed(PageResults.failed(Code.STATE_CONFLICT, "换图草稿标记不属于当前草稿"));
         }
-        Submission submitted = pending.get(drafts.draftId());
-        if (submitted != null && (!submitted.write().id().equals(operationId)
-                || !submitted.write().session().equals(session)
-                || !submitted.write().submitted().equals(preview.submitted())
-                || !submitted.swap().equals(preview.swap()))) {
+        var submitted = PageCommand.find(session, drafts.draftId());
+        if (submitted == null && drafts.formalSequence() == preview.submitted().sequence()) {
+            // A caller may inspect a delivered receipt again, but cannot advance the draft twice.
+            var original = PageCommand.freeze(new Write(session, operationId, null, preview.submitted(), null),
+                    preview.swap(), true);
+            if (original.saved(session)) return original.lookup(session, commands);
+        }
+        if (submitted == null || !submitted.key().id().equals(operationId)
+                || !submitted.mark().equals(preview.submitted()) || !preview.swap().equals(submitted.edit())) {
             return completed(PageResults.unknown("请使用原换图预览和原操作号核对"));
         }
-        if (submitted == null && drafts.formalSequence() != preview.submitted().sequence()) {
-            return completed(PageResults.unknown("找不到对应换图提交，请核对原操作"));
-        }
-        OpKey key = new OpKey(session.project(), Action.REPLACE_SLOTS, operationId);
-        Submission original = submitted != null ? submitted : new Submission(
-                new Write(session, operationId, null, preview.submitted(), null), preview.swap());
-        return PageBatches.safe(() -> commands.receipt(new Query(session, UUID.randomUUID()), key),
-                "换图回执查询失败").thenApply(result -> {
-            if (result.status() != Status.OK || !key.equals(result.value().key())) {
-                return PageResults.unknown("换图回执查询失败或返回其他操作，保留原操作号");
-            }
-            return finish(drafts, original, result.value().outcome());
-        });
-    }
-
-    private Result<Receipt> finish(PageDraftCoordinator drafts, Submission original, Result<Receipt> result) {
-        if (result.status() == Status.UNKNOWN) return result;
-        if (result.status() == Status.OK) {
-            Receipt receipt = result.value();
-            OpKey key = new OpKey(original.write().session().project(), Action.REPLACE_SLOTS, original.write().id());
-            if (!key.equals(receipt.key()) || receipt.versions().isEmpty()
-                    || !drafts.draftId().equals(receipt.versions().getFirst().local())
-                    || !original.swap().page().asset().equals(receipt.versions().getFirst().saved().asset())) {
-                return PageResults.unknown("换图回执与本次操作不匹配，保留原操作号");
-            }
-            drafts.formalSaveSucceeded(original.write().submitted());
-        }
-        pending.remove(drafts.draftId(), original);
-        return result;
+        return submitted.lookup(session, commands).thenApply(reply -> submitted.finish(session, drafts, reply));
     }
 
     private static <T> Result<T> invalid(String message) {
