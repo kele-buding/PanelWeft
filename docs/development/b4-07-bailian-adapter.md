@@ -2,7 +2,9 @@
 
 2026-12-28 · 张赵翔（角色 B） · 分支 `feature/B-S4-07-bailian` · 交接基线 `feature/B-S2-01@3d70bca`
 
-## 本轮交付
+本记录按时间保留各轮验证结果。当前迁移顺序见下文第 2 项，最终修订和验收见文末 B24-10、B24-11。
+
+## 交付范围
 
 1. **`BailianImageProvider` 真实适配器**
    - 使用 DashScope 原生同步单图接口，`Endpoint.model` 只接受 `wan2.7-image`（默认）、`wan2.7-image-pro`、`qwen-image-3.0-pro`。
@@ -12,17 +14,17 @@
    - HTTP 4xx 记录为失败的调用证据，5xx/异常归一为未知；2xx 但图片数量不是 1 或主动返回错误码时不自动交付。所有结果都不把远端成功当作本地候选成功。
 
 2. **远端图片引用持久化**
-   - `generation` schema 版本 2 新增 B 自有 `gen_remote_image` 表，与生成调用证据在同一事务保存 `source_url`、媒体类型、下载次数、最后错误和 `fetched_at`。
+   - Generation V1 建立原始结构，V2 增加 `gen_candidate.preparation_session`，V3 建立 `gen_remote_image`，V4 增加 `gen_remote_image.fetch_claim`。与生成调用证据在同一事务保存图片地址及媒体类型，后续按领取身份更新下载次数、最后错误和 `fetched_at`。
    - 发送前预登记候选，生成成功时写入受限引用；不在日志、任务消息或普通文本中暴露签名 URL。
    - `DispatchOutcome` 可同时携带原始字节或远端引用；模拟路径维持原字节路径，真实提供方返回 URL。
 
 3. **下载与防重复生成**
    - `RemoteImageDownloadService` 只对已保存引用执行 GET；`JdkRemoteImageFetcher` 默认仅允许阿里云 HTTPS 主机、不跟随重定向，并受大小上限约束。
-   - 下载失败只登记引用错误、候选保持 `EXPECTED`、attempt 进入 `FAILED_RETRYABLE`，不调用 provider、不新建任务、不改变远端成功调用。
+   - 下载失败且失败状态提交成功时，候选保持 `EXPECTED`，交付状态进入 `FAILED_RETRYABLE`。写入失败或未决时返回实际写入结果。两条路径都保留原任务及成功调用证据，不重新推理。
    - 下载成功后复用 `ResponseLandingService` 的 `.part`/SHA-256/原子改名与 Core `prepare`；预算不足时可重试准备而不再次下载。
    - 本服务未接入生成确认页或工作线程；接入时只能由 B 的任务处理路径调用，不能由 UI 直接跳过调用证据发网络请求。
 
-## 验证
+## 2026-12-28 初版验证
 
 ```text
 .\mvnw.cmd -o -B -ntp -pl generation -am test
@@ -37,7 +39,7 @@
 - `PreviewSubmissionTest`：远端成功后持久化引用、候选仍 `EXPECTED`/可用数为 0、重复派发不再调用 provider；
 - 既有 B-S1-01～B-S4-07 相关 generation 测试全部通过。
 
-## 明确未完成
+## 初版交接时尚未完成的事项
 
 - 未使用真实 API Key，未向百炼发任何 HTTP 请求，未产生费用；系统中不存在真实调用证据。此前会话中粘贴的密钥按已暴露处理，应由组长轮换并只写入安全凭据存储。
 - 没有真实、无内容的百炼探针；`ConnectionService` 仍要求当前 revision 的能力核验，因此适配器尚未注册到真实运行入口。不能把本文件的本地传输测试写成系统 T16 通过。
@@ -175,3 +177,54 @@
   - core/WriteCoordinator、CandidateTransactions 及 #20 的 app 装配保持 main 版本。
 - 本地 `clean verify` 通过：**677 项**，失败/错误/跳过 0；generation 100 项、app 231 项。
   未调用真实百炼、真实密钥或付费 API。
+
+## 2026-12-31 最终修订与验收
+
+本轮从 `96e390e` 开始，已包含 `main@44286c7` 和 #20。下载领取修订见 `606b091`，错误传播见 `9890772`，回归测试见 `83717fc`。
+
+### B24-10 活跃下载的注册与释放
+
+旧实现先取得会话的内层表，再登记候选。最后一个执行者读到空表后，另一个执行者可能已经注册，旧执行者仍会移除整张表。旧版临时探针在读空后暂停 A，等 B 发出 GET 后再让 A 清理。10 轮中 C 都在 B 结束前发出了第 3 次 GET。
+
+[`RemoteImageDownloadService`](../../generation/src/main/java/org/panelweft/generation/candidate/RemoteImageDownloadService.java) 现在用单层并发表。组合键包含项目、会话和候选，所有服务实例共用。下载和本地恢复统一在 `downloadLoaded` 调用 `putIfAbsent` 取得执行权，失败即返回 `RESOURCE_BUSY`。每次执行都分配新令牌，包括再次收尾同一条持久领取。内部链在正常或异常结束后用 `remove(key, token)` 释放，旧令牌无法删除新登记。调用方取消等待只影响自己的等待结果。
+
+数据库仍按原领取、候选状态及任务证据执行条件更新。项目独占重开后，新会话可以接管失效领取。已有字节的候选走本地恢复，已准备的候选可只补收尾。
+
+### B24-11 下载错误与写入结果
+
+`fetchFailed` 原先忽略写入返回值，导致事务拒绝或领取冲突被原下载错误覆盖。同步抛错和异步异常现在只在 GET 边界转换为脱敏的下载失败，后续状态写入独立判断。
+
+| 写入结果 | 调用方收到的结果与恢复方式 |
+| --- | --- |
+| 提交成功 | 保留原下载错误及诊断号。记录错误码，清除持久领取，候选仍为 `EXPECTED`，交付为 `FAILED_RETRYABLE`。可显式重取原引用。 |
+| 非 OK 结果 | 保留写入结果的 `Status` 和 `Problem`。旧领取失效返回 `STATE_CONFLICT`，不改新领取、下载时间或交付状态。 |
+| 明确回滚、写入器或会话异常 | 复用 generation 内部 `TaskResults.storageFailure` 做跨包分类。确定回滚返回 `PERSISTENCE_ERROR`，会话失效返回 `SESSION_INVALID`，不额外清理持久领取。 |
+| 结果未决 | `COMMIT_UNKNOWN` 和未决结果保留 `UNKNOWN/PENDING`。落地未决时跳过收尾，避免在已停用的写入器上覆盖原结果。先按原任务、尝试及候选核实。 |
+
+### 离线回归
+
+[`ResponseLandingTest`](../../generation/src/test/java/org/panelweft/generation/candidate/ResponseLandingTest.java) 新增 16 项，另加强原始失败、旧领取冲突和迟到失败的断言。[`CandidateIntegrationTest`](../../app/src/test/java/org/panelweft/app/CandidateIntegrationTest.java) 新增 1 项。下表各项均通过。
+
+| 用例 | 验证结果 |
+| --- | --- |
+| `claimCleanupRacesWithAnotherCandidateWithoutDetachingItsRegistration`、`lateCleanupCannotEvictTheNextDownload` | 屏障并发释放和注册，不同项目及候选互不影响。A 的迟到清理无法移除 B，C 返回忙，GET 总数为 2。 |
+| `simultaneousServicesShareOneGetAndPreparation` | 同会话 4 个实例同时进入，3 个返回忙。GET、prepare、调用记录各 1。 |
+| `cancelledWaitDoesNotDetachDownloadOrItsCleanup`、`cancelledRecoveryOwnsAFreshTokenUntilTheFinishWriteReturns` | 取消 GET 或恢复收尾的等待均不提前释放。真正完成后可再次进入，无额外 GET 或 prepare。 |
+| `exceptionalGetRecordsFailureAndReleasesOnlyItsOwnClaim`、`failedLandingWriteReleasesClaimForTheSameCandidate` | 同步和异步取图异常均脱敏，落地首写失败后可恢复。原预算不足和收尾失败测试仍通过。 |
+| `failedGetReportsTheWriteOutcomeAndPreservesUncommittedClaim` | 覆盖非 OK、未决、写入器同步及异步异常、真实回滚、提交前断开 SQLite 连接及会话失效共 7 种情况。核实状态后原候选可继续交付。 |
+| `unknownLandingCommitDoesNotRunCleanupOnTheStoppedWriter` | 落地事务失联仍返回未决。刷新连接核实后原领取仍在。 |
+| `b24ReopenAfterFetchFailureRollbackRetainsOriginalCandidateOnce` | SQLite 触发器中断失败写回，真实关开项目后沿用原确认号、任务、尝试和候选。模拟推理 1 次，GET 2 次，Core 准备和登记各 1 次。重复登记返回同一结果，执行位已释放。 |
+
+在 JDK 21 和仓库 Maven Wrapper 3.9.11 下按顺序执行，失败、错误、跳过均为 0。重复轮次和定向执行不计入工程总数。
+
+| 范围 | 通过数 |
+| --- | ---: |
+| 并发、取消、接管和迟到回调 10 项，独立执行 10 轮 | 100/100 |
+| ResponseLandingTest | 47 |
+| BailianImageProviderTest、JdkRemoteImageFetcherTest、JdkBailianTransportTest | 8、3、1 |
+| GenerationPersistenceTest、GenerationMigrationTest | 6、3 |
+| CandidateIntegrationTest、GenerationRestartTest、GenerationModuleTest、CandidateCoordinatorTest | 34、4、1、20 |
+| `./mvnw -o -B -ntp -pl generation -am test` 中的 generation 模块 | 116 |
+| 根工程 `./mvnw -o -B -ntp clean verify`，含 FrozenContractTest、ModuleBoundaryTest | 694 |
+
+本轮没有改动冻结接口、Core、正式应用装配、Generation V1～V4 语句或历史校验值。仅使用离线替身、回环 HTTP 和临时项目，未使用真实密钥或付费推理。正式工作台仍使用 Mock Provider，真实端点、模型选择、凭据和百炼端到端联验留待组长另行安排。
