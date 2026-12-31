@@ -42,6 +42,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.CallRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.store.RemoteImageRecord;
 import org.panelweft.generation.store.SendIntentRecord;
 import org.panelweft.generation.store.TaskInputRecord;
 import org.panelweft.generation.store.TaskRecord;
@@ -505,6 +506,23 @@ public final class SendIntentCoordinator {
                             TaskState.RUNNING, nextState, now, taskMessage)) {
                         throw new IllegalStateException("provider response did not update task");
                     }
+                    if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED
+                            && !result.remoteImages().isEmpty()) {
+                        if (result.remoteImages().size() != 1) {
+                            throw new IllegalStateException("first release expects one remote image");
+                        }
+                        CandidateRecord candidate = repository.findCandidate(session,
+                                context.task().taskId(), context.attempt().attemptNo(), 1);
+                        if (candidate == null) {
+                            throw new IllegalStateException("remote image has no preallocated candidate");
+                        }
+                        var remote = result.remoteImages().getFirst();
+                        if (!repository.insertRemoteImage(session, new RemoteImageRecord(
+                                candidate.candidateId(), remote.url(), remote.media(), 0, null,
+                                now, null, null))) {
+                            throw new IllegalStateException("remote image reference not inserted");
+                        }
+                    }
                     return TaskResults.ok(Unit.DONE);
                 }, saved -> saved.status() == Status.OK)
                 .thenCompose(saved -> {
@@ -512,7 +530,8 @@ public final class SendIntentCoordinator {
                         return completed(TaskResults.<DispatchOutcome>copyFailure(saved));
                     }
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED) {
-                        return currentOutcome(session, context.task().taskId(), result.images());
+                        return currentOutcome(session, context.task().taskId(), result.images(),
+                                result.remoteImages());
                     }
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.FAILED) {
                         return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE,
@@ -580,12 +599,14 @@ public final class SendIntentCoordinator {
     }
 
     private CompletionStage<Result<DispatchOutcome>> currentOutcome(
-            Session session, TaskId taskId, List<org.panelweft.generation.provider.RawImage> images) {
+            Session session, TaskId taskId, List<org.panelweft.generation.provider.RawImage> images,
+            List<org.panelweft.generation.provider.RemoteImage> remoteImages) {
         return transactions.read(session, () -> {
             TaskRecord task = repository.findTask(session, taskId);
             return task == null
                     ? TaskResults.<DispatchOutcome>failed(Code.PERSISTENCE_ERROR, "任务记录缺失")
-                    : TaskResults.ok(new DispatchOutcome(TaskViewMapper.view(task), images));
+                    : TaskResults.ok(new DispatchOutcome(TaskViewMapper.view(task), images,
+                    remoteImages));
         }).exceptionally(TaskResults::storageFailure);
     }
 

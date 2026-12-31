@@ -202,6 +202,22 @@ public final class GenerationSchema {
                 ) STRICT""",
                 "CREATE INDEX gen_candidate_task_attempt ON gen_candidate(task_id,attempt_no)",
                 "CREATE INDEX gen_candidate_resource ON gen_candidate(resource_id)",
-                "CREATE INDEX gen_candidate_state ON gen_candidate(state)")));
+                "CREATE INDEX gen_candidate_state ON gen_candidate(state)")),
+                new Migration("generation", 2, List.of(
+                        "ALTER TABLE gen_candidate ADD COLUMN preparation_session TEXT")),
+                new Migration("generation", 3, List.of(
+                        """
+                        CREATE TABLE gen_remote_image(
+                            candidate_id TEXT PRIMARY KEY REFERENCES gen_candidate(candidate_id),
+                            source_url TEXT NOT NULL CHECK(length(trim(source_url))>0),
+                            media TEXT NOT NULL CHECK(media IN ('PNG','JPEG')),
+                            fetch_attempt_count INTEGER NOT NULL DEFAULT 0
+                                CHECK(fetch_attempt_count>=0),
+                            last_fetch_error TEXT,
+                            created_at TEXT NOT NULL,
+                            fetched_at TEXT
+                        ) STRICT""")),
+                new Migration("generation", 4, List.of(
+                        "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")));
     }
 }

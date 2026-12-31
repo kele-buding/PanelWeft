@@ -7,9 +7,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import org.panelweft.api.CandidateId;
@@ -30,6 +32,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
 import org.panelweft.generation.store.TaskRecord;
+import org.panelweft.generation.task.TaskResults;
 
 /**
  * Lands one direct response into B's private response store and lets Core prepare it. B never
@@ -48,6 +51,10 @@ public final class ResponseLandingService {
     private final ResourceService resources;
     private final ResponseStore store;
     private final Clock clock;
+    // A single execution slot can own one delivered result. Keep its exact token across a
+    // rolled-back B write. It cannot be reconstructed from a ResourceId or shared image digest.
+    private record Delivery(Session session, CandidateRecord claim, Result<PreparedImage> result) {}
+    private final AtomicReference<Delivery> received = new AtomicReference<>();
 
     public ResponseLandingService(GenerationRepository repository, ProjectTxSupport transactions,
                                   ResourceService resources, ResponseStore store, Clock clock) {
@@ -60,6 +67,17 @@ public final class ResponseLandingService {
 
     public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
                                                          int attemptNo, List<RawImage> images) {
+        return land(session, taskId, attemptNo, images, null);
+    }
+
+    /**
+     * Claim-aware landing for a remote download. The expected claim is checked in the same
+     * transaction as the first candidate write, so a stale success callback cannot land after
+     * another download has taken over the reference.
+     */
+    public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
+                                                         int attemptNo, List<RawImage> images,
+                                                         UUID expectedClaim) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
         Objects.requireNonNull(images, "images");
@@ -70,7 +88,7 @@ public final class ResponseLandingService {
                             Code.INVALID_ARGUMENT,
                             "响应图片数量异常（" + images.size() + "），不挑选替代");
                 }
-                return beginStore(session, context, images.getFirst());
+                return beginStore(session, context, images.getFirst(), expectedClaim);
             }
             if (context.candidate().state() == CandidateRecord.State.DOWNLOADING
                     || context.candidate().state() == CandidateRecord.State.TEMP_READY
@@ -97,12 +115,33 @@ public final class ResponseLandingService {
         return withCandidate(session, taskId, attemptNo, context -> switch (context.candidate().state()) {
             case DOWNLOADING -> recoverDownloading(session, context);
             case TEMP_READY -> prepareStored(session, context.candidate());
-            case PREPARING -> completed(CandidateResults.unknown(
-                    "候选准备结果待核对，保留原暂存文件，不重复准备"));
-            case RETAIN_PENDING -> completed(CandidateResults.ok(context.candidate()));
+            case PREPARING -> {
+                var delivery = received.get();
+                if (delivery != null && delivery.session().equals(session)
+                        && delivery.claim().equals(context.candidate())) yield applyDelivery(delivery);
+                yield completed(CandidateResults.unknown("准备结果未送达，请独占重开后核对原候选"));
+            }
+            case RETAIN_PENDING -> recoverPreparation(session, context.candidate());
             default -> completed(CandidateResults.failed(Code.STATE_CONFLICT,
                     "候选当前状态无法恢复"));
         });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> recoverPreparation(Session session, CandidateRecord row) {
+        // An in-flight or unknown registration owns its original key and preparation, even on restart.
+        if (row.retainOperationId() != null) return completed(CandidateResults.ok(row));
+        return transactions.<Result<CandidateRecord>>write(session, () -> {
+            if (repository.preparedHere(session, row.candidateId(), row.preparationId())) {
+                return CandidateResults.ok(row);
+            }
+            if (!repository.hasSuccessfulResponseEvidence(session, row.taskId(), row.attemptNo())
+                    || !repository.resetUnsubmittedPreparation(session, row)) {
+                return CandidateResults.unknown("无法核实旧准备是否已提交，请核对原候选");
+            }
+            return CandidateResults.ok(repository.findCandidate(session, row.candidateId()));
+        }, result -> result.status() == Status.OK).thenCompose(result ->
+                result.status() == Status.OK && result.value().state() == CandidateRecord.State.TEMP_READY
+                        ? prepareStored(session, result.value()) : completed(result));
     }
 
     private CompletionStage<Result<CandidateRecord>> withCandidate(
@@ -117,8 +156,7 @@ public final class ResponseLandingService {
                     .thenCompose(loaded -> loaded.status() == Status.OK
                             ? action.apply(loaded.value())
                             : completed(CandidateResults.<CandidateRecord>copyFailure(loaded)))
-                    .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                            "响应落地或恢复失败"));
+                    .exceptionally(TaskResults::storageFailure);
             // Cancelling a caller's wait must not release a still-running writer.
             return operation.whenComplete((result, failure) -> ACTIVE.remove(key))
                     .toCompletableFuture().minimalCompletionStage();
@@ -163,7 +201,7 @@ public final class ResponseLandingService {
     }
 
     private CompletionStage<Result<CandidateRecord>> beginStore(
-            Session session, LandingContext context, RawImage image) {
+            Session session, LandingContext context, RawImage image, UUID expectedClaim) {
         Instant now = clock.instant();
         String tempRef = context.candidate().tempRef();
         if (tempRef == null || !tempRef.endsWith(".part")) {
@@ -175,6 +213,12 @@ public final class ResponseLandingService {
                             context.task().taskId(), context.attempt().attemptNo())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "任务尝试或成功调用证据已变化，不能接收响应");
+                    }
+                    if (expectedClaim != null
+                            && !repository.isCurrentRemoteFetchClaim(session,
+                            context.candidate().candidateId(), expectedClaim)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "下载领取已失效，不能用旧回调写入候选");
                     }
                     if (!repository.beginCandidateDownload(session,
                             context.candidate().candidateId())) {
@@ -321,31 +365,32 @@ public final class ResponseLandingService {
                 return failUnrecoverable(session, candidate, verified.problem().code(),
                         verified.problem().message());
             }
-            return transactions.write(session, () -> {
+            return transactions.<Result<CandidateRecord>>write(session, () -> {
                         if (!repository.hasSuccessfulResponseEvidence(session,
                                 candidate.taskId(), candidate.attemptNo())) {
                             return CandidateResults.failed(Code.STATE_CONFLICT,
                                     "任务尝试或成功调用证据已变化");
                         }
-                        if (!repository.markCandidatePreparing(session,
-                                candidate.candidateId())) {
+                        if (!repository.markCandidatePreparing(session, candidate)) {
                             return CandidateResults.failed(Code.STATE_CONFLICT,
                                     "候选准备状态已变化");
                         }
-                        return CandidateResults.ok(Unit.DONE);
+                        return CandidateResults.ok(repository.findCandidate(session, candidate.candidateId()));
                     }, result -> result.status() == Status.OK)
                     .thenCompose(preparing -> {
                         if (preparing.status() != Status.OK) {
                             return completed(CandidateResults.copyFailure(preparing));
                         }
-                        return invokePrepare(session, candidate);
+                        return invokePrepare(session, preparing.value());
                     });
         });
     }
 
     private CompletionStage<Result<Unit>> verifyStored(CandidateRecord candidate) {
-        if (candidate.tempRef() == null || candidate.downloadedSha256() == null
-                || candidate.byteSize() == null) {
+        String base = "response-" + candidate.candidateId().value();
+        if (!List.of(base + ".png", base + ".jpg").contains(Objects.toString(candidate.tempRef(), ""))
+                || candidate.downloadedSha256() == null || candidate.byteSize() == null
+                || candidate.byteSize() <= 0 || candidate.byteSize() > store.maxBytes()) {
             return completed(CandidateResults.failed(Code.RESOURCE_UNREADABLE,
                     "响应原件索引不完整"));
         }
@@ -357,8 +402,8 @@ public final class ResponseLandingService {
                 }
                 return CandidateResults.failed(Code.RESOURCE_UNREADABLE,
                         "响应原件完整性校验失败");
-            } catch (IOException failure) {
-                return CandidateResults.failed(Code.PERSISTENCE_ERROR,
+            } catch (IOException | IllegalArgumentException failure) {
+                return CandidateResults.failed(Code.RESOURCE_UNREADABLE,
                         "响应原件读取失败");
             }
         });
@@ -372,17 +417,29 @@ public final class ResponseLandingService {
         } catch (RuntimeException failure) {
             call = CompletableFuture.failedFuture(failure);
         }
-        return call.handle((result, failure) -> new PrepareCall(result, failure))
-                .thenCompose(prepared -> {
-                    if (prepared.failure() != null) {
-                        return completed(CandidateResults.unknown(
-                                "准备结果不明，保留原暂存文件，不重复准备"));
-                    }
-                    if (prepared.result().status() == Status.OK) {
-                        return applyPrepared(session, candidate, prepared.result().value());
-                    }
-                    return prepareFailed(session, candidate, prepared.result());
-                });
+        if (call == null) return completed(CandidateResults.unknown("准备结果未送达"));
+        return call.exceptionally(error -> null).thenCompose(result -> {
+            if (result == null || result.status() != Status.OK && result.status() != Status.FAILED) {
+                return completed(CandidateResults.unknown("准备结果不明，保留原暂存文件，不重复准备"));
+            }
+            var delivery = new Delivery(session, candidate, result);
+            received.set(delivery);
+            return applyDelivery(delivery);
+        });
+    }
+
+    private CompletionStage<Result<CandidateRecord>> applyDelivery(Delivery delivery) {
+        var result = delivery.result();
+        var saved = result.status() == Status.OK
+                ? applyPrepared(delivery.session(), delivery.claim(), result.value())
+                : prepareFailed(delivery.session(), delivery.claim(), result);
+        return saved.thenApply(reply -> {
+            if (reply.status() == Status.OK
+                    || result.status() == Status.FAILED && result.problem().equals(reply.problem())) {
+                received.compareAndSet(delivery, null);
+            }
+            return reply;
+        }).exceptionally(error -> CandidateResults.unknown("准备结果尚未确认写入，请核对原候选"));
     }
 
     private CompletionStage<Result<CandidateRecord>> applyPrepared(
@@ -397,7 +454,7 @@ public final class ResponseLandingService {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "任务尝试或成功调用证据已变化");
                     }
-                    if (!repository.markCandidatePrepared(session, candidate.candidateId(),
+                    if (!repository.markCandidatePrepared(session, candidate,
                             prepared.preparation(), image.id(), image.format(), image.width(),
                             image.height(), image.access(), message)) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
@@ -442,7 +499,7 @@ public final class ResponseLandingService {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "任务尝试或成功调用证据已变化");
                     }
-                    if (!repository.markCandidatePrepareFailed(session, candidate.candidateId(),
+                    if (!repository.markCandidatePrepareFailed(session, candidate,
                             unreadable, code.name(), message)) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "候选准备失败状态已变化");
@@ -597,8 +654,7 @@ public final class ResponseLandingService {
                     ? CandidateResults.<CandidateRecord>failed(Code.PERSISTENCE_ERROR,
                     "候选记录缺失")
                     : CandidateResults.ok(candidate);
-        }).exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                "候选读取失败"));
+        }).exceptionally(TaskResults::storageFailure);
     }
 
     private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
@@ -607,8 +663,6 @@ public final class ResponseLandingService {
 
     private record LandingContext(TaskRecord task, AttemptRecord attempt,
                                   CandidateRecord candidate) {}
-
-    private record PrepareCall(Result<PreparedImage> result, Throwable failure) {}
 
     private record RecoveredFile(RecoveryKind kind, String partRef, String finalRef) {}
 

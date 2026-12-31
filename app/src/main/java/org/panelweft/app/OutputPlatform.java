@@ -9,6 +9,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import org.panelweft.api.*;
+import org.panelweft.generation.LocalGeneration;
 import org.panelweft.app.OutputFiles.Evidence;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -345,7 +346,7 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<List<ServiceSetting>>> settings() {
-        return completedFuture(fail(Code.PROVIDER_UNAVAILABLE));
+        return completedFuture(ok(List.of(LocalGeneration.MOCK)));
     }
 
     @Override public CompletionStage<Result<ServiceSetting>> configure(ServiceSetting setting) {

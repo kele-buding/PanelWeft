@@ -1,0 +1,147 @@
+PanelWeft PR #20 · 2026-12-30 · ad26cb81e7cb4cdd1748f200f88e87e88ace7fb8
+macOS arm64 / Microsoft JDK 21 / Maven Wrapper 3.9.11
+
+=== generation ===
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 25, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 71, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  6.847 s
+[INFO] Finished at: 2026-12-30T15:05:23+08:00
+
+=== app ===
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 25, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 77, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 209, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 71, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 212, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  25.773 s
+[INFO] Finished at: 2026-12-30T15:05:50+08:00
+
+=== round1 ===
+[INFO] Tests run: 21, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  2.823 s
+[INFO] Finished at: 2026-12-30T15:05:53+08:00
+
+=== round2 ===
+[INFO] Tests run: 21, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  2.906 s
+[INFO] Finished at: 2026-12-30T15:05:57+08:00
+
+=== round3 ===
+[INFO] Tests run: 21, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  2.892 s
+[INFO] Finished at: 2026-12-30T15:06:00+08:00
+
+=== verify ===
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 25, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.751 s -- in org.panelweft.core.ResourceOperationsTest
+[INFO] Tests run: 77, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 209, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 16, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.551 s -- in org.panelweft.generation.candidate.CandidateWorkflowTest
+[INFO] Tests run: 15, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.253 s -- in org.panelweft.generation.candidate.ResponseLandingTest
+[INFO] Tests run: 71, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.812 s -- in org.panelweft.app.PlanAdoptionTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.000 s -- in org.panelweft.app.CandidateCoordinatorTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.613 s -- in org.panelweft.app.GenerationRestartTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.062 s -- in org.panelweft.app.CandidateIntegrationTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.008 s -- in org.panelweft.verification.FrozenContractTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.007 s -- in org.panelweft.verification.ModuleBoundaryTest
+[INFO] Tests run: 212, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  30.485 s
+[INFO] Finished at: 2026-12-30T15:06:31+08:00
+
+=== JavaFX and packaged JAR ===
+openjdk version "21.0.12.1" 2026-08-18 LTS
+OpenJDK Runtime Environment Microsoft-14941480 (build 21.0.12.1+1-LTS)
+OpenJDK 64-Bit Server VM Microsoft-14941480 (build 21.0.12.1+1-LTS, mixed mode, sharing)
+=== smoke ===
+PanelWeft smoke passed (launcher, overview, asset library, routing, SQLite and disposal)
+=== smoke exit=0 ===
+=== RetainDeliveryProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=874.0, width=1470.0, height=841.0] scale=2.0
+V1 candidate → V2, visible candidate ID, deterministic acknowledgement failure and explicit retry, stable receipt on reopen passed
+=== RetainDeliveryProbe exit=0 ===
+=== LifecycleProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=874.0, width=1470.0, height=841.0] scale=2.0
+Isolation, events, jobs, duplicate activation, missing and occupied projects passed
+Navigation, contextual graph, category, overview reuse and sizes passed
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=876.0, width=1470.0, height=843.0] scale=2.0
+Restored 1280.0 x 800.0 maximized=false
+light-restored 1280x800
+dark-restored 1280x800
+Rapid toggles, focus, preferences, 12 restored tabs, new session and 3 skipped passed
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=876.0, width=1470.0, height=843.0] scale=1.0
+Review cancel/discard, last close, auto reopen, double-click and overview explorer passed
+Restored maximization, normal rectangle WindowPlacement[x=0.0, y=33.0, width=1022.0, height=692.0, maximized=true]
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=876.0, width=1470.0, height=843.0] scale=1.0
+Missing auto-open returned to launcher, removal and relocated identity passed
+Lifecycle probe passed
+=== LifecycleProbe exit=0 ===
+=== WorkbenchProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=874.0, width=1470.0, height=841.0] scale=2.0
+W15 light and dark activity hover CSS, active marker and disabled style passed
+W01–W04 initial state, independent activation, collapse, retained search and direct graph passed
+Narrow inspector, jobs, notifications, preview, visibility restoration and graph menu passed
+W05–W06 read-only V2, independent graph viewport, V1 route and inspector separation passed
+W07 exact asset context menu routes and tab reuse passed
+W08 kept one cause, pending 6 -> 5, history accessible
+W09 preserved draft inputs, one explicit confirmation, plan reuse, no generation passed
+W10/W12 home, menu, retained panels and relaunch passed, left 264 -> 227, 14 tabs
+W13 two simultaneous live sample windows with different selections and exact refs passed
+W11 explicit last-tab close, blank guides and reopen passed
+Workbench probe passed
+=== WorkbenchProbe exit=0 ===
+=== EditorWorkbenchProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=874.0, width=1470.0, height=841.0] scale=2.0
+NOT RUN native editor 1440x900
+A/G sample, real settings, V2 -> V3, newer input, tree, history and impact passed
+B same writable editor via tree, overview, history, graph and trace. Pinned V1/V2 passed
+light-restored 1280x800
+dark-restored 1280x800
+C cancelled tab and window close, flushed draft, new session recovery passed
+F independent assets, dirty text, drafts, tabs, duplicate activation, save on close passed
+light-failed 1280x800
+dark-failed 1280x800
+G interrupted terminal transaction, original key, guarded close, failure, retained input and retry passed
+C empty overview, scene and prop creation, untouched draft cleanup before tab and project exit passed
+=== EditorWorkbenchProbe exit=0 ===
+=== DependencyFinishProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=871.0, width=1470.0, height=838.0] scale=2.0
+NOT RUN native Scene 1440x900 exceeds available display
+E direct/indirect, status, drag, collapse, frame preview, graph viewport and selection passed
+W07 project root, disabled asset, exact graph/trace reuse, directions and empty states passed
+=== DependencyFinishProbe exit=0 ===
+=== EditorImportProbe ===
+Screen Rectangle2D [minX=0.0, minY=33.0, maxX=1470.0, maxY=874.0, width=1470.0, height=841.0] scale=2.0
+NOT RUN native Scene 1440x900, checking live root
+D1 PASS UTF-8 preview, new chapter, reordered whole-book V2, tree events, current ID/exact reuse with dirty content, historical V1 and chapter detail
+D2 PASS separate PNG/JPEG material and frame batches, individual receipts, controlled image preview, appended hand edit, frame V1/V2 history
+D3 PASS selected exact reference image after preview and verified the saved character link
+=== EditorImportProbe exit=0 ===
+
+Opened and closed p1, provider calls=0
+Verified receipt OperationId[value=f6c3f024-ca62-4a4a-bbdb-dcc6e535f09b] image ResourceId[value=6a024dfa-96c8-488b-beaf-aa492eae3891]
+Opened and closed p10, provider calls=0
+Opened and closed p2, provider calls=0
+Opened and closed p3, provider calls=0
+Opened and closed p4, provider calls=0
+Opened and closed p5, provider calls=0
+Opened and closed p6, provider calls=0
+Opened and closed p7, provider calls=0
+Opened and closed p8, provider calls=0
+Opened and closed p9, provider calls=0
+10/10 V1 project copies opened, upgraded to V2, and closed cleanly under final package. No repeated call or SQLite integrity or foreign key errors.

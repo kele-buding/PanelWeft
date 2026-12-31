@@ -1,0 +1,260 @@
+package org.panelweft.generation.page;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+import org.panelweft.api.AssetCommandService;
+import org.panelweft.api.AssetId;
+import org.panelweft.api.Code;
+import org.panelweft.api.Draft;
+import org.panelweft.api.DraftHead;
+import org.panelweft.api.DraftId;
+import org.panelweft.api.DraftMark;
+import org.panelweft.api.DraftService;
+import org.panelweft.api.OperationId;
+import org.panelweft.api.Order;
+import org.panelweft.api.OrderKind;
+import org.panelweft.api.PageOrder;
+import org.panelweft.api.Problem;
+import org.panelweft.api.Query;
+import org.panelweft.api.Receipt;
+import org.panelweft.api.Result;
+import org.panelweft.api.Session;
+import org.panelweft.api.Status;
+import org.panelweft.api.StructureService;
+import org.panelweft.api.Write;
+
+/**
+ * B-side page-order editing over frozen StructureService and DraftService ports. It stages only a
+ * complete PageOrder with a stable DraftId and monotonically increasing sequence, then submits the
+ * same PageOrder and the same DraftMark. It never creates or edits a page version.
+ */
+public final class PageOrderService {
+    private final StructureService structures;
+    private final DraftService drafts;
+
+    public PageOrderService(StructureService structures, DraftService drafts) {
+        this.structures = Objects.requireNonNull(structures, "structures");
+        this.drafts = Objects.requireNonNull(drafts, "drafts");
+    }
+
+    public CompletionStage<Result<PageOrderEditing>> open(Session session) {
+        Objects.requireNonNull(session, "session");
+        return order(session).thenApply(result -> {
+            if (result.status() != Status.OK) {
+                return PageResults.<PageOrderEditing>copyFailure(result);
+            }
+            Order order = result.value();
+            PageDraftCoordinator coordinator = new PageDraftCoordinator(drafts,
+                    new DraftId(UUID.randomUUID()), session, PageOrder.class, false);
+            return PageResults.ok(new PageOrderEditing(session, order.revision(), order.members(),
+                    order.members(), coordinator, -1, -1));
+        });
+    }
+
+    public CompletionStage<Result<PageOrderEditing>> restore(Session session, DraftId draftId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(draftId, "draftId");
+        return PageDraftLookup.read(drafts, new Query(session, UUID.randomUUID()), draftId,
+                null, PageOrder.class).thenCompose(result -> {
+            if (result.status() != Status.OK) return completed(PageResults.copyFailure(result));
+            Draft draft = result.value();
+            PageOrder restored = (PageOrder) draft.edit();
+            return order(session).thenApply(current -> {
+                if (current.status() != Status.OK) return PageResults.copyFailure(current);
+                Order baseline = current.value();
+                if (baseline.revision() == restored.revision()
+                        && !completePermutation(restored.members(), baseline.members())) {
+                    return check("页序草稿非完整置换，请核对成员");
+                }
+                // Never transplant an older arrangement onto a newer revision. reload and explicit
+                // confirmation are separate operations, including after a project restart.
+                var coordinator = new PageDraftCoordinator(drafts, draft.head(), session, PageOrder.class);
+                return PageResults.ok(new PageOrderEditing(session, restored.revision(),
+                        baseline.revision() == restored.revision() ? baseline.members() : restored.members(),
+                        restored.members(), coordinator, restored.revision(), draft.head().sequence()));
+            });
+        });
+    }
+
+    public CompletionStage<Result<Optional<DraftHead>>> latestPageOrderDraft(Session session) {
+        Objects.requireNonNull(session, "session");
+        return PageDraftLookup.latest(drafts, new Query(session, UUID.randomUUID()), null,
+                PageOrder.class).thenApply(result -> result.status() == Status.OK
+                ? PageResults.ok(result.value().map(Draft::head)) : PageResults.copyFailure(result));
+    }
+
+    public CompletionStage<Result<PageOrderEditing>> move(PageOrderEditing editing,
+                                                           int from, int to) {
+        Objects.requireNonNull(editing, "editing");
+        if (from < 0 || from >= editing.local().size() || to < 0
+                || to >= editing.local().size()) {
+            return completed(PageResults.failed(Code.INVALID_ARGUMENT, "页序移动位置无效"));
+        }
+        if (from == to) return completed(PageResults.ok(editing));
+        List<AssetId> moved = new ArrayList<>(editing.local());
+        AssetId item = moved.remove(from);
+        moved.add(to, item);
+        return reorder(editing, moved);
+    }
+
+    public CompletionStage<Result<PageOrderEditing>> reorder(PageOrderEditing editing,
+                                                              List<AssetId> local) {
+        Objects.requireNonNull(editing, "editing");
+        if (!completePermutation(local, editing.members())) {
+            return completed(check("页序必须提交与当前页成员完全相同的完整列表"));
+        }
+        DraftMark mark;
+        try {
+            mark = editing.drafts().beginEdit();
+        } catch (IllegalStateException discarded) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "页序草稿已放弃"));
+        }
+        CompletionStage<Result<DraftHead>> stored = editing.drafts().store(editing.session(),
+                mark, new PageOrder(editing.revision(), local));
+        return stored.thenApply(result -> {
+            if (result.status() != Status.OK) {
+                return PageResults.<PageOrderEditing>copyFailure(result);
+            }
+            return PageResults.ok(new PageOrderEditing(editing.session(), editing.revision(),
+                    editing.members(), local, editing.drafts(), editing.revision(),
+                    mark.sequence()));
+        });
+    }
+
+    public CompletionStage<Result<PageOrderSubmission>> submit(PageOrderEditing editing,
+                                                                 OperationId operationId) {
+        return submit(editing, operationId, null);
+    }
+
+    CompletionStage<Result<PageOrderSubmission>> submit(PageOrderEditing editing, OperationId operationId,
+                                                        PageCommandDelivery delivery) {
+        Objects.requireNonNull(editing, "editing");
+        Objects.requireNonNull(operationId, "operationId");
+        if (editing.drafts().discarded()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "页序草稿已放弃"));
+        }
+        if (!editing.staged() || editing.drafts().formalSequence() > 0
+                && editing.drafts().formalSequence() >= editing.stagedSequence()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT,
+                    "请先暂存当前页序；最新确认必须对应已暂存的同一 DraftMark"));
+        }
+        if (!completePermutation(editing.local(), editing.members())) {
+            return completed(check("页序成员已变化，请重新读取页序并由用户再次确认"));
+        }
+        DraftMark mark = editing.drafts().submitMark();
+        if (mark.sequence() != editing.stagedSequence()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "当前页序有更新的暂存稿，请重新确认"));
+        }
+        PageOrder order = new PageOrder(editing.revision(), editing.local());
+        Write write = new Write(editing.session(), operationId, null, mark, null);
+        var submission = PageCommand.freeze(write, order, editing.localChanged());
+        var reserved = submission.reserve(editing.session());
+        if (reserved.status() != Status.OK) return completed(PageResults.copyFailure(reserved));
+        if (delivery != null) delivery.start(submission, editing.drafts());
+        CompletionStage<Result<Receipt>> called;
+        try {
+            called = Objects.requireNonNull(structures.reorderPages(write, order));
+        } catch (RuntimeException failure) {
+            return completed(PageResults.unknown("整序提交结果待核对，保留原操作号"));
+        }
+        return called.handle((result, failure) -> failure == null && result != null
+                ? finish(editing, submission, result) : PageResults.unknown("页序提交结果待核对，保留原操作号"));
+    }
+
+    /** Look up only the original write. A receipt has no draft marker, so never bind an arbitrary key. */
+    public CompletionStage<Result<PageOrderSubmission>> reconcile(PageOrderEditing editing,
+            OperationId operationId, AssetCommandService commands) {
+        var submission = PageCommand.find(editing.session(), editing.draftId());
+        if (submission == null || !submission.key().id().equals(operationId)
+                || submission.mark().sequence() != editing.stagedSequence()
+                || !new PageOrder(editing.revision(), editing.local()).equals(submission.edit())) {
+            return completed(PageResults.unknown("请使用原页序和原操作号核对"));
+        }
+        return submission.lookup(editing.session(), commands).thenApply(reply -> finish(editing, submission, reply));
+    }
+
+    private Result<PageOrderSubmission> finish(PageOrderEditing editing, PageCommand submission,
+                                                Result<Receipt> reply) {
+        var result = submission.finish(editing.session(), editing.drafts(), reply);
+        if (result.status() != Status.OK) return PageResults.copyFailure(result);
+        var receipt = result.value();
+        var next = new PageOrderEditing(editing.session(), receipt.structureRevision(),
+                editing.local(), editing.local(), editing.drafts(), -1, -1);
+        return PageResults.ok(new PageOrderSubmission(next, receipt));
+    }
+
+    public CompletionStage<Result<PageOrderEditing>> reload(PageOrderEditing editing) {
+        Objects.requireNonNull(editing, "editing");
+        return order(editing.session()).thenApply(result -> {
+            if (result.status() != Status.OK) {
+                return PageResults.<PageOrderEditing>copyFailure(result);
+            }
+            Order current = result.value();
+            return PageResults.ok(new PageOrderEditing(editing.session(), current.revision(),
+                    current.members(), editing.local(), editing.drafts(), -1, -1));
+        });
+    }
+
+    /**
+     * Explicit user action after a reload whose member set changed: adopt the newly read complete
+     * order as the local basis. This is never called by reload itself, so no silent merge happens.
+     */
+    public Result<PageOrderEditing> acceptCurrentOrder(PageOrderEditing editing) {
+        Objects.requireNonNull(editing, "editing");
+        List<AssetId> current = List.copyOf(editing.members());
+        return PageResults.ok(new PageOrderEditing(editing.session(), editing.revision(),
+                current, current, editing.drafts(), -1, -1));
+    }
+
+    private CompletionStage<Result<Order>> order(Session session) {
+        CompletionStage<Result<Order>> order;
+        try {
+            order = structures.order(new Query(session, UUID.randomUUID()), OrderKind.PAGES);
+            if (order == null) {
+                order = CompletableFuture.completedFuture(PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序读取没有返回结果"));
+            }
+        } catch (RuntimeException failure) {
+            order = CompletableFuture.completedFuture(PageResults.failed(
+                    Code.PERSISTENCE_ERROR, "页序读取失败"));
+        }
+        return order.exceptionally(failure -> PageResults.failed(
+                        Code.PERSISTENCE_ERROR, "页序读取失败"))
+                .thenApply(result -> {
+                    if (result.status() != Status.OK) {
+                        return PageResults.<Order>copyFailure(result);
+                    }
+                    Order value = result.value();
+                    if (value == null || value.kind() != OrderKind.PAGES) {
+                        return PageResults.failed(Code.PERSISTENCE_ERROR, "页序结果无效");
+                    }
+                    return result;
+                });
+    }
+
+    private static boolean completePermutation(List<AssetId> candidate, List<AssetId> baseline) {
+        if (candidate == null || baseline == null || candidate.size() != baseline.size()) {
+            return false;
+        }
+        Set<AssetId> candidateSet = new HashSet<>(candidate);
+        Set<AssetId> baselineSet = new HashSet<>(baseline);
+        return candidateSet.size() == candidate.size() && candidateSet.equals(baselineSet);
+    }
+
+    private static <T> Result<T> check(String message) {
+        return new Result<>(Status.CHECK, null, new Problem(Code.STRUCTURE_CONFLICT, message,
+                null, UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(), null));
+    }
+
+    private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
+        return CompletableFuture.completedFuture(result);
+    }
+}
