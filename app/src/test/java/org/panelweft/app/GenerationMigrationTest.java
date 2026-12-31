@@ -31,10 +31,13 @@ import static org.panelweft.persistence.SqliteProjectStorage.sql;
 
 /** INT-B20-16. Create the old schema through persistence. Never rewrite an applied migration. */
 class GenerationMigrationTest {
-    // Published scripts from main (f703384) and PR20 (99c324d), independently pinned.
+    // Published V1/V2 scripts from main (f703384) and PR20 (99c324d); V3/V4 add
+    // gen_remote_image / fetch_claim from PR24 after #20 was merged to main.
     private static final List<String> CHECKSUMS = List.of(
             "d861771ba01fd6a2b11dfcdf3532b6022deb8698d96497bccf3bd2c5199c07c9",
-            "fae4146aec3d43bd34ee2cbf7cc9f3194b33360d73fdc407fd9e536435e992c5");
+            "fae4146aec3d43bd34ee2cbf7cc9f3194b33360d73fdc407fd9e536435e992c5",
+            "1367b03cba736382d2fb79bfe0e5098000e8dbf557e9959c0221318c6f659103",
+            "d97a56250bd0eb621062fa198590f21b720351c530fab685acc2f91f94e319e9");
     private final GenerationRepository repository = new GenerationRepository();
     private final ProjectId project = new ProjectId(randomUUID());
     private final TaskId task = new TaskId(randomUUID());
@@ -78,7 +81,8 @@ class GenerationMigrationTest {
             value(runtime.close(session));
         }
         var initial = applied(directory);
-        assertEquals(CHECKSUMS.subList(0, version), initial.stream().map(Applied::checksum).toList());
+        assertEquals(version == 1 ? CHECKSUMS.subList(0, 1) : CHECKSUMS,
+                initial.stream().map(Applied::checksum).toList());
         List<Applied> upgraded = null;
         for (int pass = 0; pass < 2; pass++) {
             try (var runtime = ProjectRuntime.production(home)) {
@@ -94,9 +98,9 @@ class GenerationMigrationTest {
                     assertTrue(Files.notExists(backups));
                 }
                 var now = applied(directory);
-                assertEquals(List.of(1, 2), now.stream().map(Applied::version).toList());
+                assertEquals(List.of(1, 2, 3, 4), now.stream().map(Applied::version).toList());
                 assertEquals(CHECKSUMS, now.stream().map(Applied::checksum).toList());
-                assertEquals(initial, now.subList(0, version));
+                assertEquals(initial, now.subList(0, initial.size()));
                 if (pass == 0) upgraded = now;
                 else assertEquals(upgraded, now);
                 assertEquals(owner, SqliteProjectStorage.inspect(directory, () -> sql().query(

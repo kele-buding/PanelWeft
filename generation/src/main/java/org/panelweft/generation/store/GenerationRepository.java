@@ -641,6 +641,214 @@ public final class GenerationRepository {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    public boolean insertRemoteImage(Session session, RemoteImageRecord reference) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(reference, "reference");
+        return sql().update("""
+                INSERT INTO gen_remote_image(candidate_id,source_url,media,fetch_attempt_count,
+                       last_fetch_error,created_at,fetched_at,fetch_claim)
+                SELECT ?,?,?,?,?,?,?,?
+                 WHERE EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=? AND t.project_id=?)
+                ON CONFLICT DO NOTHING
+                """, reference.candidateId().value().toString(), reference.sourceUrl(),
+                reference.media().name(), reference.fetchAttemptCount(), reference.lastFetchError(),
+                reference.createdAt().toString(), instant(reference.fetchedAt()),
+                reference.fetchClaim(),
+                reference.candidateId().value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public RemoteImageRecord findRemoteImage(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        List<RemoteImageRecord> rows = sql().query("""
+                SELECT r.* FROM gen_remote_image r
+                  JOIN gen_candidate c ON c.candidate_id=r.candidate_id
+                  JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE r.candidate_id=? AND t.project_id=?
+                """, GenerationRepository::readRemoteImage, candidateId.value().toString(),
+                session.project().value().toString());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public boolean beginRemoteFetch(Session session, CandidateId candidateId, UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_attempt_count=fetch_attempt_count+1,
+                       last_fetch_error=NULL, fetch_claim=?
+                 WHERE candidate_id=?
+                   AND fetch_claim IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state='EXPECTED'
+                                 AND t.current_attempt_no=c.attempt_no)
+                """, claim.toString(), candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    /**
+     * Replace a persisted claim only if it is still exactly the claim that was observed, the
+     * candidate is still waiting and the candidate belongs to the current task attempt.
+     */
+    public boolean takeOverRemoteFetch(Session session, CandidateId candidateId,
+                                       UUID previousClaim, UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(previousClaim, "previousClaim");
+        Objects.requireNonNull(claim, "claim");
+        if (previousClaim.equals(claim)) {
+            throw new IllegalArgumentException("claim must change on takeover");
+        }
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_attempt_count=fetch_attempt_count+1,
+                       last_fetch_error=NULL, fetch_claim=?
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state='EXPECTED'
+                                 AND t.current_attempt_no=c.attempt_no)
+                """, claim.toString(), candidateId.value().toString(), previousClaim.toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    /** The first candidate write of a claimed download must still hold this exact claim. */
+    public boolean isCurrentRemoteFetchClaim(Session session, CandidateId candidateId,
+                                              UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        List<Integer> rows = sql().query("""
+                SELECT 1 FROM gen_remote_image r
+                  JOIN gen_candidate c ON c.candidate_id=r.candidate_id
+                  JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE r.candidate_id=? AND r.fetch_claim=?
+                   AND t.project_id=? AND c.state='EXPECTED'
+                   AND t.current_attempt_no=c.attempt_no
+                """, row -> row.getInt(1), candidateId.value().toString(), claim.toString(),
+                session.project().value().toString());
+        return !rows.isEmpty();
+    }
+
+    public boolean markRemoteFetchFailed(Session session, CandidateId candidateId, UUID claim,
+                                         String error) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(error, "error");
+        return sql().update("""
+                UPDATE gen_remote_image SET last_fetch_error=?, fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state='EXPECTED')
+                """, error, candidateId.value().toString(), claim.toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markRemoteFetched(Session session, CandidateId candidateId, UUID claim,
+                                     Instant fetchedAt) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(fetchedAt, "fetchedAt");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetched_at=?,last_fetch_error=NULL,fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=?)
+                """, fetchedAt.toString(), candidateId.value().toString(), claim.toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markRemoteFetched(Session session, CandidateId candidateId, UUID claim,
+                                     Instant fetchedAt, CandidateRecord.State expectedState) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(fetchedAt, "fetchedAt");
+        Objects.requireNonNull(expectedState, "expectedState");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetched_at=?,last_fetch_error=NULL,fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state=?)
+                """, fetchedAt.toString(), candidateId.value().toString(), claim.toString(),
+                session.project().value().toString(), expectedState.name()) == 1;
+    }
+
+    public boolean releaseRemoteFetchClaim(Session session, CandidateId candidateId,
+                                           UUID claim) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=?)
+                """, candidateId.value().toString(), claim.toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean releaseRemoteFetchClaim(Session session, CandidateId candidateId,
+                                           UUID claim, CandidateRecord.State expectedState) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(claim, "claim");
+        Objects.requireNonNull(expectedState, "expectedState");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_claim=NULL
+                 WHERE candidate_id=? AND fetch_claim=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state=?)
+                """, candidateId.value().toString(), claim.toString(),
+                session.project().value().toString(), expectedState.name()) == 1;
+    }
+
+    public boolean clearRemoteFetchClaim(Session session, CandidateId candidateId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetch_claim=NULL
+                 WHERE candidate_id=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=?)
+                """, candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markRemoteFetched(Session session, CandidateId candidateId, Instant fetchedAt) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(fetchedAt, "fetchedAt");
+        return sql().update("""
+                UPDATE gen_remote_image SET fetched_at=?,last_fetch_error=NULL,fetch_claim=NULL
+                 WHERE candidate_id=?
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t
+                                ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=?)
+                """, fetchedAt.toString(), candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
     public boolean preparationUsedByOtherCandidate(Session session, CandidateId candidateId,
                                                    PreparationId preparationId) {
         Objects.requireNonNull(session, "session");
@@ -913,6 +1121,15 @@ public final class GenerationRepository {
                 Instant.parse(row.getString("created_at")),
                 nullableInstant(row, "retained_at"), nullableInstant(row, "adopted_at"),
                 nullableInstant(row, "cleaned_at"), row.getString("message"));
+    }
+
+    private static RemoteImageRecord readRemoteImage(ResultSet row) throws SQLException {
+        return new RemoteImageRecord(
+                new CandidateId(UUID.fromString(row.getString("candidate_id"))),
+                row.getString("source_url"), Media.valueOf(row.getString("media")),
+                row.getInt("fetch_attempt_count"), row.getString("last_fetch_error"),
+                Instant.parse(row.getString("created_at")), nullableInstant(row, "fetched_at"),
+                row.getString("fetch_claim"));
     }
 
     private static Ref readRef(ResultSet row, String asset, String version) throws SQLException {

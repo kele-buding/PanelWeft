@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,6 +32,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
 import org.panelweft.generation.store.TaskRecord;
+import org.panelweft.generation.task.TaskResults;
 
 /**
  * Lands one direct response into B's private response store and lets Core prepare it. B never
@@ -65,6 +67,17 @@ public final class ResponseLandingService {
 
     public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
                                                          int attemptNo, List<RawImage> images) {
+        return land(session, taskId, attemptNo, images, null);
+    }
+
+    /**
+     * Claim-aware landing for a remote download. The expected claim is checked in the same
+     * transaction as the first candidate write, so a stale success callback cannot land after
+     * another download has taken over the reference.
+     */
+    public CompletionStage<Result<CandidateRecord>> land(Session session, TaskId taskId,
+                                                         int attemptNo, List<RawImage> images,
+                                                         UUID expectedClaim) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
         Objects.requireNonNull(images, "images");
@@ -75,7 +88,7 @@ public final class ResponseLandingService {
                             Code.INVALID_ARGUMENT,
                             "响应图片数量异常（" + images.size() + "），不挑选替代");
                 }
-                return beginStore(session, context, images.getFirst());
+                return beginStore(session, context, images.getFirst(), expectedClaim);
             }
             if (context.candidate().state() == CandidateRecord.State.DOWNLOADING
                     || context.candidate().state() == CandidateRecord.State.TEMP_READY
@@ -143,8 +156,7 @@ public final class ResponseLandingService {
                     .thenCompose(loaded -> loaded.status() == Status.OK
                             ? action.apply(loaded.value())
                             : completed(CandidateResults.<CandidateRecord>copyFailure(loaded)))
-                    .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                            "响应落地或恢复失败"));
+                    .exceptionally(TaskResults::storageFailure);
             // Cancelling a caller's wait must not release a still-running writer.
             return operation.whenComplete((result, failure) -> ACTIVE.remove(key))
                     .toCompletableFuture().minimalCompletionStage();
@@ -189,7 +201,7 @@ public final class ResponseLandingService {
     }
 
     private CompletionStage<Result<CandidateRecord>> beginStore(
-            Session session, LandingContext context, RawImage image) {
+            Session session, LandingContext context, RawImage image, UUID expectedClaim) {
         Instant now = clock.instant();
         String tempRef = context.candidate().tempRef();
         if (tempRef == null || !tempRef.endsWith(".part")) {
@@ -201,6 +213,12 @@ public final class ResponseLandingService {
                             context.task().taskId(), context.attempt().attemptNo())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "任务尝试或成功调用证据已变化，不能接收响应");
+                    }
+                    if (expectedClaim != null
+                            && !repository.isCurrentRemoteFetchClaim(session,
+                            context.candidate().candidateId(), expectedClaim)) {
+                        return CandidateResults.failed(Code.STATE_CONFLICT,
+                                "下载领取已失效，不能用旧回调写入候选");
                     }
                     if (!repository.beginCandidateDownload(session,
                             context.candidate().candidateId())) {
@@ -636,8 +654,7 @@ public final class ResponseLandingService {
                     ? CandidateResults.<CandidateRecord>failed(Code.PERSISTENCE_ERROR,
                     "候选记录缺失")
                     : CandidateResults.ok(candidate);
-        }).exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                "候选读取失败"));
+        }).exceptionally(TaskResults::storageFailure);
     }
 
     private static <T> CompletionStage<Result<T>> completed(Result<T> result) {

@@ -23,12 +23,26 @@ public record ProviderResult(
         Integer reportedImageCount,
         BigDecimal costAmount,
         String currency,
-        String usageSource) {
+        String usageSource,
+        List<RemoteImage> remoteImages) {
+
+    /** Compatibility constructor for providers that return bytes directly. */
+    public ProviderResult(SendIntentRecord.SendEvidence sendEvidence,
+                          AttemptRecord.RemoteOutcome remoteOutcome, List<RawImage> images,
+                          String providerRequestId, String externalJobId, Integer httpStatus,
+                          String errorCode, String message, Integer inputTokens,
+                          Integer outputTokens, Integer totalTokens, Integer reportedImageCount,
+                          BigDecimal costAmount, String currency, String usageSource) {
+        this(sendEvidence, remoteOutcome, images, providerRequestId, externalJobId, httpStatus,
+                errorCode, message, inputTokens, outputTokens, totalTokens, reportedImageCount,
+                costAmount, currency, usageSource, List.of());
+    }
 
     public ProviderResult {
         Objects.requireNonNull(sendEvidence, "sendEvidence");
         Objects.requireNonNull(remoteOutcome, "remoteOutcome");
         images = List.copyOf(images);
+        remoteImages = List.copyOf(remoteImages);
         Objects.requireNonNull(usageSource, "usageSource");
         if (remoteOutcome == AttemptRecord.RemoteOutcome.NOT_SENT) {
             throw new IllegalArgumentException("provider result cannot be NOT_SENT");
