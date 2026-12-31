@@ -143,6 +143,49 @@ public final class PageEditService {
                 pageEdit(form));
     }
 
+    /** Only the editor and failed save that requested this order may accept it. */
+    public static final class OrderReview {
+        private final PageSubmission conflict;
+        private final Order order;
+
+        private OrderReview(PageSubmission conflict, Order order) {
+            this.conflict = conflict;
+            this.order = order;
+        }
+
+        public Order order() {
+            return order;
+        }
+    }
+
+    public CompletionStage<Result<OrderReview>> reviewOrder(PageEditing current) {
+        var conflict = current.drafts().orderConflict(current);
+        if (conflict == null) return completedFuture(failed(Code.STATE_CONFLICT, "当前页稿无需核对页序"));
+        var query = new Query(current.session(), UUID.randomUUID());
+        return safe(() -> structures.order(query, OrderKind.PAGES), "页序读取失败").thenApply(result -> {
+            if (result.status() != Status.OK) return copyFailure(result);
+            var order = result.value();
+            if (current.drafts().orderConflict(current) != conflict || order.kind() != OrderKind.PAGES
+                    || order.revision() <= current.orderRevision()) {
+                return failed(Code.STALE_QUERY, "页稿已切换或页序未更新，请重新核对");
+            }
+            return ok(new OrderReview(conflict, order));
+        });
+    }
+
+    /** Called only on explicit confirmation, with the latest user input. Never submits a page. */
+    public CompletionStage<Result<PageEditing>> confirmOrder(PageEditing current, OrderReview review) {
+        var coordinator = current.drafts();
+        var mark = coordinator.beginOrderUpdate(current, review.conflict);
+        if (mark == null) return completedFuture(failed(Code.STATE_CONFLICT, "页序核对与当前页稿不符"));
+        var updated = current.withOrderRevision(review.order.revision());
+        return safe(() -> coordinator.store(current.session(), mark, pageEdit(updated)), "页序暂存失败")
+                .thenApply(stored -> {
+                    coordinator.endOrderUpdate(stored.status() == Status.OK);
+                    return stored.status() == Status.OK ? ok(updated) : copyFailure(stored);
+                });
+    }
+
     public CompletionStage<Result<PageSaveOutcome>> save(PageEditing form, OperationId id, UUID step) {
         if (form.readOnly()) return completedFuture(failed(Code.FORBIDDEN, "指定版本只读"));
         return save(freeze(form, id, step));
@@ -184,7 +227,11 @@ public final class PageEditService {
         var coordinator = attempt.form().drafts();
         if (result == null || result.status() == Status.UNKNOWN) return unknown("保存结果未确认，请核对原操作");
         if (result.status() != Status.OK) {
-            coordinator.finish(attempt);
+            if (attempt.edit().base() == null && result.problem().code() == Code.STRUCTURE_CONFLICT) {
+                coordinator.orderChanged(attempt);
+            } else {
+                coordinator.finish(attempt);
+            }
             return copyFailure(result);
         }
         var receipt = result.value();

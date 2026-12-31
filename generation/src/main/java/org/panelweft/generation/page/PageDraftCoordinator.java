@@ -8,6 +8,7 @@ import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
 import org.panelweft.api.Edit;
+import org.panelweft.api.Kind;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
@@ -32,9 +33,13 @@ public final class PageDraftCoordinator {
     private boolean discarded;
     private PageSubmission pending;
     private PageSubmission lastBound;
+    private PageSubmission orderConflict;
+    private DraftMark updatingOrder;
 
     synchronized boolean reserve(PageSubmission attempt) {
-        if (pending != null || discarded || readOnly || !accepts(attempt.write().session(), attempt.edit())
+        if (pending != null || orderConflict != null || discarded || readOnly
+                || !draftId.equals(attempt.write().submitted().draft())
+                || !accepts(attempt.write().session(), attempt.edit())
                 || lastBound != null && attempt.write().submitted().sequence() <= formalSequence) return false;
         pending = attempt;
         return true;
@@ -53,6 +58,32 @@ public final class PageDraftCoordinator {
 
     synchronized void finish(PageSubmission attempt) {
         if (pending == attempt) pending = null;
+    }
+
+    synchronized void orderChanged(PageSubmission attempt) {
+        if (pending == attempt) {
+            orderConflict = attempt;
+            pending = null;
+        }
+    }
+
+    synchronized PageSubmission orderConflict(PageEditing form) {
+        return orderConflict != null && !discarded && form.drafts() == this && form.base() == null
+                && orderConflict.write().session().equals(form.session())
+                && orderConflict.edit().orderRevision().equals(form.orderRevision()) ? orderConflict : null;
+    }
+
+    synchronized DraftMark beginOrderUpdate(PageEditing form, PageSubmission conflict) {
+        if (updatingOrder != null || orderConflict(form) != conflict) return null;
+        updatingOrder = beginEdit();
+        return updatingOrder;
+    }
+
+    synchronized void endOrderUpdate(boolean stored) {
+        if (stored) orderConflict = null;
+        // An uncertain put may have reached Core. Never reuse its sequence for the old basis.
+        else if (localSequence == updatingOrder.sequence()) beginEdit();
+        updatingOrder = null;
     }
 
     public PageDraftCoordinator(DraftService drafts, DraftId draftId) {
@@ -155,10 +186,12 @@ public final class PageDraftCoordinator {
         if (!accepts(session, edit)) return wrongOwner();
         long expectedSequence = expected.sequence();
         synchronized (this) {
-            if (readOnly || discarded) {
+            // A simultaneous autosave could obtain an equal mark from submitMark(), but would
+            // serialize the old order. Only the reserved mark itself may write during this put.
+            if (readOnly || discarded || updatingOrder != null && updatingOrder != expected) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
-                                "只读或已放弃的草稿不能暂存"));
+                                "当前草稿不能暂存"));
             }
             if (!draftId.equals(expected.draft()) || expectedSequence > localSequence) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
@@ -186,7 +219,8 @@ public final class PageDraftCoordinator {
                 if (result.status() == Status.OK) {
                     DraftHead head = result.value();
                     if (head == null || !draftId.equals(head.id())
-                            || head.sequence() != expectedSequence) {
+                            || head.sequence() != expectedSequence
+                            || expected == updatingOrder && (head.kind() != Kind.PAGE || head.base() != null)) {
                         return PageResults.<DraftHead>failed(
                                 org.panelweft.api.Code.STATE_CONFLICT,
                                 "草稿回执与本次序列不匹配");
@@ -210,7 +244,7 @@ public final class PageDraftCoordinator {
                 PageResults.failed(org.panelweft.api.Code.FORBIDDEN, "只读版本不能放弃草稿"));
         long through;
         synchronized (this) {
-            if (pending != null) return java.util.concurrent.CompletableFuture.completedFuture(
+            if (pending != null || updatingOrder != null) return java.util.concurrent.CompletableFuture.completedFuture(
                     PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT, "请先核对原保存"));
             if (discarded) {
                 return java.util.concurrent.CompletableFuture.completedFuture(

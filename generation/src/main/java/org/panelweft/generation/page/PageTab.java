@@ -105,6 +105,7 @@ public final class PageTab implements WorkspaceTab {
     private final Button draftButton = new Button("暂存草稿");
     private final Button saveButton = new Button("保存页稿");
     private final Button reconcileButton = new Button("核对原保存");
+    private final Button reviewOrderButton = new Button("重新核对页序");
     private final Button undoButton = new Button("撤销");
     private final Button redoButton = new Button("重做");
     private final List<Button> slotButtons = new ArrayList<>();
@@ -146,6 +147,7 @@ public final class PageTab implements WorkspaceTab {
         version.setId("page-version");
         draftButton.setId("page-draft");
         saveButton.setId("page-save");
+        reviewOrderButton.setId("page-review-order");
         undoButton.setId("page-undo");
         redoButton.setId("page-redo");
         nameField.setPromptText("页面名称");
@@ -167,11 +169,13 @@ public final class PageTab implements WorkspaceTab {
         draftButton.setOnAction(event -> storeDraft());
         saveButton.setOnAction(event -> execute(TabAction.SAVE));
         reconcileButton.setOnAction(event -> reconcilePending());
+        reviewOrderButton.setOnAction(event -> reviewOrder());
         undoButton.setOnAction(event -> execute(TabAction.UNDO));
         redoButton.setOnAction(event -> execute(TabAction.REDO));
         saveButton.getStyleClass().add("primary");
         var bar = Ui.row(6, new Label("页名"), nameField, layoutBox);
-        actions.getChildren().addAll(undoButton, redoButton, draftButton, saveButton, reconcileButton);
+        actions.getChildren().addAll(undoButton, redoButton, draftButton, saveButton, reconcileButton,
+                reviewOrderButton);
         if (tools != null) {
             replace.setId("page-swap");
             order.setId("page-order");
@@ -469,7 +473,11 @@ public final class PageTab implements WorkspaceTab {
         redoButton.setDisable(!commands || !history.canRedo());
         slotButtons.forEach(button -> button.setDisable(!ready));
         draftButton.setDisable(!commands || !dirty());
-        saveButton.setDisable(!commands || !dirty());
+        boolean orderChanged = needsOrderReview();
+        saveButton.setDisable(!commands || !dirty() || orderChanged);
+        reviewOrderButton.setVisible(orderChanged);
+        reviewOrderButton.setManaged(orderChanged);
+        reviewOrderButton.setDisable(!commands);
         reconcileButton.setVisible(pending != null);
         reconcileButton.setManaged(pending != null);
         reconcileButton.setDisable(!ready || saving || savingDraft);
@@ -732,6 +740,60 @@ public final class PageTab implements WorkspaceTab {
         }));
     }
 
+    private boolean needsOrderReview() {
+        return editing != null && editing.drafts().orderConflict(editing) != null;
+    }
+
+    private boolean sameNewPage(long generation, PageEditing before) {
+        return generation == loadGeneration && editable() && editing.base() == null
+                && editing.drafts() == before.drafts() && before.drafts().draftId().equals(location.draft())
+                && before.session().equals(editing.session()) && before.session().equals(location.session());
+    }
+
+    private void reviewOrder() {
+        if (!editable() || saving || savingDraft || pending != null || !needsOrderReview()) return;
+        long generation = loadGeneration;
+        PageEditing before = editing;
+        boolean unstaged = before.drafts().localSequence() > before.drafts().savedSequence();
+        // Allow input throughout the review, but serialize all draft writes.
+        stopAutosave();
+        savingDraft = true;
+        updateControls();
+        status.setText("正在读取正式页序…");
+        service.reviewOrder(before).thenComposeAsync(reply -> {
+            if (reply.status() != Status.OK) return completed(PageResults.<PageEditing>copyFailure(reply));
+            if (!sameNewPage(generation, before)) {
+                return completed(PageResults.<PageEditing>failed(Code.STATE_CONFLICT, "页稿已切换"));
+            }
+            var review = reply.value();
+            int count = review.order().members().size();
+            String prompt = "正式页序已发生变化。当前正式页面共 " + count + " 页，保存时新页将追加到第 "
+                    + (count + 1) + " 页。是否按此页序暂存当前页稿？确认后仍需手动保存。";
+            return PageBatches.safe(() -> workbench.confirm("重新核对页序", prompt), "无法确认页序")
+                    .thenComposeAsync(answer -> {
+                        if (answer.status() != Status.OK) return completed(PageResults.<PageEditing>copyFailure(answer));
+                        if (!answer.value() || !sameNewPage(generation, before)) {
+                            return completed(PageResults.<PageEditing>failed(Code.CANCELLED, "已取消核对，已保留当前修改"));
+                        }
+                        status.setText("正在按新页序暂存页稿…");
+                        return service.confirmOrder(editing, review);
+                    }, Platform::runLater);
+        }, Platform::runLater).whenCompleteAsync((reply, failure) -> {
+            if (!sameNewPage(generation, before)) return;
+            savingDraft = false;
+            if (failure != null || reply == null || reply.status() != Status.OK) {
+                status.setText("页序尚未更新。" + problemText(reply, failure));
+                if (unstaged || before != editing) scheduleAutosave();
+            } else {
+                // Input while put was pending already has a newer sequence. Keep its content.
+                editing = editing.withOrderRevision(reply.value().orderRevision());
+                status.setText("页序已核对。请点击“保存页稿”正式保存。");
+                autoStore();
+            }
+            updateControls();
+        }, Platform::runLater);
+    }
+
     @Override
     public CompletionStage<Result<Unit>> execute(TabAction action) {
         if (!editable()) return completed(PageResults.failed(Code.FORBIDDEN, "当前页稿不可编辑"));
@@ -752,6 +814,9 @@ public final class PageTab implements WorkspaceTab {
         if (pending != null) {
             return completed(PageResults.failed(Code.STATE_CONFLICT,
                     "上次保存结果尚未确认，请先核对原操作号"));
+        }
+        if (needsOrderReview()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "正式页序已变化，请先重新核对页序"));
         }
         if (!dirty()) {
             return completed(PageResults.ok(Unit.DONE));
@@ -825,7 +890,8 @@ public final class PageTab implements WorkspaceTab {
             if (reply.status() != Status.OK) {
                 pending = null;
                 saving = false;
-                status.setText("未保存。" + problemText(reply, null));
+                status.setText(needsOrderReview() ? "正式页序已变化，页稿尚未保存。可继续编辑，保存前请重新核对页序。"
+                        : "未保存。" + problemText(reply, null));
                 if (editing.drafts().localSequence() > editing.drafts().savedSequence()) scheduleAutosave();
                 updateControls();
                 answer.complete(PageResults.copyFailure(reply));
@@ -996,7 +1062,7 @@ public final class PageTab implements WorkspaceTab {
     public Set<TabAction> enabled() {
         if (!editable() || saving || savingDraft || pending != null) return Set.of();
         var actions = EnumSet.noneOf(TabAction.class);
-        if (dirty()) actions.add(TabAction.SAVE);
+        if (dirty() && !needsOrderReview()) actions.add(TabAction.SAVE);
         if (history.canUndo()) actions.add(TabAction.UNDO);
         if (history.canRedo()) actions.add(TabAction.REDO);
         return actions;

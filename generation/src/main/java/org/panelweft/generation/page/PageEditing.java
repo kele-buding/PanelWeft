@@ -73,6 +73,11 @@ public record PageEditing(Session session, Ref base, Long orderRevision, Long li
                 nextLayout, drafts, original, sourceNote, changeNote);
     }
 
+    PageEditing withOrderRevision(long revision) {
+        return new PageEditing(session, base, revision, linkRevision, reductionChoice,
+                name, layout, drafts, original, sourceNote, changeNote);
+    }
+
     PageEditing withContentFrom(PageEditing latest) {
         if (!session.equals(latest.session()) || drafts != latest.drafts()) {
             throw new IllegalArgumentException("编辑内容不属于当前页稿");
