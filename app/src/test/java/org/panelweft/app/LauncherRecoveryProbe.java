@@ -2,7 +2,6 @@ package org.panelweft.app;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Optional;
 import javafx.application.Platform;
 import javafx.scene.control.Label;
@@ -56,7 +55,7 @@ public final class LauncherRecoveryProbe {
         until(() -> !shown());
         System.out.println("W06 failed catalog read offered retry and empty inbox stayed hidden");
 
-        try (var writer = new ProjectRuntime(home, List.of())) {
+        try (var writer = ProjectRuntime.production(home)) {
             var first = create(writer, "长安夜雨");
             change(windows.desktop()::welcome);
             until(() -> shown() && message().contains(first.name()));

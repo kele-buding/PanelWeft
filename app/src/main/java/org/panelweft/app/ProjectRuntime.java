@@ -16,6 +16,7 @@ import java.util.function.Supplier;
 import javafx.application.Platform;
 import org.panelweft.api.*;
 import org.panelweft.core.AssetOperations;
+import org.panelweft.core.CandidateTransactions;
 import org.panelweft.core.PlanOperations;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.spi.CandidateParticipant;
@@ -60,7 +61,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private Runnable refresh;
 
     ProjectRuntime() {
-        this(userDirectory(), List.of());
+        this(userDirectory(), new ProjectGeneration());
     }
 
     ProjectRuntime(Path home, List<Migration> generation) {
@@ -75,8 +76,16 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         this(home, generation, participant, port, null);
     }
 
+    static ProjectRuntime production(Path home) {
+        return assemble(home, new ProjectGeneration());
+    }
+
     static ProjectRuntime assemble(Path home, GenerationModule module) {
-        return new ProjectRuntime(home, List.copyOf(module.migrations()),
+        return new ProjectRuntime(home, module);
+    }
+
+    private ProjectRuntime(Path home, GenerationModule module) {
+        this(home, List.copyOf(module.migrations()),
                 Objects.requireNonNull(module.participant()), null, module);
     }
 
@@ -101,7 +110,8 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         try {
             generationPort = module == null ? port : Objects.requireNonNull(module.connect(
                     new GenerationModule.Services(GenerationModule.transactions(storage), assets, assets, resources,
-                            candidates, plans, outputs, outputs.credentials(), events)));
+                            candidates, plans, outputs, outputs.credentials(), events, () -> active,
+                            (write, item) -> CandidateTransactions.matchesRetain(writes, write, item))));
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;
@@ -151,6 +161,10 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     PlanOperations plans() { return plans; }
     CandidateService candidates() { return candidates; }
     Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
+    Optional<ProjectGeneration> localGeneration() {
+        return generation().filter(ProjectGeneration.class::isInstance).map(ProjectGeneration.class::cast);
+    }
+
     void confirmDetach(Supplier<CompletionStage<Result<Boolean>>> confirm) { confirmDetach = confirm; }
     PlatformService platform() { return outputs; }
     CompletionStage<Result<Path>> authorizeOutput(Session session, Path directory) {
@@ -395,13 +409,27 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             changing.set(false);
             return completedFuture(fail(Code.SESSION_INVALID));
         }
+        var local = localGeneration().orElse(null);
+        if (local != null && !local.pauseIfIdle()) {
+            changing.set(false);
+            return completedFuture(fail(Code.RESOURCE_BUSY));
+        }
         return whileIdle(() -> {
             storage.refresh(expected.project().value(), expected.id().value()).toCompletableFuture().join();
             var suspects = new ArrayList<Ref>();
             verifyAndRecover(expected, active.project().directory(), suspects);
             scan = resources.scan(expected, suspects);
-            return ok(Unit.DONE);
-        }).whenComplete((result, error) -> changing.set(false));
+            if (local == null) return ok(ProjectGeneration.Recovery.NONE);
+            return storage.write(expected.project().value(), expected.id().value(),
+                    () -> local.planRecovery(expected, writes), plan -> plan.status() == Status.OK)
+                    .toCompletableFuture().join();
+        }).thenCompose(plan -> plan.status() == Status.OK ? plan.value().run()
+                : completedFuture(new Result<Unit>(plan.status(), null, plan.problem())))
+                .exceptionally(error -> fail(Code.PENDING))
+                .whenComplete((result, error) -> {
+                    if (local != null) local.unpause();
+                    changing.set(false);
+                }).toCompletableFuture().minimalCompletionStage();
     }
 
     private <T> CompletionStage<Result<T>> whileIdle(Supplier<Result<T>> task) {
@@ -420,7 +448,8 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         if (previous == null || generationPort == null) return completedFuture(ok(Unit.DONE));
         generationReady = false;
         return generationPort.quiesce(previous, false).thenCompose(reply -> {
-            if (reply.status() != Status.FAILED || reply.problem().code() != Code.STATE_CONFLICT
+            if (generationPort instanceof ProjectGeneration || reply.status() != Status.FAILED
+                    || reply.problem().code() != Code.STATE_CONFLICT
                     || confirmDetach == null) return completedFuture(reply);
             // Consent only allows a remote unknown to remain open. B still has to prove local quiescence.
             return completedFuture(previous).thenComposeAsync(s -> confirmDetach.get(), Platform::runLater)

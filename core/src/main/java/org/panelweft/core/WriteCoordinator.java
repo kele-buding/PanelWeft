@@ -44,6 +44,10 @@ public final class WriteCoordinator {
         return true;
     }
 
+    synchronized boolean pausedFor(Session session) {
+        return paused && submitting == 0 && current(session);
+    }
+
     public synchronized void resume() {
         paused = false;
     }

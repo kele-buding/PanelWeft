@@ -202,6 +202,8 @@ public final class GenerationSchema {
                 ) STRICT""",
                 "CREATE INDEX gen_candidate_task_attempt ON gen_candidate(task_id,attempt_no)",
                 "CREATE INDEX gen_candidate_resource ON gen_candidate(resource_id)",
-                "CREATE INDEX gen_candidate_state ON gen_candidate(state)")));
+                "CREATE INDEX gen_candidate_state ON gen_candidate(state)")),
+                new Migration("generation", 2, List.of(
+                        "ALTER TABLE gen_candidate ADD COLUMN preparation_session TEXT")));
     }
 }

@@ -46,7 +46,7 @@ public final class LifecycleProbe {
     }
 
     void start() throws Exception {
-        catalog = new ProjectRuntime(home, List.of());
+        catalog = ProjectRuntime.production(home);
         var settings = LocalState.read(home.resolve("desktop.properties"));
         change(() -> {
             Thread.currentThread().setUncaughtExceptionHandler((thread, error) -> {
@@ -259,7 +259,7 @@ public final class LifecycleProbe {
         check(close(desktop, empty), "close first");
         check(fx(() -> !launcher.isShowing() && desktop.windows().size() == 1 && stage.isShowing()
                 && empty.host().tabs().getTabs().isEmpty() && sample.runtime().session().isPresent()), "close isolation");
-        try (var external = new ProjectRuntime(home, List.of())) {
+        try (var external = ProjectRuntime.production(home)) {
             var lock = ok(external.open(null, empty.id(), empty.context().project().directory()));
             var blocked = waitFor(fx(() -> desktop.open(empty.id(), empty.context().project().directory())));
             check(blocked.problem().code() == Code.RESOURCE_BUSY, "external lock");

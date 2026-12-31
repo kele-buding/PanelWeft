@@ -173,6 +173,25 @@ final class PendingPanel extends ScrollPane {
             }
             var result = outcome.get();
             if (claimedByEditor(operation, detail)) return;
+            if (key.action() == Action.RETAIN) {
+                var generation = runtime.localGeneration();
+                if (generation.isEmpty() || scope.isEmpty()) {
+                    detail.setText("候选服务未就绪，请重新核对。");
+                    return;
+                }
+                generation.get().applyRetain(scope.get(), operation, result).thenAcceptAsync(applied -> {
+                    if (!valid(scope, ticket)) return;
+                    if (!applied) {
+                        detail.setText("候选登记或准备占用尚未核实，请重新核对。");
+                        return;
+                    }
+                    display(result, scope, ticket, detail, button);
+                    if (result.status() == Status.FAILED) {
+                        detail.setText("候选未登记，已保留原图和调用记录，可继续生成");
+                    }
+                }, Platform::runLater);
+                return;
+            }
             var mark = operation.submitted();
             if (mark == null || scope.isEmpty()
                     || key.action() != Action.SAVE_ASSET && key.action() != Action.SAVE_NOVEL) {
@@ -267,6 +286,9 @@ final class PendingPanel extends ScrollPane {
 
     private static String description(Result<Receipt> result) {
         if (result.status() != Status.OK) return Feedback.describe(result.problem().code());
+        if (result.value().key().action() == Action.RETAIN) {
+            return "候选已登记 · " + result.value().objects().getFirst();
+        }
         if (result.value().key().action() == Action.CREATE_PROJECT) {
             return "已创建项目 · " + result.value().key().project().value();
         }

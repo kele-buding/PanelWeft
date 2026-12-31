@@ -1,0 +1,92 @@
+PanelWeft PR #20 · B20-05 / 06 / 07 · 2026-12-30
+
+99c324d · isolated baseline, SQLite and offline mock provider
+PROBE B20-05 reopen=false state=RETAIN_PENDING task=RUNNING attempt=DELIVERING/SUCCEEDED busy=true rawOp=true checked=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY held=1 released=0 linked=0 retain=0 calls=1
+PROBE B20-05 reopen=true state=RETAIN_PENDING task=RUNNING attempt=DELIVERING/SUCCEEDED busy=true rawOp=true checked=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY held=0 released=1 linked=0 retain=0 calls=1
+PROBE B20-06 reopen=false state=PREPARING task=RUNNING attempt=DELIVERING/SUCCEEDED busy=true rawOp=false checked=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY held=1 released=0 linked=0 retain=0 calls=1
+PROBE B20-06 reopen=true state=PREPARING task=RUNNING attempt=DELIVERING/SUCCEEDED busy=true rawOp=false checked=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY held=0 released=1 linked=0 retain=0 calls=1
+CRASH before-prepare afterRestart=PREPARING busy=true key=false heldOnExit=0 releasedOnOpen=0 resource=0 call=1 retain=0 check=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY
+CRASH prepared afterRestart=PREPARING busy=true key=false heldOnExit=1 releasedOnOpen=1 resource=1 call=1 retain=0 check=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY
+CRASH before-retain afterRestart=RETAIN_PENDING busy=true key=true heldOnExit=1 releasedOnOpen=1 resource=1 call=1 retain=0 check=UNKNOWN retry=UNKNOWN next=RESOURCE_BUSY
+
+8fea682 · macOS arm64 · Microsoft JDK 21.0.12.1 · Maven Wrapper 3.9.11
+
+generation  ./mvnw -B -ntp -pl generation -am test
+BUILD SUCCESS  Tests run: 136, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Total time:  8.922 s
+
+app  ./mvnw -B -ntp -pl app -am test
+BUILD SUCCESS  Tests run: 653, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Total time:  31.490 s
+
+focused-1  ./mvnw -B -ntp -pl app -am test -Dtest=CandidateIntegrationTest,GenerationRestartTest,GenerationMigrationTest,ResponseLandingTest -Dsurefire.failIfNoSpecifiedTests=false
+BUILD SUCCESS  Tests run: 60, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Total time:  5.614 s
+
+focused-2  ./mvnw -B -ntp -pl app -am test -Dtest=CandidateIntegrationTest,GenerationRestartTest,GenerationMigrationTest,ResponseLandingTest -Dsurefire.failIfNoSpecifiedTests=false
+BUILD SUCCESS  Tests run: 60, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Total time:  5.605 s
+
+focused-3  ./mvnw -B -ntp -pl app -am test -Dtest=CandidateIntegrationTest,GenerationRestartTest,GenerationMigrationTest,ResponseLandingTest -Dsurefire.failIfNoSpecifiedTests=false
+BUILD SUCCESS  Tests run: 60, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Total time:  5.589 s
+
+verify  ./mvnw -B -ntp clean verify
+BUILD SUCCESS  Tests run: 653, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.749 s -- in org.panelweft.core.ResourceOperationsTest
+[INFO] Tests run: 16, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.331 s -- in org.panelweft.generation.candidate.CandidateWorkflowTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.330 s -- in org.panelweft.generation.candidate.ResponseLandingTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.055 s -- in org.panelweft.generation.GenerationPersistenceTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.053 s -- in org.panelweft.app.CandidateCoordinatorTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.480 s -- in org.panelweft.app.GenerationRestartTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.152 s -- in org.panelweft.app.GenerationMigrationTest
+[INFO] Tests run: 33, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.954 s -- in org.panelweft.app.CandidateIntegrationTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.024 s -- in org.panelweft.verification.FrozenContractTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.008 s -- in org.panelweft.verification.ModuleBoundaryTest
+[INFO] Total time:  32.765 s
+
+jdeps core-api > java.base
+app/target/lib contains no JUnit, Surefire or test-support
+
+java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar app/target/panelweft.jar --smoke
+PanelWeft smoke passed (launcher, overview, asset library, routing, SQLite and disposal)
+
+PR #20 8fea682 · JavaFX recovery checks
+PanelWeft PR #20 | B20-05 & B20-06 | macOS arm64, JDK 21.0.12.1, JavaFX 21.0.13
+Temporary probes called real services in isolated JavaFX projects. Each process had isolated HOME, TMPDIR, user.home and java.io.tmpdir. No real model or credentials.
+Each recovery project had one original request. The probe expressly submitted a second independent task only after recovery, acknowledgement, close and reopen.
+SHA-256
+2c4dc0c05394bb6d64428637e04e635041614a0b9d3b46fb7475663051259f5f  panelweft.jar
+efb04e961635447d1b2a2b9708401dcf70dd2ac9a7eaa05223fd6be4893bb055  lib/generation-0.1.0-SNAPSHOT.jar
+24baf359e317da8c57b21fcb975f0a86e7f1d306502162fee85e576fb0aa5b69  lib/core-0.1.0-SNAPSHOT.jar
+1f8c7078bf6f0f8af9d464971572ba82300744796dfebdb196f611f6bc28cda9  lib/persistence-0.1.0-SNAPSHOT.jar
+
+=== smoke exit 0 ===
+PanelWeft smoke passed (launcher, overview, asset library, routing, SQLite and disposal)
+=== B20RecoveryProbe exit 0 ===
+ACCEPT injected UNKNOWN: RETAIN_PENDING/RUNNING/DELIVERING/READY operation=994c394d-d4c3-4e82-aed8-044f14444fe5, operations=0, holds=0, held=1, released=0, consumed=0
+Workbench pending-check ×2 → 暂时无法核实，请保留输入并稍后核对，准备结果未送达时请重开项目再核对
+ACCEPT after recovery: AVAILABLE/SUCCEEDED/CLOSED/READY operation=994c394d-d4c3-4e82-aed8-044f14444fe5, operations=1, holds=1, held=0, released=0, consumed=1
+Confirmed visible label: 候选已登记 · e6277d15-7bf6-43f9-8075-35474b3b9bb5
+PASS accept-current; recovery, repeat, delivery, close, reopen, subsequent confirmed generation
+ACCEPT injected UNKNOWN: RETAIN_PENDING/RUNNING/DELIVERING/READY operation=9d48f496-adb2-492a-ad6b-f41d6f79d0c5, operations=0, holds=0, held=1, released=0, consumed=0
+ACCEPT after reopen before explicit check: RETAIN_PENDING/RUNNING/DELIVERING/READY operation=9d48f496-adb2-492a-ad6b-f41d6f79d0c5, operations=0, holds=0, held=0, released=1, consumed=0
+ACCEPT after recovery: RETAIN_FAILED/FAILED/CLOSED/UNRECOVERABLE operation=9d48f496-adb2-492a-ad6b-f41d6f79d0c5, operations=1, holds=0, held=0, released=1, consumed=0
+Confirmed visible label: 候选未登记，已保留原图和调用记录，可继续生成
+PASS accept-reopen; recovery, repeat, delivery, close, reopen, subsequent confirmed generation
+PREPARE injected UNKNOWN: PREPARING/RUNNING/DELIVERING/RETRIEVING operation=null, operations=0, holds=0, held=1, released=0, consumed=0
+PREPARE after recovery: AVAILABLE/SUCCEEDED/CLOSED/READY operation=da868d11-4542-4bfa-bb6b-728da199bc52, operations=1, holds=1, held=0, released=0, consumed=1
+Confirmed visible label: 候选已登记 · 3ce8560c-7dff-4110-9554-1699b83eed17
+PASS prepare-current; recovery, repeat, delivery, close, reopen, subsequent confirmed generation
+PREPARE injected UNKNOWN: PREPARING/RUNNING/DELIVERING/RETRIEVING operation=null, operations=0, holds=0, held=1, released=0, consumed=0
+PREPARE after reopen before explicit check: PREPARING/RUNNING/DELIVERING/RETRIEVING operation=null, operations=0, holds=0, held=0, released=1, consumed=0
+PREPARE after recovery: AVAILABLE/SUCCEEDED/CLOSED/READY operation=5c7e7f4d-e069-4ef4-9180-d0df427376ff, operations=1, holds=1, held=0, released=1, consumed=1
+Confirmed visible label: 候选已登记 · 6f033d3e-33eb-4b37-84a4-062a5c95e54b
+PASS prepare-reopen; recovery, repeat, delivery, close, reopen, subsequent confirmed generation
+=== RetainDeliveryProbe exit 0 ===
+V1 candidate → V2, visible candidate ID, deterministic acknowledgement failure and explicit retry, stable receipt on reopen passed
+=== Final SQLite checks after second task ===
+accept-current: 2 tasks, 2 successful mock calls, no open attempt or HELD preparation. One physical resource shared by identical response bytes. Both SHA-256 values matched the Core file. No foreign-key or integrity errors.
+accept-reopen: 2 tasks, 2 successful mock calls, no open attempt or HELD preparation. One physical resource shared by identical response bytes. Both SHA-256 values matched the Core file. No foreign-key or integrity errors.
+prepare-current: 2 tasks, 2 successful mock calls, no open attempt or HELD preparation. One physical resource shared by identical response bytes. Both SHA-256 values matched the Core file. No foreign-key or integrity errors.
+prepare-reopen: 2 tasks, 2 successful mock calls, no open attempt or HELD preparation. One physical resource shared by identical response bytes. Both SHA-256 values matched the Core file. No foreign-key or integrity errors.
