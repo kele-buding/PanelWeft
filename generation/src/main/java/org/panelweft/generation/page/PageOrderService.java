@@ -58,7 +58,7 @@ public final class PageOrderService {
             }
             Order order = result.value();
             PageDraftCoordinator coordinator = new PageDraftCoordinator(drafts,
-                    new DraftId(UUID.randomUUID()));
+                    new DraftId(UUID.randomUUID()), session, PageOrder.class, false);
             return PageResults.ok(new PageOrderEditing(session, order.revision(), order.members(),
                     order.members(), coordinator, -1, -1));
         });
@@ -81,7 +81,7 @@ public final class PageOrderService {
                 }
                 // Never transplant an older arrangement onto a newer revision. reload and explicit
                 // confirmation are separate operations, including after a project restart.
-                var coordinator = new PageDraftCoordinator(drafts, draft.head());
+                var coordinator = new PageDraftCoordinator(drafts, draft.head(), session, PageOrder.class);
                 return PageResults.ok(new PageOrderEditing(session, restored.revision(),
                         baseline.revision() == restored.revision() ? baseline.members() : restored.members(),
                         restored.members(), coordinator, restored.revision(), draft.head().sequence()));

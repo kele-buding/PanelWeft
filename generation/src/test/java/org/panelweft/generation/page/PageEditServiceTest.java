@@ -611,6 +611,22 @@ class PageEditServiceTest {
         assertNull(restored.drafts().lastAttempt());
     }
 
+    @Test
+    void openedPageDraftCannotBeStagedAsOrderOrUnderAnotherSession() {
+        var drafts = new DraftStub();
+        var service = service(new QueryStub(), new StructureStub(new Order(OrderKind.PAGES, 5, List.of())),
+                new CommandStub(), drafts);
+        var page = await(service.open(newLocation())).value().withName("新稿");
+        var another = new Session(SESSION.project(), new SessionId(UUID.randomUUID()));
+        var mark = page.drafts().beginEdit();
+        assertEquals(Status.FAILED, await(page.drafts().store(another, mark, service.pageEdit(page))).status());
+        assertEquals(Status.FAILED, await(page.drafts().store(SESSION, mark,
+                new org.panelweft.api.PageOrder(5, List.of()))).status());
+        assertTrue(drafts.marks.isEmpty());
+        assertEquals(1, page.drafts().localSequence());
+        assertEquals(Status.OK, await(page.drafts().store(SESSION, mark, service.pageEdit(page))).status());
+    }
+
     private PageEditService service(QueryStub queries, StructureStub structures,
                                     CommandStub commands, DraftStub drafts) {
         return new PageEditService(queries.proxy, structures.proxy, commands.proxy, drafts.proxy);

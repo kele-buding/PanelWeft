@@ -23,6 +23,8 @@ public final class PageDraftCoordinator {
     private final DraftService drafts;
     private final DraftId draftId;
     private final boolean readOnly;
+    private final Session owner;
+    private final Class<? extends Edit> type;
     private long localSequence;
     private long savedSequence;
     private long formalSequence;
@@ -32,7 +34,8 @@ public final class PageDraftCoordinator {
     private PageSubmission lastBound;
 
     synchronized boolean reserve(PageSubmission attempt) {
-        if (pending != null || discarded || readOnly) return false;
+        if (pending != null || discarded || readOnly || !accepts(attempt.write().session(), attempt.edit())
+                || lastBound != null && attempt.write().submitted().sequence() <= formalSequence) return false;
         pending = attempt;
         return true;
     }
@@ -53,21 +56,37 @@ public final class PageDraftCoordinator {
     }
 
     public PageDraftCoordinator(DraftService drafts, DraftId draftId) {
-        this(drafts, draftId, false);
+        this(drafts, draftId, null, Edit.class, false);
     }
 
-    PageDraftCoordinator(DraftService drafts, DraftId draftId, boolean readOnly) {
+    PageDraftCoordinator(DraftService drafts, DraftId draftId, Session owner,
+                         Class<? extends Edit> type, boolean readOnly) {
+        this.owner = owner;
+        this.type = Objects.requireNonNull(type);
         this.readOnly = readOnly;
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.draftId = Objects.requireNonNull(draftId, "draftId");
     }
 
     public PageDraftCoordinator(DraftService drafts, DraftHead restored) {
-        this(drafts, restored.id());
+        this(drafts, restored, null, Edit.class);
+    }
+
+    PageDraftCoordinator(DraftService drafts, DraftHead restored, Session owner, Class<? extends Edit> type) {
+        this(drafts, restored.id(), owner, type, false);
         this.localSequence = restored.sequence();
         this.savedSequence = restored.sequence();
         this.latestHead = restored;
         if (restored.sequence() == 0) formalSequence = -1;
+    }
+
+    private boolean accepts(Session session, Edit edit) {
+        return (owner == null || owner.equals(session)) && type.isInstance(edit);
+    }
+
+    private static CompletionStage<Result<DraftHead>> wrongOwner() {
+        return java.util.concurrent.CompletableFuture.completedFuture(
+                PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT, "草稿会话或编辑类型不符"));
     }
 
     public boolean readOnly() {
@@ -118,6 +137,7 @@ public final class PageDraftCoordinator {
     public CompletionStage<Result<DraftHead>> store(Session session, Edit edit) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(edit, "edit");
+        if (!accepts(session, edit)) return wrongOwner();
         try {
             return store(session, beginEdit(), edit);
         } catch (IllegalStateException closed) {
@@ -132,6 +152,7 @@ public final class PageDraftCoordinator {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(edit, "edit");
+        if (!accepts(session, edit)) return wrongOwner();
         long expectedSequence = expected.sequence();
         synchronized (this) {
             if (readOnly || discarded) {
@@ -183,6 +204,8 @@ public final class PageDraftCoordinator {
     /** Explicitly abandon the whole current draft session after user confirmation. */
     public CompletionStage<Result<Unit>> discard(Session session) {
         Objects.requireNonNull(session, "session");
+        if (owner != null && !owner.equals(session)) return java.util.concurrent.CompletableFuture.completedFuture(
+                PageResults.failed(org.panelweft.api.Code.SESSION_INVALID, "草稿不属于当前会话"));
         if (readOnly) return java.util.concurrent.CompletableFuture.completedFuture(
                 PageResults.failed(org.panelweft.api.Code.FORBIDDEN, "只读版本不能放弃草稿"));
         long through;

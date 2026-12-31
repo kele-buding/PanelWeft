@@ -59,7 +59,8 @@ public final class PageEditService {
             if (result.status() != Status.OK) return copyFailure(result);
             if (result.value().kind() != OrderKind.PAGES) return failed(Code.STATE_CONFLICT, "页序结果无效");
             return ok(new PageEditing(at.session(), null, result.value().revision(), null, null, "",
-                    PageLayoutModel.single(null), new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()))));
+                    PageLayoutModel.single(null), new PageDraftCoordinator(drafts,
+                            new DraftId(UUID.randomUUID()), at.session(), PageEdit.class, false)));
         });
     }
 
@@ -82,7 +83,7 @@ public final class PageEditService {
         } catch (IllegalArgumentException invalid) {
             return failed(Code.INVALID_ARGUMENT, "草稿页面布局无效");
         }
-        var coordinator = new PageDraftCoordinator(drafts, draft.head());
+        var coordinator = new PageDraftCoordinator(drafts, draft.head(), session, PageEdit.class);
         var form = new PageEditing(session, edit.base(), edit.orderRevision(), edit.linkRevision(),
                 original == null || ((PageLayout) original.content()).layout() != Layout.STACKED
                         ? null : edit.keepFrom(), edit.name(), edit.layout(), coordinator, original,
@@ -113,7 +114,8 @@ public final class PageEditService {
             }
             return ok(new PageEditing(at.session(), ref, null, value.linkRevision(), null,
                     value.name(), (PageLayout) value.content(),
-                    new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()), pinned), value, null, null));
+                    new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()), at.session(),
+                            PageEdit.class, pinned), value, null, null));
         });
     }
 

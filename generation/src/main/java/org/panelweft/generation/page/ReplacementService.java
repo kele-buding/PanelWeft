@@ -193,7 +193,7 @@ public final class ReplacementService {
                                 swap.sourceNote(), swap.changeNote()).status() != Status.OK) {
                     return PageResults.failed(Code.STATE_CONFLICT, "页面依据、画格或影响已变化，请重新预览换图");
                 }
-                var coordinator = new PageDraftCoordinator(drafts, draft.head());
+                var coordinator = new PageDraftCoordinator(drafts, draft.head(), session, Swap.class);
                 return PageResults.ok(new ReplacementRecovery(coordinator,
                         new ReplacementDraft(hints, swap, coordinator.submitMark())));
             });
