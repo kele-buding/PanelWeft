@@ -149,14 +149,21 @@ public final class PageWorkbenchProbe {
 
     private void verifySave(Location current, DraftHead head) throws Exception {
         open(current, "潮汐草稿");
-        var writer = fx(this::tab);
+        var writer = (PageTab) fx(this::tab);
+        var observed = new AtomicReference<String>();
+        change(() -> writer.onChanged(() -> {
+            host.updateDirty();
+            observed.set(writer.displayTitle() + "/" + writer.dirty() + "/" + writer.enabled().contains(TabAction.SAVE));
+        }));
         check(fx(() -> writer.dirty() && writer.location().draft().equals(head.id())
                 && !name().isDisabled()), "Current draft was not restored");
         capture("editor", 1280, 720);
         capture("editor", 720, 560);
         change(() -> name().setText("灯塔与栈桥"));
+        check("灯塔与栈桥/true/true".equals(observed.get()), "Editor input did not refresh host actions");
         var saving = fx(() -> tab().execute(TabAction.SAVE));
         var saved = gate.received.get(10, TimeUnit.SECONDS);
+        check("灯塔与栈桥/true/false".equals(observed.get()), "Save not disabled while binding");
         check(!saving.toCompletableFuture().isDone(), "Save should await its page detail");
         change(() -> {
             check(!name().isDisabled(), "Editing disabled during save");
@@ -177,6 +184,7 @@ public final class PageWorkbenchProbe {
         until(() -> !control("save").isDisabled());
         change(() -> ((Button) control("save")).fire());
         until(() -> !writer.dirty() && !name().isDisabled());
+        check("退潮之前/false/false".equals(observed.get()), "Bound editor did not notify host");
         var summary = ok(runtime.queries().summary(query(), current.asset()));
         check(summary.name().equals("退潮之前") && summary.versionCount() == 4, "Unexpected page history");
         check(ok(runtime.drafts().read(query(), head.id())).isEmpty(), "Committed draft still present");

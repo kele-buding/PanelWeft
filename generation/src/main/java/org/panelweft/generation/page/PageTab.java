@@ -119,6 +119,7 @@ public final class PageTab implements WorkspaceTab {
     private boolean saving;
     private boolean updatingFields;
     private boolean disposed;
+    private Runnable changed;
     private boolean discarded;
     private PageSubmission pending;
 
@@ -472,6 +473,7 @@ public final class PageTab implements WorkspaceTab {
         reconcileButton.setVisible(pending != null);
         reconcileButton.setManaged(pending != null);
         reconcileButton.setDisable(!ready || saving || savingDraft);
+        if (changed != null) changed.run();
     }
 
     private void onNameChanged(String next) {
@@ -937,6 +939,17 @@ public final class PageTab implements WorkspaceTab {
         }, Platform::runLater);
     }
 
+    /** Let the owning workbench refresh title, dirty indicator and commands after async changes. */
+    public void onChanged(Runnable listener) {
+        if (!disposed) changed = java.util.Objects.requireNonNull(listener);
+    }
+
+    public String displayTitle() {
+        if (editing == null) return otherDraft == null ? "页面" : version.getText();
+        var name = editing.name().isBlank() ? "新建页稿" : editing.name();
+        return editing.readOnly() ? name + " · V" + editing.original().info().versionNumber() + "（只读）" : name;
+    }
+
     @Override
     public Location location() {
         return location;
@@ -992,6 +1005,7 @@ public final class PageTab implements WorkspaceTab {
     @Override
     public void close() {
         stopAutosave();
+        changed = null;
         disposed = true;
         loadGeneration++;
         previewGeneration++;
