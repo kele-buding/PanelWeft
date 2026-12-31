@@ -1,14 +1,19 @@
 package org.panelweft.generation.page;
 
-import java.util.Objects;
-
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.Receipt;
 
-/** The verified formal save result and the exact draft marker sent with it. */
-public record PageSaveOutcome(Receipt receipt, DraftMark submitted) {
-    public PageSaveOutcome {
-        Objects.requireNonNull(receipt, "receipt");
-        Objects.requireNonNull(submitted, "submitted");
+/** Successful SAVE_PAGE with the original input, operation key and binding. */
+public final class PageSaveOutcome {
+    private final Receipt receipt;
+    private final PageSubmission attempt;
+
+    PageSaveOutcome(Receipt receipt, PageSubmission attempt) {
+        this.receipt = receipt;
+        this.attempt = attempt;
     }
+
+    public Receipt receipt() { return receipt; }
+    public DraftMark submitted() { return attempt.write().submitted(); }
+    PageSubmission attempt() { return attempt; }
 }

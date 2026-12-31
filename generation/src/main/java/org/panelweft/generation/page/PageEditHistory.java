@@ -55,12 +55,6 @@ public final class PageEditHistory {
     }
 
     private static PageEditing rebind(PageEditing content, PageEditing basis) {
-        if (!content.session().equals(basis.session())
-                || content.drafts() != basis.drafts()) {
-            throw new IllegalArgumentException("history snapshot belongs to another page form");
-        }
-        return new PageEditing(basis.session(), basis.base(), basis.orderRevision(),
-                basis.linkRevision(), content.keepFrom(), content.name(), content.layout(),
-                basis.drafts());
+        return basis.withContentFrom(content);
     }
 }

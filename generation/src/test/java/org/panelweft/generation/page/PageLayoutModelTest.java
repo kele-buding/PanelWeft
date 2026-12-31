@@ -73,7 +73,7 @@ class PageLayoutModelTest {
     }
 
     @Test
-    void layoutSwitchRequiresExplicitKeepFromAndBlocksImageShrink() {
+    void layoutSwitchRequiresExplicitPlacementOrConfirmedOriginalSlot() {
         Ref first = frame();
         Ref second = frame();
         Ref replacement = frame();
@@ -91,10 +91,13 @@ class PageLayoutModelTest {
         assertEquals(Layout.SINGLE, shrunk.layout());
         assertNull(shrunk.slots().getFirst().frame());
 
-        assertThrows(IllegalArgumentException.class, () -> PageLayoutModel.switchLayout(
-                PageLayoutModel.stacked(first, second), Layout.SINGLE, Position.TOP, null));
-        assertThrows(IllegalArgumentException.class, () -> PageLayoutModel.switchLayout(
-                PageLayoutModel.stacked(first, null), Layout.SINGLE, Position.TOP, null));
+        var full = PageLayoutModel.stacked(first, second);
+        assertEquals(PageLayoutModel.single(first),
+                PageLayoutModel.switchLayout(full, Layout.SINGLE, Position.TOP, null));
+        assertEquals(PageLayoutModel.single(second),
+                PageLayoutModel.switchLayout(full, Layout.SINGLE, Position.BOTTOM, null));
+        assertThrows(IllegalArgumentException.class, () ->
+                PageLayoutModel.switchLayout(full, Layout.SINGLE, null, null));
         assertThrows(IllegalArgumentException.class, () -> PageLayoutModel.switchLayout(
                 single, Layout.SINGLE, Position.TOP, null));
     }

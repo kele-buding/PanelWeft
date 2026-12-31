@@ -1,53 +1,18 @@
 package org.panelweft.generation.page;
 
-import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.UUID;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
-import org.panelweft.api.Action;
-import org.panelweft.api.AssetCommandService;
-import org.panelweft.api.AssetQueryService;
-import org.panelweft.api.Access;
-import org.panelweft.api.AssetId;
-import org.panelweft.api.Batch;
-import org.panelweft.api.Binding;
-import org.panelweft.api.Detail;
-import org.panelweft.api.Draft;
-import org.panelweft.api.DraftHead;
-import org.panelweft.api.DraftId;
-import org.panelweft.api.DraftMark;
-import org.panelweft.api.DraftService;
-import org.panelweft.api.Kind;
-import org.panelweft.api.Lookup;
-import org.panelweft.api.OpKey;
-import org.panelweft.api.OperationId;
-import org.panelweft.api.Order;
-import org.panelweft.api.OrderKind;
-import org.panelweft.api.PageEdit;
-import org.panelweft.api.PageLayout;
-import org.panelweft.api.Query;
-import org.panelweft.api.Receipt;
-import org.panelweft.api.Ref;
-import org.panelweft.api.Result;
-import org.panelweft.api.Session;
-import org.panelweft.api.Slot;
-import org.panelweft.api.Status;
-import org.panelweft.api.StructureService;
-import org.panelweft.api.Unit;
-import org.panelweft.api.Window;
-import org.panelweft.api.Write;
+import org.panelweft.api.*;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.View;
 
-/**
- * B's page editing entry. It reads Core page/order facts, resumes Core drafts and calls the
- * formal savePage port. It never writes page tables or a second draft store.
- */
+import static java.util.concurrent.CompletableFuture.completedFuture;
+import static org.panelweft.generation.page.PageBatches.safe;
+import static org.panelweft.generation.page.PageResults.*;
+
+/** Page forms own no persistence. Every version, binding and draft is obtained from Core. */
 public final class PageEditService {
     private final AssetQueryService queries;
     private final StructureService structures;
@@ -56,486 +21,248 @@ public final class PageEditService {
 
     public PageEditService(AssetQueryService queries, StructureService structures,
                            AssetCommandService commands, DraftService drafts) {
-        this.queries = Objects.requireNonNull(queries, "queries");
-        this.structures = Objects.requireNonNull(structures, "structures");
-        this.commands = Objects.requireNonNull(commands, "commands");
-        this.drafts = Objects.requireNonNull(drafts, "drafts");
+        this.queries = Objects.requireNonNull(queries);
+        this.structures = Objects.requireNonNull(structures);
+        this.commands = Objects.requireNonNull(commands);
+        this.drafts = Objects.requireNonNull(drafts);
     }
 
-    public CompletionStage<Result<PageEditing>> open(Location location) {
-        Objects.requireNonNull(location, "location");
-        if (location.view() != View.PAGE || location.session() == null) {
-            return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                    "页稿入口必须提供 PAGE 视图和会话"));
+    public CompletionStage<Result<PageEditing>> open(Location at) {
+        if (at.view() != View.PAGE || at.session() == null || at.plan() != null && at.step() == null) {
+            return completedFuture(failed(Code.INVALID_ARGUMENT, "页稿入口缺少会话或计划步骤"));
         }
-        Session session = location.session();
-        Query query = new Query(session, UUID.randomUUID());
-        CompletionStage<Result<Optional<Draft>>> read;
-        if (location.draft() == null) {
-            read = CompletableFuture.completedFuture(PageResults.ok(Optional.empty()));
-        } else {
-            try {
-                read = drafts.read(query, location.draft());
-                if (read == null) {
-                    read = CompletableFuture.completedFuture(PageResults.failed(
-                            org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取没有返回结果"));
+        Query query = new Query(at.session(), UUID.randomUUID());
+        AssetId asset = at.exact() == null ? at.asset() : at.exact().asset();
+        if (at.draft() != null) {
+            return PageDraftLookup.read(drafts, query, at.draft(), asset, PageEdit.class)
+                    .thenCompose(found -> found.status() != Status.OK ? completedFuture(copyFailure(found))
+                            : openDraft(at, query, found.value()));
+        }
+        // Exact references are pinned views. A validated plan handoff targets a specific live base.
+        if (at.exact() != null) return load(at, query, at.exact(), null);
+        if (asset != null) {
+            return safe(() -> queries.summary(query, asset), "页面摘要读取失败").thenCompose(summary -> {
+                if (summary.status() != Status.OK) return completedFuture(copyFailure(summary));
+                if (summary.value().kind() != Kind.PAGE || !summary.value().id().equals(asset)) {
+                    return completedFuture(failed(Code.INVALID_ARGUMENT, "页面身份不符"));
                 }
-            } catch (RuntimeException failure) {
-                read = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"));
-            }
+                Ref current = summary.value().current();
+                if (at.step() != null) return load(at, query, current, null);
+                return PageDraftLookup.latest(drafts, query, asset, PageEdit.class, current)
+                        .thenCompose(found -> found.status() != Status.OK
+                                ? completedFuture(copyFailure(found))
+                                : load(at, query, current, found.value().orElse(null)));
+            });
         }
-        return read.exceptionally(failure -> PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"))
-                .thenCompose(result -> {
-                    if (result.status() != Status.OK) {
-                        return completed(PageResults.copyFailure(result));
-                    }
-                    Optional<Draft> draft = result.value();
-                    if (draft.isPresent()) {
-                        return completed(resume(session, draft.get()));
-                    }
-                    return openWithoutDraft(location, query);
-                });
+        if (at.step() != null) return completedFuture(failed(Code.INVALID_ARGUMENT, "计划步骤缺少页面"));
+        return safe(() -> structures.order(query, OrderKind.PAGES), "页序读取失败").thenApply(result -> {
+            if (result.status() != Status.OK) return copyFailure(result);
+            if (result.value().kind() != OrderKind.PAGES) return failed(Code.STATE_CONFLICT, "页序结果无效");
+            return ok(new PageEditing(at.session(), null, result.value().revision(), null, null, "",
+                    PageLayoutModel.single(null), new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()))));
+        });
     }
 
-    private Result<PageEditing> resume(Session session, Draft draft) {
-        if (draft.head().kind() != Kind.PAGE || !(draft.edit() instanceof PageEdit edit)) {
-            return PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
-                    "该草稿不是页面编辑草稿");
+    CompletionStage<Result<PageEditing>> openDraft(Location at, Query query, Draft draft) {
+        Ref base = draft.head().base();
+        if (!query.session().equals(at.session()) || !draft.head().id().equals(at.draft())
+                || draft.head().kind() != Kind.PAGE || !(draft.edit() instanceof PageEdit edit)
+                || !Objects.equals(base, edit.base())
+                || at.asset() != null && (base == null || !at.asset().equals(base.asset()))
+                || at.exact() != null && !at.exact().equals(base) || at.step() != null && base == null) {
+            return completedFuture(failed(Code.STATE_CONFLICT, "草稿与指定页版不符"));
         }
+        return base == null ? completedFuture(resume(at.session(), draft, null)) : load(at, query, base, draft);
+    }
+
+    private Result<PageEditing> resume(Session session, Draft draft, Detail original) {
+        PageEdit edit = (PageEdit) draft.edit();
         try {
             PageLayoutModel.requireDraft(edit.layout());
         } catch (IllegalArgumentException invalid) {
-            return PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                    "草稿页面布局无效");
+            return failed(Code.INVALID_ARGUMENT, "草稿页面布局无效");
         }
-        PageDraftCoordinator coordinator = new PageDraftCoordinator(drafts, draft.head());
-        return PageResults.ok(new PageEditing(session, edit.base(), edit.orderRevision(),
-                edit.linkRevision(), edit.keepFrom(), edit.name(), edit.layout(), coordinator));
+        var coordinator = new PageDraftCoordinator(drafts, draft.head());
+        var form = new PageEditing(session, edit.base(), edit.orderRevision(), edit.linkRevision(),
+                original == null || ((PageLayout) original.content()).layout() != Layout.STACKED
+                        ? null : edit.keepFrom(), edit.name(), edit.layout(), coordinator, original,
+                edit.sourceNote(), edit.changeNote());
+        // Legacy expansion drafts can contain a placement. Core rejects different bodies at the
+        // same mark. Keep the stored head until the corrected form is explicitly saved.
+        if (!pageEdit(form).equals(edit)) coordinator.beginEdit();
+        return ok(form);
     }
 
-    private CompletionStage<Result<PageEditing>> openWithoutDraft(Location location, Query query) {
-        if (location.exact() != null || location.asset() != null) {
-            AssetId asset = location.asset() != null ? location.asset()
-                    : location.exact().asset();
-            return latestPageDraft(query, asset).thenCompose(found -> {
-                if (found.status() != Status.OK) {
-                    return completed(PageResults.copyFailure(found));
-                }
-                if (found.value().isPresent()) {
-                    return completed(resume(location.session(), found.value().get()));
-                }
-                return openExisting(location, query);
-            });
-        }
-        CompletionStage<Result<Order>> ordered;
-        try {
-            ordered = structures.order(query, OrderKind.PAGES);
-            if (ordered == null) {
-                ordered = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "页序读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            ordered = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "页序读取失败"));
-        }
-        return ordered.thenApply(result -> {
-            if (result.status() != Status.OK) {
-                return PageResults.copyFailure(result);
-            }
-            Order order = result.value();
-            if (order == null || order.kind() != OrderKind.PAGES) {
-                return PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR,
-                        "页序结果无效");
-            }
-            return PageResults.ok(new PageEditing(location.session(), null,
-                    order.revision(), null, null, "",
-                    PageLayoutModel.single(null),
-                    new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()))));
-        });
-    }
-
-    private CompletionStage<Result<Optional<Draft>>> latestPageDraft(Query query,
-                                                                     AssetId asset) {
-        CompletionStage<Result<Batch<DraftHead>>> listed;
-        try {
-            listed = drafts.list(new Window(query, 0, 100, null), asset);
-            if (listed == null) {
-                listed = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            listed = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表读取失败"));
-        }
-        CompletionStage<Result<Batch<DraftHead>>> safe = listed.exceptionally(failure ->
-                PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表读取失败"));
-        return safe.thenCompose(result -> {
-            if (result.status() != Status.OK) {
-                return completed(PageResults.copyFailure(result));
-            }
-            Batch<DraftHead> batch = result.value();
-            if (batch == null) {
-                return completed(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿列表结果为空"));
-            }
-            List<DraftHead> heads = new ArrayList<>();
-            for (DraftHead head : batch.items()) {
-                if (head != null && head.kind() == Kind.PAGE) {
-                    heads.add(head);
-                }
-            }
-            heads.sort(Comparator.comparing(DraftHead::savedAt).reversed()
-                    .thenComparing(head -> head.id().value().toString()));
-            return readLatestPageDraft(query, heads, 0);
-        });
-    }
-
-    private CompletionStage<Result<Optional<Draft>>> readLatestPageDraft(
-            Query query, List<DraftHead> heads, int index) {
-        if (index >= heads.size()) {
-            return completed(PageResults.ok(Optional.empty()));
-        }
-        DraftId draftId = heads.get(index).id();
-        CompletionStage<Result<Optional<Draft>>> read;
-        try {
-            read = drafts.read(query, draftId);
-            if (read == null) {
-                read = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            read = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"));
-        }
-        return read.exceptionally(failure -> PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "草稿读取失败"))
-                .thenCompose(result -> {
-                    if (result.status() != Status.OK) {
-                        return completed(PageResults.copyFailure(result));
-                    }
-                    if (result.value().isEmpty()) {
-                        return readLatestPageDraft(query, heads, index + 1);
-                    }
-                    Draft draft = result.value().get();
-                    if (!(draft.edit() instanceof PageEdit)) {
-                        return completed(PageResults.failed(
-                                org.panelweft.api.Code.STATE_CONFLICT,
-                                "最新页面草稿不是版式草稿"));
-                    }
-                    try {
-                        PageLayoutModel.requireDraft(((PageEdit) draft.edit()).layout());
-                    } catch (IllegalArgumentException invalid) {
-                        return completed(PageResults.failed(
-                                org.panelweft.api.Code.INVALID_ARGUMENT, "页面布局无效"));
-                    }
-                    return completed(PageResults.ok(Optional.of(draft)));
-                });
-    }
-
-    private CompletionStage<Result<PageEditing>> openExisting(Location location, Query query) {
-        if (location.exact() != null) {
-            return loadExisting(location, query, location.exact());
-        }
-        CompletionStage<Result<org.panelweft.api.Summary>> summary;
-        try {
-            summary = queries.summary(query, location.asset());
-            if (summary == null) {
-                summary = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "页面摘要读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            summary = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "页面摘要读取失败"));
-        }
-        return summary.thenCompose(result -> {
-            if (result.status() != Status.OK) {
-                return completed(PageResults.copyFailure(result));
-            }
-            var value = result.value();
-            if (value == null || value.kind() != Kind.PAGE) {
-                return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                        "目标不是页面"));
-            }
-            return loadExisting(location, query, value.current());
-        });
-    }
-
-    private CompletionStage<Result<PageEditing>> loadExisting(Location location, Query query,
-                                                               Ref pageRef) {
-        CompletionStage<Result<Detail>> detail;
-        try {
-            detail = queries.detail(query, pageRef);
-            if (detail == null) {
-                detail = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "页面详情读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            detail = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "页面详情读取失败"));
-        }
-        return detail.thenApply(result -> {
-            if (result.status() != Status.OK) {
-                return PageResults.copyFailure(result);
-            }
+    private CompletionStage<Result<PageEditing>> load(Location at, Query query, Ref ref, Draft draft) {
+        boolean pinned = at.exact() != null && at.step() == null && draft == null;
+        return readPage(query, ref).thenApply(result -> {
+            if (result.status() != Status.OK) return copyFailure(result);
             Detail value = result.value();
-            if (value == null || value.kind() != Kind.PAGE
-                    || !(value.content() instanceof PageLayout layout)
-                    || value.info().content() != Access.AVAILABLE
-                    || !value.info().ability().readable()) {
-                return PageResults.failed(org.panelweft.api.Code.RESOURCE_UNREADABLE,
-                        "页面不可读或内容不是页面布局");
+            if (at.position() != null && ((PageLayout) value.content()).slots().stream()
+                    .noneMatch(slot -> slot.position() == at.position())) {
+                return failed(Code.INVALID_ARGUMENT, "指定页版没有该格位");
             }
-            try {
-                PageLayoutModel.requireDraft(layout);
-            } catch (IllegalArgumentException invalid) {
-                return PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                        "页面布局无效");
+            if (!pinned && (at.draft() == null || at.step() != null) && !ref.equals(value.info().current())) {
+                return failed(Code.STALE_QUERY, "当前页版已变化，请重新打开");
             }
-            return PageResults.ok(new PageEditing(location.session(), value.info().ref(), null,
-                    value.linkRevision(), null, value.name(), layout,
-                    new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()))));
+            if (draft != null) {
+                if (at.step() != null && ((PageEdit) draft.edit()).linkRevision() != value.linkRevision()) {
+                    return failed(Code.STATE_CONFLICT, "计划草稿的引用基准已变化");
+                }
+                return resume(at.session(), draft, value);
+            }
+            return ok(new PageEditing(at.session(), ref, null, value.linkRevision(), null,
+                    value.name(), (PageLayout) value.content(),
+                    new PageDraftCoordinator(drafts, new DraftId(UUID.randomUUID()), pinned), value, null, null));
         });
     }
 
-    public CompletionStage<Result<PageSaveOutcome>> save(PageEditing editing,
-                                                          OperationId operationId, UUID step) {
-        Objects.requireNonNull(editing, "editing");
-        Objects.requireNonNull(operationId, "operationId");
-        String name = editing.name().strip();
-        if (name.isEmpty()) {
-            return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                    "页名不能为空"));
+    CompletionStage<Result<Detail>> readPage(Query query, Ref ref) {
+        return safe(() -> queries.detail(query, ref), "页面详情读取失败").thenApply(result -> {
+            if (result.status() != Status.OK) return result;
+            Detail value = result.value();
+            if (!ref.equals(value.info().ref()) || value.kind() != Kind.PAGE
+                    || !(value.content() instanceof PageLayout layout) || !PageLayoutModel.complete(layout)
+                    || value.info().content() != Access.AVAILABLE || !value.info().ability().readable()) {
+                return failed(Code.RESOURCE_UNREADABLE, "指定页面版本不可读或身份不符");
+            }
+            return result;
+        });
+    }
+
+    public PageEdit pageEdit(PageEditing form) {
+        if (form.readOnly()) throw new IllegalStateException("指定版本只读");
+        return new PageEdit(form.base(), form.name().strip(), form.layout(), form.orderRevision(),
+                form.keepFrom(), form.linkRevision(), form.sourceNote(), form.changeNote());
+    }
+
+    PageSubmission freeze(PageEditing form, OperationId id, UUID step) {
+        return new PageSubmission(form, new Write(form.session(), id, null, form.drafts().submitMark(), step),
+                pageEdit(form));
+    }
+
+    public CompletionStage<Result<PageSaveOutcome>> save(PageEditing form, OperationId id, UUID step) {
+        if (form.readOnly()) return completedFuture(failed(Code.FORBIDDEN, "指定版本只读"));
+        return save(freeze(form, id, step));
+    }
+
+    CompletionStage<Result<PageSaveOutcome>> save(PageSubmission attempt) {
+        PageEdit edit = attempt.edit();
+        PageEditing form = attempt.form();
+        if (form.readOnly() || form.drafts().discarded()) {
+            return completedFuture(failed(Code.FORBIDDEN, "当前页稿不可写"));
         }
-        try {
-            PageLayoutModel.requireFormal(editing.layout());
-        } catch (IllegalArgumentException invalid) {
-            return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                    "正式页稿缺少槽位或已保存画格"));
+        if (edit.name().isBlank() || !PageLayoutModel.complete(edit.layout())) {
+            return completedFuture(failed(Code.INVALID_ARGUMENT, "请填写页名并选齐各格的正式画格"));
         }
-        Session session = editing.session();
-        Query query = new Query(session, UUID.randomUUID());
-        return validateFrames(editing.layout(), query).thenCompose(checked -> {
+        if (!form.preservesArtwork()) {
+            return completedFuture(failed(Code.INVALID_ARGUMENT, "请保留原画格，替换已有画格须使用逐格换图"));
+        }
+        if (!form.drafts().reserve(attempt)) {
+            return completedFuture(failed(Code.STATE_CONFLICT, "请先核对并绑定上次保存结果"));
+        }
+        Query query = new Query(attempt.write().session(), UUID.randomUUID());
+        return validateFrames(edit.layout(), query).thenCompose(checked -> {
             if (checked.status() != Status.OK) {
-                return completed(PageResults.copyFailure(checked));
+                form.drafts().finish(attempt);
+                return completedFuture(checked.status() == Status.UNKNOWN
+                        ? failed(Code.PERSISTENCE_ERROR, "画格预检未完成，尚未提交页稿，请重试")
+                        : PageResults.<PageSaveOutcome>copyFailure(checked));
             }
-            PageEdit pageEdit;
             try {
-                pageEdit = pageEdit(editing);
-            } catch (RuntimeException invalid) {
-                return completed(PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
-                        "页面保存基准不完整"));
-            }
-            DraftMark submitted = editing.drafts().submitMark();
-            Write write = new Write(session, operationId, null, submitted, step);
-            CompletionStage<Result<Receipt>> called;
-            try {
-                called = commands.savePage(write, pageEdit);
-                if (called == null) {
-                    called = CompletableFuture.completedFuture(PageResults.unknown(
-                            "页面保存没有返回结果，保留原操作号"));
-                }
+                return commands.savePage(attempt.write(), edit).handle((reply, failure) ->
+                        accept(attempt, failure == null ? reply : null));
             } catch (RuntimeException failure) {
-                called = CompletableFuture.completedFuture(PageResults.unknown(
-                        "页面保存结果不明，保留原操作号"));
+                return completedFuture(unknown("页面保存结果未确认，请核对原操作"));
             }
-            return called.handle((result, failure) -> new SaveCall(result, failure))
-                    .thenCompose(call -> {
-                        if (call.failure() != null || call.result() == null) {
-                            return completed(PageResults.unknown(
-                                    "页面保存结果未确认，保留原操作号"));
-                        }
-                        Result<Receipt> result = call.result();
-                        if (result.status() != Status.OK) {
-                            return completed(PageResults.copyFailure(result));
-                        }
-                        Receipt receipt = result.value();
-                        OpKey expected = new OpKey(session.project(), Action.SAVE_PAGE, operationId);
-                        if (receipt == null || receipt.key() == null
-                                || !receipt.key().equals(expected)) {
-                            return completed(PageResults.unknown(
-                                    "页面保存回执与本次操作不匹配，保留原操作号"));
-                        }
-                        editing.drafts().formalSaveSucceeded(submitted);
-                        return completed(PageResults.ok(new PageSaveOutcome(receipt, submitted)));
-                    });
         });
     }
 
-    /** Build the immutable edit value for a draft put or a formal save from the current form. */
-    public PageEdit pageEdit(PageEditing editing) {
-        Objects.requireNonNull(editing, "editing");
-        String name = editing.name().strip();
-        return editing.base() == null
-                ? new PageEdit(null, name, editing.layout(), editing.orderRevision(),
-                editing.keepFrom(), null, null, null)
-                : new PageEdit(editing.base(), name, editing.layout(), null,
-                editing.keepFrom(), editing.linkRevision(), null, null);
+    private Result<PageSaveOutcome> accept(PageSubmission attempt, Result<Receipt> result) {
+        var coordinator = attempt.form().drafts();
+        if (result == null || result.status() == Status.UNKNOWN) return unknown("保存结果未确认，请核对原操作");
+        if (result.status() != Status.OK) {
+            coordinator.finish(attempt);
+            return copyFailure(result);
+        }
+        var receipt = result.value();
+        var versions = receipt.versions();
+        if (!attempt.key().equals(receipt.key()) || versions.size() != 1
+                || !attempt.write().submitted().draft().equals(versions.getFirst().local())
+                || attempt.edit().base() != null
+                && !attempt.edit().base().asset().equals(versions.getFirst().saved().asset())) {
+            return unknown("页稿回执身份不符，请核对原操作");
+        }
+        coordinator.formalSaveSucceeded(attempt.write().submitted());
+        return ok(new PageSaveOutcome(receipt, attempt));
     }
 
-    /**
-     * Bind a successful saved page back to the editor. The saved version is the authoritative
-     * new base; edits made while the save was in flight keep their higher local sequence and stay
-     * dirty. The caller must only invoke this after a verified OK receipt/outcome.
-     */
-    public CompletionStage<Result<PageEditing>> rebaseAfterSave(PageEditing current,
-                                                                 PageSaveOutcome outcome) {
-        Objects.requireNonNull(current, "current");
-        Objects.requireNonNull(outcome, "outcome");
-        Receipt receipt = outcome.receipt();
-        if (receipt.key() == null
-                || receipt.key().action() != Action.SAVE_PAGE
-                || !receipt.key().project().equals(current.session().project())
-                || !outcome.submitted().draft().equals(current.drafts().draftId())
-                || receipt.versions().isEmpty()) {
-            return completed(PageResults.failed(org.panelweft.api.Code.PERSISTENCE_ERROR,
-                    "页面保存回执不能绑定当前编辑器"));
+    public CompletionStage<Result<PageSaveOutcome>> reconcileSaved(PageEditing form, OperationId id,
+                                                                   DraftMark submitted) {
+        if (form.readOnly() || !form.drafts().draftId().equals(submitted.draft())
+                || submitted.sequence() > form.drafts().localSequence()) {
+            return completedFuture(failed(Code.INVALID_ARGUMENT, "页面保存标记不属于当前草稿"));
         }
-        Binding primary = receipt.versions().getFirst();
-        CompletionStage<Result<Detail>> detail;
-        try {
-            detail = queries.detail(new Query(current.session(), UUID.randomUUID()),
-                    primary.saved());
-            if (detail == null) {
-                detail = CompletableFuture.completedFuture(PageResults.failed(
-                        org.panelweft.api.Code.PERSISTENCE_ERROR, "保存后的页面读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            detail = CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.PERSISTENCE_ERROR, "保存后的页面读取失败"));
+        var pending = form.drafts().lastAttempt();
+        if (pending == null || !pending.write().id().equals(id) || !pending.write().submitted().equals(submitted)
+                || !pending.write().session().equals(form.session())) {
+            return completedFuture(failed(Code.OPERATION_MISMATCH, "请核对原保存操作与次序"));
         }
-        return detail.thenApply(result -> {
-            if (result.status() != Status.OK) {
-                return PageResults.copyFailure(result);
+        return reconcileSaved(pending);
+    }
+
+    CompletionStage<Result<PageSaveOutcome>> reconcileSaved(PageSubmission attempt) {
+        var query = new Query(attempt.write().session(), UUID.randomUUID());
+        return safe(() -> commands.receipt(query, attempt.key()), "回执查询失败").thenApply(reply -> {
+            if (reply.status() != Status.OK || !attempt.key().equals(reply.value().key())) {
+                return unknown("未查到原操作回执，请稍后再核对");
             }
+            return accept(attempt, reply.value().outcome());
+        });
+    }
+
+    public CompletionStage<Result<PageEditing>> rebaseAfterSave(PageEditing current, PageSaveOutcome outcome) {
+        var attempt = outcome.attempt();
+        if (current.readOnly() || current.drafts() != attempt.form().drafts()
+                || !current.session().equals(attempt.write().session())
+                || !Objects.equals(current.base(), attempt.edit().base())
+                || !attempt.key().equals(outcome.receipt().key())
+                || current.drafts().formalSequence() != outcome.submitted().sequence()) {
+            return completedFuture(failed(Code.STATE_CONFLICT, "页面保存回执不能绑定当前编辑器"));
+        }
+        Binding binding = outcome.receipt().versions().getFirst();
+        return readPage(new Query(current.session(), UUID.randomUUID()), binding.saved()).thenApply(result -> {
+            if (result.status() != Status.OK) return copyFailure(result);
             Detail value = result.value();
-            if (value == null || value.kind() != Kind.PAGE
-                    || !(value.content() instanceof PageLayout savedLayout)
-                    || value.info().content() != Access.AVAILABLE
-                    || !value.info().ability().readable()) {
-                return PageResults.failed(org.panelweft.api.Code.RESOURCE_UNREADABLE,
-                        "保存后的页面不可读或不是页面布局");
+            if (value.info().versionNumber() != binding.versionNumber()
+                    || !value.content().equals(attempt.edit().layout()) || !value.name().equals(attempt.edit().name())) {
+                return failed(Code.OPERATION_MISMATCH, "保存的页面与原提交不符");
             }
-            boolean newerLocalEdits = current.drafts().localSequence()
-                    > outcome.submitted().sequence();
-            String name = newerLocalEdits ? current.name() : value.name();
-            PageLayout layout = newerLocalEdits ? current.layout() : savedLayout;
-            try {
-                PageLayoutModel.requireDraft(layout);
-            } catch (IllegalArgumentException invalid) {
-                return PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                        "保存后的页面布局无效");
-            }
-            return PageResults.ok(new PageEditing(current.session(), primary.saved(), null,
-                    value.linkRevision(), newerLocalEdits ? current.keepFrom() : null, name, layout,
-                    current.drafts()));
+            var saved = new PageEditing(current.session(), binding.saved(), null, value.linkRevision(),
+                    null, value.name(), (PageLayout) value.content(), current.drafts(), value, null, null);
+            var next = current.drafts().localSequence() > outcome.submitted().sequence()
+                    ? saved.withContentFrom(current) : saved;
+            current.drafts().bound(attempt);
+            return ok(next);
         });
-    }
-
-    /**
-     * Reconcile a page save whose response was lost. The caller supplies the original operation
-     * id and the draft marker it submitted; only a matching persisted OK receipt advances the
-     * formal draft lower bound. Query failures, a missing record or an UNKNOWN inner result keep
-     * the original attempt intact.
-     */
-    public CompletionStage<Result<PageSaveOutcome>> reconcileSaved(PageEditing editing,
-                                                                    OperationId operationId,
-                                                                    DraftMark submitted) {
-        Objects.requireNonNull(editing, "editing");
-        Objects.requireNonNull(operationId, "operationId");
-        Objects.requireNonNull(submitted, "submitted");
-        if (!editing.drafts().draftId().equals(submitted.draft())) {
-            return completed(PageResults.failed(org.panelweft.api.Code.INVALID_ARGUMENT,
-                    "页面保存标记不属于当前草稿"));
-        }
-        OpKey expected = new OpKey(editing.session().project(), Action.SAVE_PAGE, operationId);
-        Query query = new Query(editing.session(), UUID.randomUUID());
-        CompletionStage<Result<Lookup>> lookup;
-        try {
-            lookup = commands.receipt(query, expected);
-            if (lookup == null) {
-                return completed(PageResults.unknown("回执查询没有返回结果，保留原操作号"));
-            }
-        } catch (RuntimeException failure) {
-            return completed(PageResults.unknown("回执查询失败，保留原操作号"));
-        }
-        return lookup.handle((result, failure) -> new LookupCall(result, failure))
-                .thenCompose(call -> {
-                    if (call.failure() != null || call.result() == null
-                            || call.result().status() != Status.OK
-                            || call.result().value() == null) {
-                        return completed(PageResults.unknown(
-                                "回执查询失败或未找到，保留原操作号"));
-                    }
-                    Lookup found = call.result().value();
-                    if (!expected.equals(found.key())) {
-                        return completed(PageResults.unknown(
-                                "回执查询返回了其他操作，保留原操作号"));
-                    }
-                    Result<Receipt> outcome = found.outcome();
-                    if (outcome.status() == Status.UNKNOWN) {
-                        return completed(PageResults.unknown(
-                                "页面保存结果仍未决，保留原操作号"));
-                    }
-                    if (outcome.status() != Status.OK) {
-                        return completed(PageResults.copyFailure(outcome));
-                    }
-                    Receipt receipt = outcome.value();
-                    if (receipt == null || receipt.key() == null
-                            || !receipt.key().equals(expected)) {
-                        return completed(PageResults.unknown(
-                                "页面保存回执与本次操作不匹配，保留原操作号"));
-                    }
-                    editing.drafts().formalSaveSucceeded(submitted);
-                    return completed(PageResults.ok(new PageSaveOutcome(receipt, submitted)));
-                });
     }
 
     private CompletionStage<Result<Unit>> validateFrames(PageLayout layout, Query query) {
-        CompletionStage<Result<Unit>> checked = CompletableFuture.completedFuture(
-                PageResults.ok(Unit.DONE));
-        for (Slot slot : layout.slots()) {
-            Ref frame = slot.frame();
-            checked = checked.thenCompose(previous -> {
-                if (previous.status() != Status.OK) {
-                    return completed(PageResults.copyFailure(previous));
-                }
-                CompletionStage<Result<Detail>> detail;
-                try {
-                    detail = queries.detail(query, frame);
-                    if (detail == null) {
-                        detail = CompletableFuture.completedFuture(PageResults.failed(
-                                org.panelweft.api.Code.PERSISTENCE_ERROR,
-                                "画格详情读取没有返回结果"));
+        CompletionStage<Result<Unit>> chain = completedFuture(ok(Unit.DONE));
+        for (Ref ref : layout.slots().stream().map(Slot::frame).distinct().toList()) {
+            chain = chain.thenCompose(previous -> {
+                if (previous.status() != Status.OK) return completedFuture(previous);
+                return safe(() -> queries.detail(query, ref), "画格详情读取失败").thenApply(result -> {
+                    if (result.status() != Status.OK) return copyFailure(result);
+                    Detail detail = result.value();
+                    if (detail.kind() != Kind.FRAME || !ref.equals(detail.info().ref())
+                            || detail.info().content() != Access.AVAILABLE || !detail.info().ability().readable()) {
+                        return failed(Code.RESOURCE_UNREADABLE, "页稿引用的画格不可读或版本不符");
                     }
-                } catch (RuntimeException failure) {
-                    detail = CompletableFuture.completedFuture(PageResults.failed(
-                            org.panelweft.api.Code.PERSISTENCE_ERROR, "画格详情读取失败"));
-                }
-                return detail.thenApply(result -> {
-                    if (result.status() != Status.OK) {
-                        return PageResults.copyFailure(result);
-                    }
-                    Detail value = result.value();
-                    if (value == null || value.kind() != Kind.FRAME
-                            || value.info().content() != Access.AVAILABLE
-                            || !value.info().ability().readable()) {
-                        return PageResults.failed(org.panelweft.api.Code.RESOURCE_UNREADABLE,
-                                "页稿引用的画格不可读");
-                    }
-                    return PageResults.ok(Unit.DONE);
+                    return ok(Unit.DONE);
                 });
             });
         }
-        return checked;
+        return chain;
     }
-
-    private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
-        return CompletableFuture.completedFuture(result);
-    }
-
-    private record SaveCall(Result<Receipt> result, Throwable failure) {}
-
-    private record LookupCall(Result<Lookup> result, Throwable failure) {}
 }

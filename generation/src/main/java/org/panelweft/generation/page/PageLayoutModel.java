@@ -41,32 +41,20 @@ public final class PageLayoutModel {
         throw new IllegalArgumentException("position is not part of this layout: " + position);
     }
 
-    /**
-     * Switch layout while requiring the caller to name where the existing/kept frame lives.
-     * Shrinking a STACKED page that still contains a frame is deliberately blocked in B-S2-02.
-     */
-    public static PageLayout switchLayout(PageLayout current, Layout target, Position keepFrom,
+    /** Position means destination on expansion, explicitly confirmed source on reduction. */
+    public static PageLayout switchLayout(PageLayout current, Layout target, Position position,
                                           Ref otherFrame) {
         requireDraft(current);
         Objects.requireNonNull(target, "target");
-        if (target == current.layout()) {
-            throw new IllegalArgumentException("target layout is already active");
+        if (target == current.layout()) throw new IllegalArgumentException("版式未改变");
+        if (position != Position.TOP && position != Position.BOTTOM) {
+            throw new IllegalArgumentException("请明确选择上格或下格");
         }
-        if (keepFrom != Position.TOP && keepFrom != Position.BOTTOM) {
-            throw new IllegalArgumentException("keepFrom must explicitly be TOP or BOTTOM");
+        if (target == Layout.SINGLE) {
+            return single(current.slots().get(position == Position.TOP ? 0 : 1).frame());
         }
-        if (current.layout() == Layout.STACKED && target == Layout.SINGLE) {
-            if (current.slots().stream().anyMatch(slot -> slot.frame() != null)) {
-                throw new IllegalArgumentException("暂禁有图缩格，等待后续保留确认流程");
-            }
-            return single(null);
-        }
-        if (current.layout() == Layout.SINGLE && target == Layout.STACKED) {
-            Ref retained = current.slots().getFirst().frame();
-            return keepFrom == Position.TOP
-                    ? stacked(retained, otherFrame) : stacked(otherFrame, retained);
-        }
-        throw new IllegalArgumentException("unsupported layout transition");
+        Ref retained = current.slots().getFirst().frame();
+        return position == Position.TOP ? stacked(retained, otherFrame) : stacked(otherFrame, retained);
     }
 
     public static boolean complete(PageLayout layout) {

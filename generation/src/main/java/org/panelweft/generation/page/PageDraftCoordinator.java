@@ -22,13 +22,42 @@ import org.panelweft.api.Unit;
 public final class PageDraftCoordinator {
     private final DraftService drafts;
     private final DraftId draftId;
+    private final boolean readOnly;
     private long localSequence;
     private long savedSequence;
     private long formalSequence;
     private DraftHead latestHead;
     private boolean discarded;
+    private PageSubmission pending;
+    private PageSubmission lastBound;
+
+    synchronized boolean reserve(PageSubmission attempt) {
+        if (pending != null || discarded || readOnly) return false;
+        pending = attempt;
+        return true;
+    }
+
+    synchronized PageSubmission lastAttempt() {
+        return pending == null ? lastBound : pending;
+    }
+
+    synchronized void bound(PageSubmission attempt) {
+        if (pending == attempt) {
+            lastBound = attempt;
+            pending = null;
+        }
+    }
+
+    synchronized void finish(PageSubmission attempt) {
+        if (pending == attempt) pending = null;
+    }
 
     public PageDraftCoordinator(DraftService drafts, DraftId draftId) {
+        this(drafts, draftId, false);
+    }
+
+    PageDraftCoordinator(DraftService drafts, DraftId draftId, boolean readOnly) {
+        this.readOnly = readOnly;
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.draftId = Objects.requireNonNull(draftId, "draftId");
     }
@@ -38,6 +67,11 @@ public final class PageDraftCoordinator {
         this.localSequence = restored.sequence();
         this.savedSequence = restored.sequence();
         this.latestHead = restored;
+        if (restored.sequence() == 0) formalSequence = -1;
+    }
+
+    public boolean readOnly() {
+        return readOnly;
     }
 
     public DraftId draftId() {
@@ -73,6 +107,7 @@ public final class PageDraftCoordinator {
      * this immutable snapshot later, or skip the draft put and submit the current mark formally.
      */
     public synchronized DraftMark beginEdit() {
+        if (readOnly) throw new IllegalStateException("指定版本只读");
         if (discarded) {
             throw new IllegalStateException("draft has been discarded");
         }
@@ -87,7 +122,7 @@ public final class PageDraftCoordinator {
             return store(session, beginEdit(), edit);
         } catch (IllegalStateException closed) {
             return java.util.concurrent.CompletableFuture.completedFuture(PageResults.failed(
-                    org.panelweft.api.Code.STATE_CONFLICT, "草稿已放弃，不能继续暂存"));
+                    org.panelweft.api.Code.STATE_CONFLICT, "只读或已放弃的草稿不能暂存"));
         }
     }
 
@@ -99,10 +134,10 @@ public final class PageDraftCoordinator {
         Objects.requireNonNull(edit, "edit");
         long expectedSequence = expected.sequence();
         synchronized (this) {
-            if (discarded) {
+            if (readOnly || discarded) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT,
-                                "草稿已放弃，不能继续暂存"));
+                                "只读或已放弃的草稿不能暂存"));
             }
             if (!draftId.equals(expected.draft()) || expectedSequence > localSequence) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
@@ -148,8 +183,12 @@ public final class PageDraftCoordinator {
     /** Explicitly abandon the whole current draft session after user confirmation. */
     public CompletionStage<Result<Unit>> discard(Session session) {
         Objects.requireNonNull(session, "session");
+        if (readOnly) return java.util.concurrent.CompletableFuture.completedFuture(
+                PageResults.failed(org.panelweft.api.Code.FORBIDDEN, "只读版本不能放弃草稿"));
         long through;
         synchronized (this) {
+            if (pending != null) return java.util.concurrent.CompletableFuture.completedFuture(
+                    PageResults.failed(org.panelweft.api.Code.STATE_CONFLICT, "请先核对原保存"));
             if (discarded) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         PageResults.ok(Unit.DONE));
