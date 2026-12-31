@@ -1,6 +1,8 @@
-# B-S2-02 版式与页稿保存（后台增量）
+# B-S2-02 版式与页稿保存
 
 2026-12-29～30 · 张赵翔（角色 B） · 分支 `feature/B-S2-02` · 2026-12-30 已同步 `main@f7033843`
+
+> 保留原分支基线和当时的测试记录。#31 集中修订后的联验、限制与装配步骤见[模块 B 页面集成记录](b-page-integration-revision.md)。
 
 ## 代码框架与工程知识点
 
@@ -21,9 +23,9 @@
 
 ## 已实现
 
-- `generation/page/PageLayoutModel`：`single`、`stacked`、`selectFrame`、草稿结构校验、
-  正式完整性校验和布局切换。按 B-S2-02 任务卡，**暂禁有图缩格**：`STACKED` 任一侧
-  仍有画格时拒绝改 `SINGLE`；保留位置必须显式给出 `TOP` 或 `BOTTOM`。
+- `PageLayoutModel` 与 `PageEditing` 区分扩格放置位置和缩格保留位置。只有正式双格缩成单格时
+  才提交用户确认的 `keepFrom`。新建、扩格、同版式保存均传空值。普通保存必须保留原画格，
+  已有位置的替换须经逐格换图确认。
 - `generation/page/PageDraftCoordinator`：稳定 `DraftId`、单调 `sequence`、本地/草稿/正式
   三层下界、暂存应答乱序过滤、恢复已存草稿后继续递增、正式保存期间新输入保持脏；
   `beginEdit()` 在内存编辑发生时立即占用序号，`store(session, mark, edit)` 不重复占号，
@@ -32,11 +34,11 @@
   - 新页读取 `StructureService.order(PAGES)` 得到页序修订，建立空单格草稿；
   - 已有页读取 `AssetQueryService.detail`，核对 `Kind.PAGE`、可读性、`PageLayout` 和
     `linkRevision`；也支持只提供资产号时用 `summary.current` 定位当前版；
-  - 提供草稿号时调用 `DraftService.read`，恢复同一 `DraftId`、原编辑和 `sequence`；
-  - 没有显式草稿号时用 `DraftService.list` 按 `savedAt` 倒序、`DraftId` 升序选择该页最新
-    页面草稿；最新稿读失败或不是版式稿时不会静默新建另一份草稿；
-  - 正式保存构造 `PageEdit`（新页带 `orderRevision`，已有页带 `base/linkRevision`），
-    使用 `Write.submitted = coordinator.submitMark()` 调用 `savePage`；
+  - 指定页版时按确切 `Ref` 读取并核对身份，普通指定版本视图只读，不写草稿。计划步骤另行校验。
+  - 显式恢复按 `DraftId` 核对稿件类型和基准。当前页通过 `PageDraftLookup` 分页查找基于当前页版的
+    最新 `PageEdit`，跳过换图与页序草稿。读取失败直接报告。
+  - 开始校验画格前，`PageSubmission` 即冻结表单、`Write` 和 `PageEdit`，包括操作号、草稿序号、
+    会话、页版及修订、可选计划步骤。提交和核对均沿用原快照。
   - 仅在回执键为本项目 `SAVE_PAGE` 本次操作时调用 `formalSaveSucceeded`；`CHECK`、
     `FAILED`、调用异常或未知结果不清稿，不推进正式下界。
   - `reconcileSaved` 按原 `OperationId` 查询 `AssetCommandService.receipt`：外层查询失败、
@@ -52,17 +54,16 @@
   `ImageHandle`，空槽跳过，不可读原图返回失败，不直接访问项目文件。
 - `PageDraftCoordinator.discard`：仅在明确放弃后调用 `DraftService.discard`，成功后会话
   进入终止态；之后 `beginEdit`/`store` 被拒绝，不能把旧稿重新写回。
-- `PageTab` / `PageTabProvider`：`View.PAGE` 的 JavaFX 页签工厂；包含页名、版式下拉
-  （单格→双格显式选择保留位置、有图缩格拒绝）、画格选择（FRAME + LAYOUT 当前版）、
-  等比预览、暂存草稿、正式保存、按原操作号核对、离开前保存/放弃/取消确认、确认后
-  `discardConfirmed`。所有异步查询/图像读取在 FX 线程外完成，结果按 load/preview
-  generation 丢弃迟到回包；图像解码在 `CompletableFuture` 工作线程完成后才回 FX 绑定。
+- `PageTabProvider` 提供 `View.PAGE` 页签。可编辑页支持版式切换、确切画格版选择、等比预览、
+  手动暂存与自动暂存、正式保存、原键核对、离开保护。默认输入停顿 800 毫秒或持续输入 5 秒后暂存。
+  `FramePicker` 按名称搜索，分页查询正式画格和历史版本，明确选定后才加载原图。
+  传入 `PageTools` 后可从页签打开换图、页序和 PNG 导出对话框。
 - `PageEditHistory`：页签的撤销/重做快照栈（上限 100，新编辑清空 redo）；恢复只取旧内容的
   名称、布局、`keepFrom`，正式基准和共享 Draft 协调器始终取当前表单，保存后撤销不能复活
   旧 `base`。`PageTab` 的撤销/重做按钮与 `TabAction.UNDO/REDO` 都会调用 `beginEdit()` 占
   新序号，旧快照失去 redo 后不可恢复。
 
-## 本地测试证据
+## 原分支测试记录
 
 ```text
 .\mvnw.cmd -o -B -ntp -pl generation -am test
@@ -109,12 +110,8 @@
 该冒烟只证明真实 JavaFX 窗口的初始加载与页名编辑事件驱动，不验证实际画格选图、预览
 解码、暂存、正式保存、离开确认或真实 Core。临时启动器未提交，窗口已关闭。
 
-## 尚未完成（B-S2-02 仍未验收）
+## #31 联验与交接
 
-- `PageTabProvider` 尚未在冻结的 app 中注册；只有假端口窗口冒烟截图，尚无 app 内真实
-  页稿窗口操作录屏。画格选择当前只提供每张画格的当前正式版，缓存/共享解码预算尚未接入。
-- 没有接入真实 Core `DraftService`/`savePage` 的临时项目联验（需要 CORE-S2-01/S1-06
-  或组长提供的页面写替身）。
-- 自动暂存周期尚未实现，需按详设与 A/工作台共用 800ms/5s 基准后确认。
-- `PageTab` 尚无自动暂存定时器，也尚未在真实 Core 项目上走完
-  打开→改版式→暂存→保存→关闭/恢复/放弃的手工联验流程。
+`PageIntegrationTest` 在临时 SQLite 项目覆盖新建、两种位置扩格、有图缩格、在途输入、原键核对与重启。
+`PageWorkbenchProbe` 在测试装配中检查历史版本只读、自动暂存与窄窗操作。正式工作台仍由组长注册
+`PageTabProvider` 并传入项目服务与暂存周期。共享解码预算和跨平台原生手工验收仍待确认。

@@ -1,6 +1,8 @@
-# B-S4-08 页序移动与冲突（后台增量）
+# B-S4-08 页序移动与冲突
 
 2026-12-30 · 张赵翔（角色 B） · 分支 `feature/B-S4-08` · 基于 `feature/B-S2-05@3761392`
+
+> 保留原分支基线和当时的测试记录。#31 集中修订后的联验、限制与装配步骤见[模块 B 页面集成记录](b-page-integration-revision.md)。
 
 ## 代码框架与工程知识点
 
@@ -26,11 +28,9 @@
   coordinator 的 localSequence。
 - `PageOrderService`：
   - `open(session)`：读 PAGES `Order`，新建稳定 DraftId 的 coordinator，local=members；
-  - `restore(session, draftId)`：`DraftService.read` 读回整序草稿，用原 DraftId 和
-    DraftHead.sequence 重建 coordinator，local=草稿成员并视为 staged；
-  - `latestPageOrderDraft(session)`：通过 `DraftService.list(Window,null)` 后逐条
-    `read`，只读查找最近可读的 `PageOrder` 草稿（按 savedAt 倒序），返回其 DraftHead
-    供重开 UI 找到同一 DraftId；空列表返回 `OK(Optional.empty())`，不写任何状态；
+  - `restore` 按原草稿号读回 `PageOrder`，核实身份与正式编排，保留原修订、序号和本地成员顺序。
+  - `latestPageOrderDraft` 沿用请求号、`nextOffset` 和修订逐批查找。先跳过其他种类和已有页版基准的草稿，
+    再检查正文类型。找到最新整序稿就停止，读取失败返回错误。修订失效时只从头重读一次。
   - `move(editing, from, to)`、`reorder(editing, local)`：完整置换校验后 `beginEdit` +
     暂存 PageOrder，成功时返回 staged=`stagedRevision=revision, stagedSequence=mark.sequence`；
   - `submit(editing, operationId)`：未 staged/序号不匹配/已放弃不调用 Core；
@@ -38,13 +38,14 @@
     `Receipt.key == OpKey(project, ORDER_PAGES, opId)` 且 `structureRevision` 非空，更新
     revision/members 并 `formalSaveSucceeded(mark)`，返回 `PageOrderSubmission`；
     `CHECK` 原样返回，`UNKNOWN`/key 错/无结构修订均不推进；
+  - `reconcile` 以原编辑快照和操作号查询回执，待核对时阻止换号提交。成功的快照也不能再次提交。
   - `reload(editing)`：只重读 `Order`，替换 revision/members，不改本地次序；
     保留旧 `local` 并清空 staged 标记，避免用冲突前的 mark 穿过确认。
   - `acceptCurrentOrder(editing)`：仅由用户显式调用，接受重载后的当前完整成员集合并把
     `local` 设为该集合（保留同 DraftId/coordinator，清 staged）；`reload` 本身绝不自动调用它。
 - `PageOrderSubmission`：成功后的下一编辑态（新 revision）与本次 Receipt。
 
-## 本地测试证据
+## 原分支测试记录
 
 `PageOrderServiceTest` 11 项（fake StructureService/DraftService）：
 
@@ -76,12 +77,9 @@
 本测试只用 fake 端口，不是与真实 Core `StructureService.reorderPages` 的联验；也未跑
 UI 编号列表/翻页预览的实窗测试。
 
-## 尚未完成（B-S4-08 未验收）
+## #31 联验与交接
 
-- 没有编号列表与上移/下移按钮的 JavaFX 绑定、选中页预览、冲突差异面板；本增量只有
-  `PageOrderService` 状态层。
-- 已有显式 `acceptCurrentOrder` 作为成员变化后的“接受当前页序”服务入口，但没有 JavaFX
-  差异面板/放弃入口，也没有与 `reload` 提示的绑定。
-- 未接 `PlanHandoffCoordinator`/TaskManager；没有真实 `StructureService.reorderPages` 的
-  并发、重开和同号幂等联验，也未运行 B-DD-T17 的真 Core 部分。
-- 未改页面样式、页版、画格引用；这些应由 Core 的原子事务验证。
+`PageOrderDialog` 提供带正式页码的排列列表、上移和下移、自动暂存、核对、再次暂存和正式保存。
+成员发生变化后须由用户选择是否接受当前正式页序。`PageIntegrationTest` 验证重启后跨过 105 条较新草稿、
+按原序号恢复、并发改序冲突与新增页后的重新确认。`PageWorkbenchProbe` 在测试装配中完成实窗调序。
+正式入口由组长装配 `PageTools`。弹窗未提供选中页图像预览或独立的全局页序导航。

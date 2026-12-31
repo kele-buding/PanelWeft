@@ -1,6 +1,8 @@
-# B-S2-04 导出冻结预检与样稿确认（后台增量）
+# B-S2-04 导出冻结预检与样稿确认
 
 2026-12-30 · 张赵翔（角色 B） · 分支 `feature/B-S2-04` · 基于 `feature/B-S2-03@079388b`
+
+> 保留原分支基线和当时的测试记录。#31 集中修订后的联验、限制与装配步骤见[模块 B 页面集成记录](b-page-integration-revision.md)。
 
 ## 代码框架与工程知识点
 
@@ -10,10 +12,11 @@
 - **两次冻结 + 摘要指纹**：把范围、`orderRevision`、`sampleRequired`、逐页
   `number/page/layout/originals` 及 `unresolved` 的 issue id/revision/state 映射为不可变
   `ExportFingerprint`。用户确认时重新 freeze，任何字段变化都要求重新预览。
-- **lease 生命周期**：预览逐张用 `ResourceService.acquire(ReadImage(...ReadUse.EXPORT,
-  lease))` 校验并立即关闭每个 `ImageHandle`，无论成功失败最终都 `releaseExport`。
-  确认拒绝/变化分支也会释放新 lease；确认成功保留新 lease 交给后续渲染，并在
-  `releaseConfirmation(...)` 中由调用方释放。
+- **租约交接**　预览逐张核实原件，关闭流和句柄后尝试释放租约。二次冻结通过且确认结果送达时，
+  租约交给 `ExportConfirmation`。调用方可将其交给 `inspect` 或 `inspectDefault`，
+  也可直接调用 `releaseConfirmation` 放弃，三者只能选择一次。错误会话无权接管。
+- **异步取消**　外部取消等待不打断内部清理。取消前已取得或随后才返回的本会话租约，
+  在没有成功交付时由预检流程释放。释放失败与业务错误一并报告，接收方已关闭时记录诊断。
 - **先确认后输出**：`sampleRequired` 的冻结快照必须由用户另行确认“这是样稿”，未确认
   立即拒绝；变化返回 `CHECK/VERSION_CONFLICT`，不返回可用确认，更不输出文件。
 
@@ -26,16 +29,16 @@
   `sampleConfirmed`；构造时复核 fingerprint 与 snapshot 一致且样稿已确认。
 - `ExportPreflightService`：
   - `preview(session, range)`：freeze → 校验会话/页码连续/范围/完整槽位/原件数量 →
-    强制校验实际版式结构 → 逐张 acquire 并读流、关闭句柄 → finally release → 返回指纹；
+    强制校验实际版式结构 → 逐张 acquire 并读流、关闭句柄 → 尝试释放租约，成功后返回指纹。
   - 缺槽/空槽定位到“第N页+上格/下格/整页”；acquire 返回 `RESOURCE_BUSY`/
-    `RESOURCE_UNREADABLE` 时保留该 Code 并带位置；此前已读的句柄已关闭，lease 已释放；
+    `RESOURCE_UNREADABLE` 时保留错误码和格位。此前取得的句柄均已关闭，流程继续尝试释放租约。
   - `confirm(session, range, previous, sampleConfirmed)`：重新 freeze → 校验结构与
     指纹 → 若变化返回 `CHECK/VERSION_CONFLICT` 并释放新 lease → 样稿未确认返回
     `FAILED/STATE_CONFLICT` 并释放 → 重新 acquire 全部原件 → 返回确认；只有全 OK 才把
     新 lease 留给渲染阶段；
-  - `releaseConfirmation(...)` 释放成功确认的 lease。release 失败不会被忽略。
+  - `releaseConfirmation` 仅释放尚未交给目标检查的确认租约，失败返回实际错误。
 
-## 本地测试证据
+## 原分支测试记录
 
 ```text
 .\mvnw.cmd -o -B -ntp -pl generation -am test
@@ -56,15 +59,12 @@
 结果：`generation` 102 项、根工程 clean verify 639 项通过，失败/错误/跳过均为 0。
 测试使用 `AssetQueryService`/`ResourceService` 替身，不是实际 Core 真快照联验。
 
-## 尚未完成（B-S2-04 未验收）
+## #31 联验与交接
 
-- 尚无 PNG 逐页渲染、临时文件回读、`PlatformService.inspectOutput` 覆盖确认、
-  `publish/abandon` 和输出清单；这些属于 B-S2-05。
-- 预检读入了 ImageHandle.stream 全部字节并校验非空，但没有做像素解码后的实际宽高
-  复核；最终渲染阶段仍需用真实解码器核对实际尺寸。
-- 没有 JavaFX 预览/确认页面、样稿标记与操作提示；也没有和真实 Core
-  `freezeExport`、真实 `ResourceService.acquire(EXPORT)/releaseExport` 联验。
-- `sampleRequired` 与 range 的显示、覆盖目标确认和重新预览的用户交互未实现。
+`ExportDialog` 支持全项目或指定页码范围、预检摘要、待处理影响提示、单独样稿确认和逐文件覆盖确认。
+预检核实原件可读性，实际解码与像素尺寸检查由 `PngPageRenderer` 完成。
+`PageIntegrationTest` 使用真实冻结和资源服务验证二次冻结变化、拒绝普通导出及确认后导出样稿。
+正式工作台需装配 `PageTools`，发布及清理见[逐页 PNG 渲染](d3d-png-render.md)。
 
 ## CI 重跑记录（2026-12-30）
 

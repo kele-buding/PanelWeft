@@ -1,6 +1,8 @@
-# B-S2-05 逐页 PNG 渲染（后台增量）
+# B-S2-05 逐页 PNG 渲染
 
 2026-12-30 · 张赵翔（角色 B） · 分支 `feature/B-S2-05` · 基于 `feature/B-S2-04@65e9aec`
+
+> 保留原分支基线和当时的测试记录。#31 集中修订后的联验、限制与装配步骤见[模块 B 页面集成记录](b-page-integration-revision.md)。
 
 ## 代码框架与工程知识点
 
@@ -13,7 +15,7 @@
 - **导出租约读图**：每格 `ResourceService.acquire(new ReadImage(resource, ReadUse.EXPORT,
   null, null, snapshot.lease()))`，每个 `ImageHandle` 和 `InputStream` 都是
   try-with-resources；逐格读、解码、关闭，不跨格持有句柄。渲染器本身不调
-  `releaseExport`，由上层确认/导出流程在 finally 释放。
+  `releaseExport`，由持有确认或导出计划的流程统一清理。
 - **像素核对**：`ImageHandle.info()` 的 `Access.AVAILABLE`、宽、高必须与 `ImageIO` 实际解码
   尺寸一致；不一致、空流、不能解码、非本快照页、布局不完整均返回失败，不输出部分 PNG。
 - **页码**：页码来自 `ExportPage.number`，不是循环下标；在底部页码带按字体度量水平/垂直
@@ -32,11 +34,11 @@
   - 只从传入的 snapshot 找页；`render(session, snapshot, page, profile)` 与按 page.number
     查页的 `render(session, snapshot, pageNumber, profile)`；
   - `RenderedPng(number, width, height, geometry, pngBytes)`，bytes 防御性复制；
-  - 逐槽 acquire EXPORT lease，解码尺寸与 `ImageInfo` 一致才合成；`ImageIO.write("png")`；
+  - 按快照租约逐槽读取，解码尺寸与 `ImageInfo` 一致才合成。PNG 编码写入 `pHYs` 分辨率。
   - 失败消息带“第N页上格/下格/整页”定位；先读的后一格失败时，已取句柄已 try-with 关闭。
   - 仅返回内存字节，**不写临时/最终文件，不 publish，不释放 snapshot lease**。
 
-## 本地测试证据
+## 原分支测试记录
 
 `PageRendererTest` 3 项：
 
@@ -70,26 +72,24 @@
   exists、stamp、temporary）与冻结 `ExportPage` 一一对应，并绑定 session、confirmation、
   profile。`inspectDefault` 只用 `PlatformService.exportDirectory` 的授权目录，建议文件名
   `PanelWeft-样稿-0001.png` / `PanelWeft-成品-0001.png`（页码来自 ExportPage.number）。
-- `ExportBatch`：逐文件 `FileOutcome(pageNumber, path, state, problem)`，状态
-  `PUBLISHED/FAILED/NOT_PUBLISHED/UNKNOWN`，另有整体 `failure` 与 `leaseReleased`；
-  `allPublished()` 只在全部 PUBLISHED 且 lease 已释放时为 true。
-- `ExportService`：
-  - `inspect` / `inspectDefault`：逐页调用 inspectOutput 取得临时文件与 stamp；任一检查失败
-    时对已取得的 seen 顺序 `abandon` 并释放 snapshot lease，返回失败、不泄漏 grant；
+- `ExportBatch` 逐项区分 `PUBLISHED`、`FAILED`、`NOT_PUBLISHED`、`UNKNOWN`。
+  `failure` 保留主错误与清理提示，`cleanupFailures` 记录每项失败。全部发布且清理成功、
+  `leaseReleased` 为真时，`allPublished()` 才为真。
+- `ExportService`
+  - 合法会话的 `inspect` 或 `inspectDefault` 一次性接管确认。目录、路径、数量、重复目标、
+    逐页授权任一步失败，或计划未能送达时，`ExportCleanup` 逐项调用 `abandon` 并尝试释放租约。
+    单项失败不会中断后续清理。成功交付后由 `ExportPlan` 持有租约与授权。
   - `publish(session, plan, overwriteConfirmedStamps)`：每个 `seen.exists()` 的 stamp 都
     必须由调用方明确列入确认集，否则整批返回 FORBIDDEN、零 target 写入，并 abandon 全部
     临时；随后逐页渲染到 `seen.temporary()`，回读字节与 PNG 解码尺寸，全部通过后才按页序
     逐件 `platform.publish(session, temporary, seen, seen.exists())`；
-  - 第二页 publish 失败时停止：此前 PUBLISHED、当前 FAILED/UNKNOWN、后面 NOT_PUBLISHED
-    逐文件列出；明确 FAILED 的当前页和后面页调用 abandon，已发布文件不撤销，lease 在
-    所有出口 finally 释放；UNKNOWN/PENDING 不废弃原 seen 临时，留待原份核对；
-  - 协作取消：带 `BooleanSupplier` 的 publish 重载只在整页渲染前/每次 publish 前检查，
-    不打断进行中的 publish；取消后前面已发布文件保留、当前及之后 NOT_PUBLISHED 并 abandon，
-    返回 CANCELLED 并释放 lease；
-  - `cancel`：授权尚未返回时对所有 target 调用 abandon 并释放 lease。
+  - 任一页发布失败即停止。保留已发布文件，回收失败和未发布项的授权。结果不明项保留核对证据，
+    不调用 `abandon` 或重新发布。最后尝试释放租约，并报告逐文件状态及清理失败。
+  - `publish` 和 `cancel` 只能接管同一计划一次。发布前取消会清理全部未用授权。
+    发布期间采用协作取消，等待已开始的单次发布返回，再停止后续操作。
   - 导出目录/文件名仅是 B 内部建议规则；最终授权仍由 `PlatformService.inspectOutput` 判断。
 
-### 本轮测试
+### 原分支发布测试记录
 
 `ExportServiceTest` 10 项：
 
@@ -114,14 +114,9 @@
 失败/错误/跳过均为 0。测试使用 `PlatformService`/`ResourceService` 替身与临时目录，不替代
 app 的 `OutputPlatform` 真件验证。
 
-## 尚未完成（B-S2-05 未验收）
+## #31 联验与交接
 
-- 没有把 `PageRenderer` 接入 PageTab 预览：现有预览仍用 JavaFX ImageView + 同一
-  PagePreviewGeometry；字号/字体/背景/页码函数尚未真正同一实现。
-- 没有 TaskManager/导出标签页与逐步进度；`ExportService` 已提供布尔取消检查与整单 cancel，
-  但还没有与 UI 按钮/TaskManager 的取消令牌对接。
-- 没有针对 UNKNOWN publish 的“按原 OutputTarget 重新核对/重试”编排；当前保留临时与 grant，
-  需上层按平台凭据处理，不能换新号绕过。
-- 未与真实 Core `freezeExport`、真实 `ResourceService.acquire(EXPORT)` 及 app
-  `OutputPlatform.inspectOutput/publish/abandon` 联验；未完成 D4 断网正式页输出、
-  D5 真件保护或跨平台独立查看器验证。
+`PageIntegrationTest` 使用真实 `OutputPlatform`、`ResourceService` 和临时 SQLite 项目，
+覆盖范围导出、PNG 回读、并发修改目标、部分发布后取消与项目关闭。
+`ExportDialog` 可确认覆盖、取消和查看逐文件结果。页签预览和 PNG 仍共用几何计算，绘制器各自独立。
+正式工作台注册、全局任务进度和结果不明文件的人工核对流程仍待组长接入，跨平台独立查看器尚未实测。

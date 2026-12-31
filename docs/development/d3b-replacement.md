@@ -1,11 +1,13 @@
-# B-S2-03 逐格核对与换图（后台增量）
+# B-S2-03 逐格核对与换图
 
 2026-12-30 · 张赵翔（角色 B） · 分支 `feature/B-S2-03` · 基于 `feature/B-S2-02@d3987cd`
 
+> 保留原分支基线和当时的测试记录。#31 集中修订后的联验、限制与装配步骤见[模块 B 页面集成记录](b-page-integration-revision.md)。
+
 ## 代码框架与工程知识点
 
-- **依赖方向**：新增的 `generation.page` 代码只依赖 `core-api` 冻结端口和 B 自己的
-  `PageDraftCoordinator`。不依赖 `core`、`asset-editor` 或 `app` 实现，不直接读取 Core 表或资源。
+- **依赖方向**　换图通过 `core-api` 端口调用项目服务，弹窗复用 `ui-common` 组件与主题。
+  本模块不依赖 `core`、`asset-editor` 或 `app` 实现，不直接读取资源或项目表。
 - **只读提示，权威在 Core**：逐格旧版取当前 `Detail.content` 的 `PageLayout`；新版只取
   `AssetQueryService.versions(Purpose.LAYOUT)`；原因只取 `DependencyService.impacts` 返回的
   `Issue.positions`。B 不用资源号、图片相同或目标版猜另一个格位。
@@ -23,24 +25,24 @@
 
 ## 已实现
 
-- `ReplacementHints`：页引用、`linkRevision`、`PageLayout`、Core `Issue` 列表与逐格
-  `PositionHint(actual, versions, causes)`。
+- `ReplacementHints` 将实际页版、引用修订、版式、原因和逐格候选绑定到查询会话。
 - `IssueHintAssembler`：将 page detail、impact batch、按资产归并的版本列表组装为逐格提示；
   仅将 `Issue.positions` 中的 `TOP/BOTTOM/FULL`（大小写无关）归到对应槽，未知字符串不猜。
 - `ReplacementService`：
-  - `loadHints(Session, Ref page)`：detail → impacts → 每个实际画格资产的 `versions(LAYOUT)`；
-    相同资产（同图出现在两格）只查一次；任一读失败返回失败，不显示空清单；
+  - `loadHints` 核对当前页版、实际格位和影响。版本查询按资产复用，沿用请求号和修订继续分页。
+    失效时丢弃旧批次，从首批重读一次。重复失效或读取失败时向调用者报告。
+  - `latestSwapDraft` 只查该页版的换图稿。`restore` 保留原草稿号与序号，重查页面、原画格、
+    替换候选和其他决定对应的原因。版本、引用或决定依据已变化时保留原稿并阻止沿用旧预览。
   - `buildSwap(...)`：选中位置/原版/新版/其他决定校验，返回 `Swap`；
   - `issueDecision(...)`：从原 Issue 的字段生成 `Decision`，只允许用户显式 choice+非空理由；
   - `freeze(...)`：验证后占稳定草稿序号；
   - `preview(...)`：写 `DraftService.put(Swap)`，不调用正式写；
-  - `commit(...)`：`replaceSlots(Write, Swap)`，核验 `REPLACE_SLOTS` 回执，成功才推进；
-  - `reconcile(...)`：原 `OperationId` 查 `receipt`，不重提，外层失败/查空/未决保留状态；
-  - 支持将 `step` 原样写入 `Write.step`；B-S2-03 本轮没有计划交接 UI 集成。
+  - `commit` 核对会话和序号后调用 `replaceSlots`，仅匹配原操作键、草稿绑定和页面资产的回执能推进正式下界。
+  - `reconcile` 只查原键，待核对期间阻止再次提交。计划内提交保留 `Write.step`。
 - `ReplacementDraft`：冻结后的 hints/swap/submitted 标记，要求与当前 hints 的 page/linkRevision
   相同。
 
-## 本地测试证据
+## 原分支测试记录
 
 ```text
 .\mvnw.cmd -o -B -ntp -pl generation -am test
@@ -63,11 +65,9 @@
 结果：`generation` 96 项、根工程 clean verify 633 项通过，失败/错误/跳过均为 0。
 这些测试使用冻结接口替身，不是真实 Core 的 `DependencyService.impacts`/`replaceSlots` 联验。
 
-## 尚未完成（B-S2-03 未验收）
+## #31 联验与交接
 
-- 没有换图确认页/JavaFX 位置选择 UI，也没有接入 `PageTab`；当前只交付后台服务与纯模型。
-- 没有与真实 Core `DependencyService.impacts`、`AssetCommandService.replaceSlots` 的项目
-  联验；未确认真实 `Issue.positions` 字符串格式与版本列表排序。
-- 计划交接的 `Write.step` 参数虽已支持，但 `PlanHandoffCoordinator` 联验未做。
-- 同图两格换图后真实页版/历史页/未选原因保持由 Core 验证；当前测试只验证请求构造与本部门
-  状态推进，不替代 Core T18 断言。
+`ReplacementDialog` 支持逐格选择正式版本、查看影响、填写其他决定、暂存预览与确认提交。
+`PageIntegrationTest` 通过真实 Core 验证同图双格只改上格、明确保留下格、旧版可读和过期原因拒绝恢复。
+`PageWorkbenchProbe` 在测试装配中走通换图和页版刷新。正式入口随 `PageTools` 装配，
+跨模块计划交接和重启后待处理操作的交付确认由组长接入。
