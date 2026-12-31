@@ -337,7 +337,7 @@ public final class LauncherFinishProbe {
     private void replacedDuringRetry() throws Exception {
         var original = windows.root().resolve("未列入最近");
         var replacement = windows.root().resolve("同名替换项目");
-        try (var owner = new ProjectRuntime(windows.root().resolve("isolated"), List.of())) {
+        try (var owner = ProjectRuntime.production(windows.root().resolve("isolated"))) {
             var project = ok(owner.create(SampleProject.request(original)));
             ok(owner.create(SampleProject.request(replacement)));
             var context = ok(owner.open(null, project.id(), original));
@@ -389,7 +389,7 @@ public final class LauncherFinishProbe {
     public static void main(String[] args) throws Exception {
         if (args[0].equals("--hold")) {
             var flag = Path.of(args[2]);
-            try (var runtime = new ProjectRuntime(flag.resolveSibling("other-process"), List.of())) {
+            try (var runtime = ProjectRuntime.production(flag.resolveSibling("other-process"))) {
                 var context = ok(runtime.open(null, null, Path.of(args[1])));
                 Files.createFile(flag);
                 System.in.read();

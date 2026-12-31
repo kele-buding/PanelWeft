@@ -7,6 +7,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.panelweft.api.*;
 import org.panelweft.generation.api.GenerationPort;
+import org.panelweft.generation.candidate.CandidateWorkflow;
 import org.panelweft.generation.spi.CandidateParticipant;
 import org.panelweft.persistence.Migration;
 import org.panelweft.persistence.ProjectTransactions;
@@ -19,7 +20,8 @@ interface GenerationModule {
 
     record Services(ProjectTransactions transactions, AssetQueryService assets, AssetCommandService commands,
                     ResourceService resources, CandidateService candidates, UpdatePlanService plans,
-                    PlatformService platform, CredentialStore credentials, EventBus events) {}
+                    PlatformService platform, CredentialStore credentials, EventBus events,
+                    Supplier<Context> context, CandidateWorkflow.RetainCheck retainCheck) {}
 
     /** Keep the storage lifecycle and its binding methods out of the generation wiring. */
     static ProjectTransactions transactions(ProjectTransactions storage) {

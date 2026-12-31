@@ -1,6 +1,6 @@
 # 三方接入和联合验收条件
 
-2026-12-29 更新。[UI-01 与 A-S1、A-S2 联合验收](ui-01-integration.md)已在 PR #19 的正式工作台执行。INT-S3-04 完成组长侧独立开发，INT-S3-05、INT-S3-06 仍待三人同版复验。以[任务书](development-acceptance-plan.md#int-s3-04)、[冻结契约](../design/public-interface-contract-v1.0.md)和[已批首版范围](release-scope-review.md)为准。
+2026-12-30 更新。[UI-01 与 A-S1、A-S2 联合验收](ui-01-integration.md)已在 PR #19 的正式工作台执行。INT-S3-04 完成组长侧独立开发，INT-S3-05、INT-S3-06 仍待三人同版复验。以[任务书](development-acceptance-plan.md#int-s3-04)、[冻结契约](../design/public-interface-contract-v1.0.md)和[已批首版范围](release-scope-review.md)为准。
 
 ## 同步顺序
 
@@ -24,7 +24,7 @@
 
 ## A · 资产编辑
 
-[PR #18](https://github.com/kele-buding/PanelWeft/pull/18) 已合入 main 的 `0d520b8`。[PR #19](https://github.com/kele-buding/PanelWeft/pull/19) 以 `0e1ad06` 合并该基线，项目窗口各自通过 `EditorServices`、`AssetEditorModule.contributions()` 接入 A。以下状态仅适用于该集成分支。
+[PR #18](https://github.com/kele-buding/PanelWeft/pull/18) 已合入 main 的 `0d520b8`。[PR #19](https://github.com/kele-buding/PanelWeft/pull/19) 以 `0e1ad06` 合并该基线，项目窗口各自通过 `EditorServices`、`AssetEditorModule.contributions()` 接入 A。PR #19 已合入 main。
 
 - 欢迎窗口管理项目，工作台顶部项目名进入概览。旧项目导航、项目工具和常驻页不重复注册。A 的工具随资源树显示，新建设定与导入直达实际流程。每个窗口保留一个资产管理页。
 - 设定、草稿、正式版、历史只读、TXT、章节编辑和调序、整书保存、图片和画格导入、参考图、手修稿追加、原键核对已接通。纯资产编号与精确版复用前重新核对当前指针和编辑基准。详见[实窗路径 A～G](ui-01-integration.md)。
@@ -38,11 +38,11 @@
 
 ## B · 生成、候选与输出
 
-已核对 `feature/B-S1-01-02@68194f3` 与 `feature/B-S1-03-04@5abedf7`。后者与 main 共同祖先为 `f479f70`。复用 generation 迁移、GenerationRepository、任务与发送意图、候选预登记、图片适配接口和模拟提供方。实际参与端、完整任务端口、设置及业务页面尚缺。详见[接入示例、事务约束和百炼风险](candidate-integration.md)。B 接入 `SETTINGS` 时需要保留应用主题、布局和启动恢复选项，并统一设置页的提供者。
+[PR #20 的 App/Core 联验](b20-integration.md) 基于已合入 #19、#21～23 的 main。正式窗口按会话装配 Generation V2、真实仓储、模拟单图服务、CandidateParticipantImpl 和候选回执核对。GenerationPort 提供本地状态、原号登记核对、停稳及重开。完整外部未决恢复、真实服务配置、业务页面和采用仍待交付。详见[接入示例、事务约束和百炼风险](candidate-integration.md)。B 接入 `SETTINGS` 时需要保留应用主题、布局和启动恢复选项，并统一设置页的提供者。
 
 | 交接点 | B 须交付 | 验收样例 |
 | --- | --- | --- |
-| B-S3-01～02 | CandidateParticipant.attach、lock、link，按 task、attempt、candidate、资源和修订复核。接 ResourceService.prepare 和 CandidateService.retain/adopt | 两次确认只采纳第二张。输入与原稿同时过期要一次展示，确认后再变则重新核对。link 拒绝回滚，两边计数一致。 |
+| B-S3-01～03 | prepare、attach、retain 已联验。后续补 lock、link 和用户确认 adopt，按任务、尝试、候选、资源和修订复核 | 两次确认只采纳第二张。输入与原稿同时过期要一次展示，确认后再变则重新核对。link 拒绝回滚，两边计数一致。 |
 | B-S3-03～07、09 | GENERATE、TASK、CANDIDATE、FRAME、SETTINGS，GenerationPort.status/reconcile/quiesce/resume 与逐调用记录 | 候选已出但未采纳时后继继续等。未知不重发。已确认归档失败时只恢复本地保存。生成成功但下载失败记录交付失败，禁止自动再次付费。 |
 | B-S2-02～05、B-S3-10 | PAGE、EXPORT、PNG 逐页渲染、预览与启动时两次 freezeExport、原件读取、确切授权和逐文件发布、finally 释放 | 乙页上格换甲 V2，下格仍为丁 V1。移走原件后整批零发布，拒绝覆盖时目标字节不变。部分成功不得重发已完成文件。 |
 
@@ -50,7 +50,7 @@
 
 **离线手工链**　欢迎窗口和测试入口 DemoProject 共享 [SampleProject](../../app/src/main/java/org/panelweft/app/SampleProject.java)。样例在独立项目中保存小说、三章、人物场景、脚本、三分镜、手工 PNG 和两页。核实依赖后修改角色，保留丁图。VerificationRoundTest、PageOutputTest 和 PlanProbe 使用正式冻结、读取与释放，输出授权及中断恢复另做文件专项。A 的人机编辑链和 B 的 PNG 成品渲染、回读未接通。
 
-**模拟生成链**　[组合探针](combination/BCompatibilityTest.java) 在独立副本走 B 的真实预览、任务、发送意图和 MockImageProvider，验证重复提交只有一次派发。通过测试参与端衔接 Core 后正式采纳与重开，B 自有候选仍为 EXPECTED。另以 PlanAdoptionTest 和 PlanProbe 验证角色变更、影响、计划、候选、正式结果、指定格位换图、比较、重开。两段尚未串成三方应用内的一次操作。未改成员分支、未读密钥、未外发生成。
+**模拟生成链**　[联合测试](../../app/src/test/java/org/panelweft/app/CandidateIntegrationTest.java)已经用真实分镜、预览、模拟派发、图片落地、准备、联合登记及回执完成到 AVAILABLE 的闭环。[跨 JVM 测试](../../app/src/test/java/org/panelweft/app/GenerationRestartTest.java)验证丢回调、重开和项目隔离。原[组合探针](combination/BCompatibilityTest.java)、PlanAdoptionTest 和 PlanProbe 的采用段仍用受控参与端。正式采用、计划交接和指定格位换图尚待三方同版复演。
 
 ## D7～D11
 

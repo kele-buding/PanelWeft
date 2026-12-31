@@ -123,8 +123,9 @@ public final class ResponseStore {
     }
 
     public boolean matches(Path file, String expectedSha256, long expectedSize) throws IOException {
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
-                || Files.size(file) != expectedSize) {
+        if (!root.equals(file.getParent()) || !root.equals(root.toRealPath())
+                || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(file) != expectedSize || expectedSize > maxBytes) {
             return false;
         }
         return sha256(Files.readAllBytes(file)).equals(expectedSha256);
