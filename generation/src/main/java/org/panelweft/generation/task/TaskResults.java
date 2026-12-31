@@ -12,8 +12,8 @@ import org.panelweft.api.Result;
 import org.panelweft.api.Status;
 import org.panelweft.persistence.StorageException;
 
-/** Small result helper for task acceptance; codes used here map to FAILED. */
-final class TaskResults {
+/** Task results. Delivery uses the same storage failure classification as task acceptance. */
+public final class TaskResults {
     private TaskResults() {}
 
     static <T> Result<T> ok(T value) {
@@ -41,7 +41,7 @@ final class TaskResults {
         return new Result<>(failed.status(), null, failed.problem());
     }
 
-    static <T> Result<T> storageFailure(Throwable failure) {
+    public static <T> Result<T> storageFailure(Throwable failure) {
         Throwable cause = failure;
         while ((cause instanceof CompletionException || cause instanceof ExecutionException)
                 && cause.getCause() != null) {

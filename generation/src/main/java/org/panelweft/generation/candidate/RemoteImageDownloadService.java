@@ -23,6 +23,7 @@ import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
 import org.panelweft.generation.store.RemoteImageRecord;
 import org.panelweft.generation.store.TaskRecord;
+import org.panelweft.generation.task.TaskResults;
 
 /**
  * Downloads one provider reference without ever generating again. A failed GET leaves the remote
@@ -65,16 +66,16 @@ public final class RemoteImageDownloadService {
                                                              int attemptNo) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
-        return transactions.read(session, () -> load(session, taskId, attemptNo))
+        return CompletableFuture.completedFuture(session)
+                .thenCompose(current -> transactions.read(current, () -> load(current, taskId, attemptNo)))
                 .thenCompose(loaded -> {
                     if (loaded.status() != Status.OK) {
                         return completed(CandidateResults.<CandidateRecord>copyFailure(loaded));
                     }
                     return downloadLoaded(session, loaded.value());
                 })
-                .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                        "图片下载失败"))
-                .toCompletableFuture().minimalCompletionStage();
+                .exceptionally(TaskResults::storageFailure)
+                .minimalCompletionStage();
     }
 
     private CompletionStage<Result<CandidateRecord>> downloadLoaded(Session session,
@@ -172,13 +173,10 @@ public final class RemoteImageDownloadService {
 
     private CompletionStage<Result<CandidateRecord>> fetch(Session session,
                                                            DownloadContext context, UUID claim) {
-        CompletionStage<Result<RawImage>> fetched;
-        try {
-            fetched = fetcher.fetch(context.remote().sourceUrl(), context.remote().media());
-        } catch (RuntimeException failure) {
-            fetched = CompletableFuture.completedFuture(
-                    CandidateResults.failed(Code.PROVIDER_UNAVAILABLE, "图片下载失败"));
-        }
+        // Only errors from the GET itself are download failures. Writes have their own outcome.
+        var fetched = CompletableFuture.completedFuture(context.remote())
+                .thenCompose(remote -> fetcher.fetch(remote.sourceUrl(), remote.media()))
+                .exceptionally(failure -> CandidateResults.failed(Code.PROVIDER_UNAVAILABLE, "图片下载失败"));
         return fetched.thenCompose(result -> {
             if (result.status() != Status.OK) {
                 return fetchFailed(session, context, claim, result);
@@ -227,7 +225,8 @@ public final class RemoteImageDownloadService {
                     }
                     return CandidateResults.ok(Unit.DONE);
                 }, result -> result.status() == Status.OK)
-                .thenApply(saved -> CandidateResults.copyFailure(failure));
+                .thenApply(saved -> CandidateResults.copyFailure(
+                        saved.status() == Status.OK ? failure : saved));
     }
 
     private CompletionStage<Result<CandidateRecord>> recoverStored(
@@ -244,8 +243,10 @@ public final class RemoteImageDownloadService {
     }
 
     private CompletionStage<Result<CandidateRecord>> finishAfterLanding(
-            Session session, org.panelweft.api.CandidateId candidateId, UUID claim,
+            Session session, CandidateId candidateId, UUID claim,
             Result<CandidateRecord> landed) {
+        // An uncertain commit may already have stopped the writer. Reconcile before releasing.
+        if (landed.status() == Status.UNKNOWN) return completed(landed);
         return transactions.write(session, () -> {
                     CandidateRecord candidate = repository.findCandidate(session, candidateId);
                     boolean stored = candidate != null && candidate.downloadedSha256() != null

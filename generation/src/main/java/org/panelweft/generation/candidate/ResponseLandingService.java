@@ -32,6 +32,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.ProjectTxSupport;
 import org.panelweft.generation.store.TaskRecord;
+import org.panelweft.generation.task.TaskResults;
 
 /**
  * Lands one direct response into B's private response store and lets Core prepare it. B never
@@ -155,8 +156,7 @@ public final class ResponseLandingService {
                     .thenCompose(loaded -> loaded.status() == Status.OK
                             ? action.apply(loaded.value())
                             : completed(CandidateResults.<CandidateRecord>copyFailure(loaded)))
-                    .exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                            "响应落地或恢复失败"));
+                    .exceptionally(TaskResults::storageFailure);
             // Cancelling a caller's wait must not release a still-running writer.
             return operation.whenComplete((result, failure) -> ACTIVE.remove(key))
                     .toCompletableFuture().minimalCompletionStage();
@@ -654,8 +654,7 @@ public final class ResponseLandingService {
                     ? CandidateResults.<CandidateRecord>failed(Code.PERSISTENCE_ERROR,
                     "候选记录缺失")
                     : CandidateResults.ok(candidate);
-        }).exceptionally(failure -> CandidateResults.failed(Code.PERSISTENCE_ERROR,
-                "候选读取失败"));
+        }).exceptionally(TaskResults::storageFailure);
     }
 
     private static <T> CompletionStage<Result<T>> completed(Result<T> result) {
