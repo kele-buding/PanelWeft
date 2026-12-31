@@ -122,7 +122,7 @@ public final class PagePreviewLoader {
                         return completed(PageResults.<LoadedPage>copyFailure(result));
                     }
                     Detail value = result.value();
-                    if (value == null || value.kind() != Kind.FRAME
+                    if (value == null || !slot.frame().equals(value.info().ref()) || value.kind() != Kind.FRAME
                             || !(value.content() instanceof ImageContent content)
                             || value.info().content() != Access.AVAILABLE
                             || !value.info().ability().readable()) {
@@ -161,12 +161,12 @@ public final class PagePreviewLoader {
                         return PageResults.<LoadedImage>copyFailure(result);
                     }
                     ImageHandle handle = result.value();
-                    if (handle == null || handle.info() == null) {
+                    if (handle == null) {
                         return PageResults.failed(Code.PERSISTENCE_ERROR, "画格读取没有返回图像");
                     }
                     try (handle) {
                         ImageInfo info = handle.info();
-                        if (info.access() != Access.AVAILABLE) {
+                        if (info == null || !resource.equals(info.id()) || info.access() != Access.AVAILABLE) {
                             return PageResults.failed(Code.RESOURCE_UNREADABLE,
                                     "画格原件不可读");
                         }

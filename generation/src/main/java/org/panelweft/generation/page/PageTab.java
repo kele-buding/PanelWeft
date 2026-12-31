@@ -5,7 +5,6 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -13,9 +12,12 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
+import javafx.animation.Animation;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Group;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ChoiceDialog;
@@ -26,41 +28,42 @@ import javafx.scene.control.TextField;
 import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.Pane;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Rectangle;
+import javafx.util.Duration;
+import javafx.util.StringConverter;
 
-import org.panelweft.api.Access;
 import org.panelweft.api.AssetQueryService;
-import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
+import org.panelweft.api.Draft;
 import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftMark;
-import org.panelweft.api.Filter;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Layout;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.PageEdit;
 import org.panelweft.api.PageLayout;
+import org.panelweft.api.PageOrder;
 import org.panelweft.api.Position;
-import org.panelweft.api.Purpose;
 import org.panelweft.api.Query;
 import org.panelweft.api.Ref;
 import org.panelweft.api.ResourceService;
 import org.panelweft.api.Result;
-import org.panelweft.api.Session;
 import org.panelweft.api.Slot;
 import org.panelweft.api.Status;
-import org.panelweft.api.Summary;
+import org.panelweft.api.Swap;
 import org.panelweft.api.Unit;
-import org.panelweft.api.Window;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.TabAction;
+import org.panelweft.ui.Ui;
 import org.panelweft.ui.View;
 import org.panelweft.ui.Workbench;
 import org.panelweft.ui.WorkspaceTab;
@@ -86,7 +89,19 @@ public final class PageTab implements WorkspaceTab {
     private final VBox statusBox = new VBox(4);
     private final Label status = new Label();
     private final Label previewStatus = new Label();
-    private final StackPane pagePane = new StackPane();
+    private final Pane pagePane = new Pane();
+    private final Label version = Ui.label("", "muted");
+    private final PauseTransition pause;
+    private final PauseTransition continuous;
+    private final PageTools tools;
+    private final FlowPane actions = new FlowPane(6, 6);
+    private final Button replace = new Button("逐格换图…");
+    private final Button order = new Button("页序…");
+    private final Button export = new Button("导出 PNG…");
+    private Draft otherDraft;
+    private boolean inDialog;
+    private boolean discarding;
+    private long confirmedDiscard = -1;
     private final Button draftButton = new Button("暂存草稿");
     private final Button saveButton = new Button("保存页稿");
     private final Button reconcileButton = new Button("核对原保存");
@@ -105,11 +120,16 @@ public final class PageTab implements WorkspaceTab {
     private boolean updatingFields;
     private boolean disposed;
     private boolean discarded;
-    private OperationId pendingOperation;
-    private DraftMark pendingSubmitted;
+    private PageSubmission pending;
 
     PageTab(Location target, PageEditService service, AssetQueryService queries,
-            ResourceService resources, Workbench workbench) {
+            ResourceService resources, Workbench workbench, PageTools tools,
+            long pauseMillis, long continuousMillis) {
+        this.tools = tools;
+        pause = new PauseTransition(Duration.millis(pauseMillis));
+        continuous = new PauseTransition(Duration.millis(continuousMillis));
+        pause.setOnFinished(e -> autoStore());
+        continuous.setOnFinished(e -> autoStore());
         this.location = target;
         this.service = service;
         this.queries = queries;
@@ -120,7 +140,21 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private void build() {
+        nameField.setId("page-name");
+        layoutBox.setId("page-layout");
+        version.setId("page-version");
+        draftButton.setId("page-draft");
+        saveButton.setId("page-save");
+        undoButton.setId("page-undo");
+        redoButton.setId("page-redo");
         nameField.setPromptText("页面名称");
+        nameField.setMinWidth(66);
+        layoutBox.setConverter(new StringConverter<>() {
+            @Override public String toString(Layout value) {
+                return value == Layout.SINGLE ? "单格" : "上下双格";
+            }
+            @Override public Layout fromString(String value) { throw new UnsupportedOperationException(); }
+        });
         HBox.setHgrow(nameField, Priority.ALWAYS);
         layoutBox.getItems().setAll(Layout.values());
         layoutBox.setPrefWidth(130);
@@ -134,64 +168,197 @@ public final class PageTab implements WorkspaceTab {
         reconcileButton.setOnAction(event -> reconcilePending());
         undoButton.setOnAction(event -> execute(TabAction.UNDO));
         redoButton.setOnAction(event -> execute(TabAction.REDO));
-        draftButton.getStyleClass().add("primary");
-        HBox bar = new HBox(8, new Label("页名"), nameField, new Label("版式"), layoutBox,
-                undoButton, redoButton, draftButton, saveButton, reconcileButton);
-        bar.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(nameField, Priority.ALWAYS);
+        saveButton.getStyleClass().add("primary");
+        var bar = Ui.row(6, new Label("页名"), nameField, layoutBox);
+        actions.getChildren().addAll(undoButton, redoButton, draftButton, saveButton, reconcileButton);
+        if (tools != null) {
+            replace.setId("page-swap");
+            order.setId("page-order");
+            export.setId("page-export");
+            replace.setOnAction(e -> withDialog(this::replaceSlots));
+            order.setOnAction(e -> withDialog(this::changeOrder));
+            export.setOnAction(e -> withDialog(() -> ExportDialog.show(root, location.session(),
+                    tools.preflight(), tools.exports(), PROFILE)));
+            actions.getChildren().addAll(replace, order, export);
+        }
+        actions.setPrefWrapLength(340);
 
-        slotBox.setPrefWidth(230);
-        slotBox.setMinWidth(210);
+        slotBox.setPrefWidth(178);
+        slotBox.setMinWidth(118);
         slotBox.setPadding(new Insets(0, 0, 0, 12));
 
         pagePane.setMinSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         pagePane.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         pagePane.setStyle("-fx-background-color: " + PROFILE.background()
                 + "; -fx-border-color: #c6ccd6;");
-        ScrollPane scroll = new ScrollPane(pagePane);
-        scroll.setFitToWidth(true);
-        scroll.setPannable(true);
-        StackPane center = new StackPane(scroll);
-        center.setPadding(new Insets(10));
+        var paper = new Group(pagePane);
+        var center = new StackPane(paper);
+        center.setMinSize(0, 0);
+        // Keep the entire sheet visible in compact workbench layouts.
+        var fit = javafx.beans.binding.Bindings.createDoubleBinding(() -> Math.max(0.01, Math.min(1,
+                Math.min((center.getWidth() - 12) / (PROFILE.width() * PREVIEW_SCALE),
+                        (center.getHeight() - 12) / (PROFILE.height() * PREVIEW_SCALE)))),
+                center.widthProperty(), center.heightProperty());
+        pagePane.scaleXProperty().bind(fit);
+        pagePane.scaleYProperty().bind(fit);
 
         status.setWrapText(true);
         previewStatus.setWrapText(true);
-        previewStatus.setStyle("-fx-text-fill: #64748b;");
+        previewStatus.getStyleClass().add("muted");
         statusBox.getChildren().addAll(status, previewStatus);
 
-        root.setTop(new VBox(8, new Label("页稿"), bar));
+        root.setTop(new VBox(6, version, bar, actions));
         root.setCenter(center);
-        root.setRight(slotBox);
+        var slots = new ScrollPane(slotBox);
+        slots.setFitToWidth(true);
+        slots.setPrefWidth(178);
+        slots.setMinWidth(140);
+        root.setRight(slots);
+        root.widthProperty().addListener((obs, previous, width) -> {
+            slots.setPrefWidth(width.doubleValue() < 480 ? 142 : 178);
+            if (width.doubleValue() < 325 && root.getRight() != null) {
+                root.setRight(null);
+                slots.setPrefHeight(120);
+                statusBox.getChildren().addFirst(slots);
+            } else if (width.doubleValue() >= 325 && root.getRight() == null) {
+                statusBox.getChildren().remove(slots);
+                root.setRight(slots);
+            }
+        });
         root.setBottom(statusBox);
         root.setPadding(new Insets(12));
         updateControls();
     }
 
+    private void withDialog(Runnable show) {
+        if (disposed || inDialog || saving || savingDraft || pending != null || loading) return;
+        inDialog = true;
+        updateControls();
+        try {
+            show.run();
+        } finally {
+            inDialog = false;
+            if (!disposed) {
+                updateControls();
+                if (dirty()) scheduleAutosave();
+            }
+        }
+    }
+
+    private void replaceSlots() {
+        if (dirty() && editing.preservesArtwork()) {
+            status.setText("请先保存版式与页名，再逐格换图");
+            return;
+        }
+        if (dirty() && !Ui.confirmation(root.getScene().getWindow(), "核对在途修改",
+                "正式页已保存。请在逐格换图中重新确认画格。换图成功后将采用确认的正式格位，保留未保存的页名。")
+                .showAndWait().filter(javafx.scene.control.ButtonType.YES::equals).isPresent()) return;
+        Ref base = otherDraft == null ? editing.base() : otherDraft.head().base();
+        var result = ReplacementDialog.show(root, location.session(), base, location.position(),
+                location.step(), tools.replacements(), queries, tools.drafts(),
+                otherDraft == null ? null : otherDraft.head().id(), previewLoader);
+        if (disposed || result.isEmpty()) return;
+        var saved = result.get().versions().getFirst().saved();
+        if (dirty()) {
+            var previous = editing;
+            loading = true;
+            stopAutosave();
+            service.readPage(new Query(previous.session(), UUID.randomUUID()), saved).thenAcceptAsync(read -> {
+                if (disposed) return;
+                loading = false;
+                if (read.status() != Status.OK) {
+                    status.setText("换图已提交，读取新版本失败。旧稿已保留，请重新打开核对。");
+                    updateControls();
+                    return;
+                }
+                var detail = read.value();
+                editing = new PageEditing(previous.session(), saved, null, detail.linkRevision(), null,
+                        previous.name(), (PageLayout) detail.content(), previous.drafts(), detail,
+                        previous.sourceNote(), previous.changeNote());
+                history.clear();
+                rememberSavedLocation();
+                applyFormFields();
+                markEdited();
+                updateSlots();
+                refreshPreview();
+                autoStore();
+            }, Platform::runLater);
+            return;
+        }
+        load(new Location(View.PAGE, location.session(), saved.asset(), null, null, null,
+                null, null, null, null, null, null));
+    }
+
+    private void changeOrder() {
+        var result = PageOrderDialog.show(root, location.session(), tools.orders(), queries,
+                tools.commands(), otherDraft == null ? null : otherDraft.head().id());
+        if (disposed || result.isEmpty()) return;
+        if (otherDraft != null || editing.base() == null && !dirty()) {
+            load(new Location(View.PAGE, location.session(), null, null, null, null,
+                    null, null, null, null, null, null));
+        } else {
+            status.setText("页序已更新");
+        }
+    }
+
     private void load(Location target) {
+        location = target;
+        otherDraft = null;
         long generation = ++loadGeneration;
         long preview = ++previewGeneration;
         loading = true;
         editing = null;
         history.clear();
-        pendingOperation = null;
-        pendingSubmitted = null;
+        pending = null;
+        stopAutosave();
         discarded = false;
         status.setText("正在读取页稿…");
         previewStatus.setText("");
         pagePane.getChildren().clear();
         slotButtons.clear();
+        slotBox.getChildren().clear();
         updateControls();
-        CompletionStage<Result<PageEditing>> opened;
-        try {
-            opened = service.open(target);
-            if (opened == null) {
-                opened = CompletableFuture.completedFuture(PageResults.failed(
-                        Code.PERSISTENCE_ERROR, "页稿读取没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            opened = CompletableFuture.completedFuture(PageResults.failed(
-                    Code.PERSISTENCE_ERROR, "页稿读取失败"));
+        if (tools != null && target.draft() != null) {
+            var query = new Query(target.session(), UUID.randomUUID());
+            PageBatches.safe(() -> tools.drafts().read(query, target.draft()), "草稿读取失败")
+                    .thenAcceptAsync(reply -> {
+                        if (generation != loadGeneration || disposed) return;
+                        if (reply.status() != Status.OK || reply.value().isEmpty()) {
+                            loading = false;
+                            status.setText(reply.status() == Status.OK ? "指定草稿不存在" : reply.problem().message());
+                            updateControls();
+                            return;
+                        }
+                        var draft = reply.value().get();
+                        if (draft.edit() instanceof Swap || draft.edit() instanceof PageOrder) {
+                            showOtherDraft(target, draft);
+                        } else {
+                            openForm(generation, preview, service.openDraft(target, query, draft));
+                        }
+                    }, Platform::runLater);
+            return;
         }
+        openForm(generation, preview, service.open(target));
+    }
+
+    private void showOtherDraft(Location target, Draft draft) {
+        loading = false;
+        Ref page = draft.edit() instanceof Swap change ? change.page() : null;
+        if (!draft.head().id().equals(target.draft()) || draft.head().kind() != Kind.PAGE
+                || !java.util.Objects.equals(page, draft.head().base())
+                || target.asset() != null && (page == null || !page.asset().equals(target.asset()))
+                || target.exact() != null && !target.exact().equals(page)
+                || page == null && target.step() != null) {
+            status.setText("草稿与指定页面不符");
+        } else {
+            otherDraft = draft;
+            version.setText(page == null ? "页序草稿" : "换图草稿");
+            status.setText(page == null ? "打开页序核对已暂存的顺序" : "打开逐格换图核对已暂存的选择");
+        }
+        updateControls();
+    }
+
+    private void openForm(long generation, long preview, CompletionStage<Result<PageEditing>> opened) {
         opened.whenComplete((result, failure) -> onFx(() -> {
             if (generation != loadGeneration || preview != previewGeneration || disposed) return;
             loading = false;
@@ -202,12 +369,15 @@ public final class PageTab implements WorkspaceTab {
             }
             editing = result.value();
             applyFormFields();
-            rememberDraft(location);
+            if (!editing.readOnly()) rememberDraft(location);
             updateSlots();
             refreshPreview();
-            status.setText(editing.drafts().localSequence() > 0
-                    ? "已恢复草稿（序号 " + editing.drafts().localSequence() + "）"
-                    : "页稿已打开");
+            status.setText(editing.readOnly() ? "指定版本只读" : dirty() ? "已恢复未正式保存的草稿" : "");
+            if (editing.original() != null && !editing.readOnly()
+                    && (!editing.base().equals(editing.original().info().current())
+                    || editing.linkRevision() != editing.original().linkRevision())) {
+                status.setText("草稿基准已变化，保留原输入，请先核对版本与引用");
+            }
             updateControls();
         }));
     }
@@ -216,6 +386,13 @@ public final class PageTab implements WorkspaceTab {
         if (editing == null) return;
         updatingFields = true;
         try {
+            if (editing.original() == null) version.setText("新建页稿");
+            else {
+                var info = editing.original().info();
+                String prefix = editing.readOnly() ? info.ref().equals(info.current())
+                        ? "指定版本 · 只读" : "历史版本 · 只读" : location.step() == null ? "页稿" : "计划步骤";
+                version.setText(prefix + " · V" + info.versionNumber() + "    当前正式版 V" + info.currentVersionNumber());
+            }
             String name = editing.name();
             if (!nameField.getText().equals(name)) nameField.setText(name);
             if (layoutBox.getValue() != editing.layout().layout()) {
@@ -235,62 +412,96 @@ public final class PageTab implements WorkspaceTab {
             Label heading = new Label(slotName(position));
             Label chosen = new Label(slot.frame() == null ? "未选择" : shortRef(slot.frame()));
             chosen.setWrapText(true);
-            Button pick = new Button(slot.frame() == null ? "选择正式画格…" : "更换画格…");
-            Button clear = new Button("清除");
-            pick.setOnAction(event -> chooseFrame(position));
-            clear.setOnAction(event -> selectFrame(position, null));
-            slotButtons.add(pick);
-            slotButtons.add(clear);
-            VBox row = new VBox(4, heading, chosen, new HBox(6, pick, clear));
+            if (slot.frame() != null) {
+                Ref ref = slot.frame();
+                var query = new Query(editing.session(), UUID.randomUUID());
+                PageBatches.safe(() -> queries.detail(query, ref), "画格读取失败").thenAcceptAsync(result -> {
+                    if (disposed || chosen.getParent() == null || result.status() != Status.OK) return;
+                    var detail = result.value();
+                    if (detail.kind() == Kind.FRAME && ref.equals(detail.info().ref())) {
+                        chosen.setText(detail.name() + " · V" + detail.info().versionNumber());
+                    }
+                }, Platform::runLater);
+            }
+            chosen.setMinWidth(0);
+            var row = new VBox(4, heading, chosen);
+            if (!editing.readOnly() && canSelect(position)) {
+                Button pick = new Button(slot.frame() == null ? "选择画格…" : "重选…");
+                Button clear = new Button("清除");
+                pick.setOnAction(event -> chooseFrame(position));
+                clear.setOnAction(event -> selectFrame(position, null));
+                slotButtons.add(pick);
+                slotButtons.add(clear);
+                row.getChildren().add(new FlowPane(4, 4, pick, clear));
+            }
             slotBox.getChildren().add(row);
         }
         updateControls();
     }
 
+    private boolean canSelect(Position position) {
+        if (editing.base() == null) return true;
+        // Only the extra slot is editable during expansion. Retained artwork goes through Swap.
+        if (editing.formalLayout().layout() == Layout.SINGLE && editing.layout().layout() == Layout.STACKED) {
+            var retained = editing.formalLayout().slots().getFirst().frame();
+            return editing.layout().slots().stream()
+                    .anyMatch(slot -> slot.position() != position && retained.equals(slot.frame()));
+        }
+        return false;
+    }
+
+    private boolean editable() {
+        return editing != null && !editing.readOnly() && !disposed && !loading && !discarded && !discarding && !inDialog;
+    }
+
     private void updateControls() {
-        boolean ready = editing != null && !loading && !disposed && !discarded;
+        boolean ready = editable();
+        boolean commands = ready && !saving && !savingDraft && pending == null;
+        boolean staged = !inDialog && !disposed && otherDraft != null;
+        replace.setDisable(!(commands && editing.base() != null || staged && otherDraft.edit() instanceof Swap));
+        order.setDisable(!(commands && (editing.base() != null || !dirty()) && location.step() == null
+                || staged && otherDraft.edit() instanceof PageOrder));
+        export.setDisable(!commands || location.step() != null);
         nameField.setDisable(!ready);
         layoutBox.setDisable(!ready);
-        undoButton.setDisable(!ready || saving || savingDraft || pendingOperation != null
-                || !history.canUndo());
-        redoButton.setDisable(!ready || saving || savingDraft || pendingOperation != null
-                || !history.canRedo());
-        for (Button button : slotButtons) {
-            button.setDisable(!ready);
-        }
-        draftButton.setDisable(!ready || !dirty() || savingDraft || saving);
-        saveButton.setDisable(!ready || !dirty() || saving || savingDraft
-                || pendingOperation != null);
-        reconcileButton.setDisable(!ready || pendingOperation == null
-                || saving || savingDraft);
+        undoButton.setDisable(!commands || !history.canUndo());
+        redoButton.setDisable(!commands || !history.canRedo());
+        slotButtons.forEach(button -> button.setDisable(!ready));
+        draftButton.setDisable(!commands || !dirty());
+        saveButton.setDisable(!commands || !dirty());
+        reconcileButton.setVisible(pending != null);
+        reconcileButton.setManaged(pending != null);
+        reconcileButton.setDisable(!ready || saving || savingDraft);
     }
 
     private void onNameChanged(String next) {
-        if (updatingFields || editing == null || editing.name().equals(next)) return;
+        if (updatingFields || !editable() || editing.name().equals(next)) return;
         history.remember(editing);
         editing = editing.withName(next);
         markEdited();
     }
 
     private void onLayoutSelected(Layout target) {
-        if (updatingFields || editing == null || loading || disposed) return;
-        if (editing.layout().layout() == target) return;
-        if (target == Layout.SINGLE && editing.layout().layout() == Layout.STACKED
-                && editing.layout().slots().stream().anyMatch(slot -> slot.frame() != null)) {
-            status.setText("暂禁有图缩格：请先清除上下画格再改回单格");
-            revertLayoutBox();
-            return;
-        }
-        Position keep = askKeepFrom();
-        if (keep == null) {
+        if (updatingFields || !editable() || editing.layout().layout() == target) return;
+        var before = editing;
+        var attempt = editing.drafts().lastAttempt();
+        var formal = saving && attempt != null ? attempt.edit().layout() : editing.formalLayout();
+        boolean restore = formal != null && target == formal.layout();
+        boolean empty = before.layout().slots().stream().allMatch(slot -> slot.frame() == null);
+        Position position = empty || restore && target == Layout.STACKED ? Position.TOP : askKeepFrom();
+        if (position == null || before != editing || !editable()) {
             revertLayoutBox();
             return;
         }
         try {
-            PageLayout nextLayout = PageLayoutModel.switchLayout(editing.layout(), target,
-                    keep, null);
-            history.remember(editing);
-            editing = editing.withLayout(nextLayout, keep);
+            PageLayout next = PageLayoutModel.switchLayout(before.layout(), target, position, null);
+            if (restore && target == Layout.SINGLE && !formal.equals(next)) {
+                status.setText("请保留原单格画格，替换原图请使用逐格换图");
+                revertLayoutBox();
+                return;
+            }
+            history.remember(before);
+            editing = before.withLayout(restore ? formal : next, target == Layout.SINGLE ? position : null);
         } catch (IllegalArgumentException rejected) {
             status.setText("无法切换版式：" + rejected.getMessage());
             revertLayoutBox();
@@ -312,64 +523,33 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private Position askKeepFrom() {
-        ChoiceDialog<Position> dialog = new ChoiceDialog<>(Position.TOP,
-                List.of(Position.TOP, Position.BOTTOM));
+        ChoiceDialog<String> dialog = new ChoiceDialog<>("上格", List.of("上格", "下格"));
+        dialog.initOwner(root.getScene().getWindow());
         dialog.setTitle("切换版式");
         dialog.setHeaderText(editing.layout().layout() == Layout.SINGLE
-                ? "原单格画格放到哪个位置？" : "空双格缩回单格时保留哪个位置？");
-        dialog.setContentText("保留位置：");
-        return dialog.showAndWait().orElse(null);
+                ? "将原画格放在哪一格？" : "缩为单格后，只保留选中的画格。确认保留哪一格？");
+        return dialog.showAndWait().map(v -> "上格".equals(v) ? Position.TOP : Position.BOTTOM).orElse(null);
     }
 
     private void chooseFrame(Position position) {
-        if (editing == null || loading || disposed) return;
-        Session session = editing.session();
-        long generation = loadGeneration;
-        CompletionStage<Result<Batch<Summary>>> searched;
-        try {
-            searched = queries.search(new Window(new Query(session, UUID.randomUUID()),
-                    0, 100, null), new Filter(Kind.FRAME, null, Purpose.LAYOUT, false));
-            if (searched == null) {
-                searched = CompletableFuture.completedFuture(PageResults.failed(
-                        Code.PERSISTENCE_ERROR, "画格查询没有返回结果"));
-            }
-        } catch (RuntimeException failure) {
-            searched = CompletableFuture.completedFuture(PageResults.failed(
-                    Code.PERSISTENCE_ERROR, "画格查询失败"));
-        }
-        searched.whenComplete((result, failure) -> onFx(() -> {
-            if (generation != loadGeneration || disposed || editing == null) return;
-            if (failure != null || result == null || result.status() != Status.OK) {
-                status.setText("画格查询失败：" + problemText(result, failure));
-                return;
-            }
-            List<FrameChoice> choices = result.value().items().stream()
-                    .filter(summary -> summary.content() == Access.AVAILABLE
-                            && summary.ability().selectable())
-                    .map(FrameChoice::new)
-                    .toList();
-            if (choices.isEmpty()) {
-                status.setText("没有可选的已保存画格");
-                return;
-            }
-            ChoiceDialog<FrameChoice> dialog = new ChoiceDialog<>(choices.getFirst(), choices);
-            dialog.setTitle("选择正式画格");
-            dialog.setHeaderText("选择已保存的正式画格（当前版）");
-            dialog.setContentText("画格：");
-            dialog.showAndWait().ifPresent(choice -> selectFrame(position,
-                    choice.summary().current()));
-        }));
+        if (!editable() || !canSelect(position)) return;
+        var layout = editing.layout();
+        new FramePicker(root, editing.session(), queries).show().ifPresent(ref -> {
+            if (editable() && editing.layout().equals(layout) && canSelect(position)) {
+                selectFrame(position, ref);
+            } else status.setText("页面已更新，请重新选择格位");
+        });
     }
 
     private void selectFrame(Position position, Ref frame) {
-        if (editing == null || loading || disposed) return;
+        if (!editable() || !canSelect(position)) return;
         boolean positionExists = editing.layout().slots().stream()
                 .anyMatch(slot -> slot.position() == position);
         if (!positionExists) return;
         PageLayout nextLayout = PageLayoutModel.selectFrame(editing.layout(), position, frame);
         if (nextLayout.equals(editing.layout())) return;
         history.remember(editing);
-        editing = editing.withLayout(nextLayout, editing.keepFrom());
+        editing = editing.withLayout(nextLayout, null);
         markEdited();
         updateSlots();
         refreshPreview();
@@ -382,12 +562,28 @@ public final class PageTab implements WorkspaceTab {
         } catch (IllegalStateException ignored) {
             return;
         }
-        status.setText("有未保存的正式修改");
+        scheduleAutosave();
+        status.setText(pending == null ? "有未保存的正式修改" : "请先核对原保存，再暂存新修改");
         updateControls();
+    }
+
+    private void scheduleAutosave() {
+        pause.playFromStart();
+        if (continuous.getStatus() != Animation.Status.RUNNING) continuous.playFromStart();
+    }
+
+    private void stopAutosave() {
+        continuous.stop();
+        pause.stop();
+    }
+
+    private void autoStore() {
+        if (editable() && editing.drafts().localSequence() > editing.drafts().savedSequence()) storeDraft();
     }
 
     private void refreshPreview() {
         if (editing == null || disposed) return;
+        pagePane.getChildren().clear();
         long token = ++previewGeneration;
         long generation = loadGeneration;
         PageLayout layout = editing.layout();
@@ -490,7 +686,8 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private void storeDraft() {
-        if (editing == null || loading || disposed || discarded || savingDraft || saving) return;
+        if (!editable() || pending != null || savingDraft || saving) return;
+        stopAutosave();
         if (!editing.drafts().dirty()) {
             status.setText("没有需要暂存的修改");
             return;
@@ -522,10 +719,12 @@ public final class PageTab implements WorkspaceTab {
         stored.whenComplete((result, failure) -> onFx(() -> {
             if (generation != loadGeneration || disposed) return;
             savingDraft = false;
+            if (editing.drafts().localSequence() > mark.sequence()) scheduleAutosave();
             if (failure != null || result == null || result.status() != Status.OK) {
                 status.setText("草稿暂存未成功：" + problemText(result, failure));
             } else {
-                status.setText("草稿已暂存（序号 " + result.value().sequence() + "）");
+                status.setText(!editing.preservesArtwork() ? "草稿已暂存。已有画格需通过逐格换图确认"
+                        : editing.drafts().localSequence() > mark.sequence() ? "后续输入待暂存" : "已暂存，尚未正式保存");
             }
             updateControls();
         }));
@@ -533,6 +732,7 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Unit>> execute(TabAction action) {
+        if (!editable()) return completed(PageResults.failed(Code.FORBIDDEN, "当前页稿不可编辑"));
         if (action == TabAction.UNDO) return historyAction(true);
         if (action == TabAction.REDO) return historyAction(false);
         if (action != TabAction.SAVE) {
@@ -547,7 +747,7 @@ public final class PageTab implements WorkspaceTab {
         if (saving || savingDraft) {
             return completed(PageResults.failed(Code.RESOURCE_BUSY, "页稿正在保存"));
         }
-        if (pendingOperation != null) {
+        if (pending != null) {
             return completed(PageResults.failed(Code.STATE_CONFLICT,
                     "上次保存结果尚未确认，请先核对原操作号"));
         }
@@ -567,7 +767,7 @@ public final class PageTab implements WorkspaceTab {
         if (saving || savingDraft) {
             return completed(PageResults.failed(Code.RESOURCE_BUSY, "页稿正在保存"));
         }
-        if (pendingOperation != null) {
+        if (pending != null) {
             return completed(PageResults.failed(Code.STATE_CONFLICT,
                     "上次保存结果尚未确认，请先核对原操作号"));
         }
@@ -586,6 +786,7 @@ public final class PageTab implements WorkspaceTab {
         applyFormFields();
         updateSlots();
         refreshPreview();
+        scheduleAutosave();
         status.setText(undo ? "已撤销，未保存的正式修改" : "已重做，未保存的正式修改");
         updateControls();
         return completed(PageResults.ok(Unit.DONE));
@@ -593,137 +794,89 @@ public final class PageTab implements WorkspaceTab {
 
     private CompletionStage<Result<Unit>> saveFormally() {
         CompletableFuture<Result<Unit>> answer = new CompletableFuture<>();
-        OperationId operation = new OperationId(UUID.randomUUID());
-        DraftMark submitted = editing.drafts().submitMark();
-        long generation = loadGeneration;
-        saving = true;
-        updateControls();
-        status.setText("正在保存页稿…");
-        CompletionStage<Result<PageSaveOutcome>> result;
-        try {
-            result = service.save(editing, operation, null);
-            if (result == null) {
-                result = CompletableFuture.completedFuture(PageResults.unknown(
-                        "页面保存没有返回结果，保留原操作号"));
-            }
-        } catch (RuntimeException failure) {
-            result = CompletableFuture.completedFuture(PageResults.unknown(
-                    "页面保存结果不明，保留原操作号"));
-        }
-        result.whenComplete((value, failure) -> onFx(() ->
-                acceptSaveOutcome(answer, generation, operation, submitted, value, failure)));
+        var attempt = service.freeze(editing, new OperationId(UUID.randomUUID()), location.step());
+        beginSave(attempt, false, answer);
         return answer;
     }
 
     private void reconcilePending() {
-        if (pendingOperation == null || editing == null || saving || savingDraft) return;
-        OperationId operation = pendingOperation;
-        DraftMark submitted = pendingSubmitted;
-        PageEditing snapshot = editing;
-        long generation = loadGeneration;
-        saving = true;
-        updateControls();
-        status.setText("正在按原操作号核对保存结果…");
-        CompletionStage<Result<PageSaveOutcome>> result;
-        try {
-            result = service.reconcileSaved(snapshot, operation, submitted);
-            if (result == null) {
-                result = CompletableFuture.completedFuture(PageResults.unknown(
-                        "回执查询没有返回结果，保留原操作号"));
-            }
-        } catch (RuntimeException failure) {
-            result = CompletableFuture.completedFuture(PageResults.unknown(
-                    "回执查询失败，保留原操作号"));
-        }
-        result.whenComplete((value, failure) -> onFx(() ->
-                acceptSaveOutcome(new CompletableFuture<>(), generation, operation,
-                        submitted, value, failure)));
+        if (!editable() || pending == null || saving || savingDraft) return;
+        beginSave(pending, true, new CompletableFuture<>());
     }
 
-    private void acceptSaveOutcome(CompletableFuture<Result<Unit>> answer, long generation,
-                                    OperationId operation, DraftMark submitted,
-                                    Result<PageSaveOutcome> result, Throwable failure) {
-        if (generation != loadGeneration || disposed || editing == null) {
-            answer.complete(PageResults.failed(Code.STATE_CONFLICT, "页稿已切换"));
-            return;
-        }
-        Result<PageSaveOutcome> actual = failure != null || result == null
-                ? PageResults.unknown("页面保存结果未确认，保留原操作号") : result;
-        if (actual.status() == Status.UNKNOWN) {
-            pendingOperation = operation;
-            pendingSubmitted = submitted;
-            saving = false;
-            status.setText("保存结果未确认，请按原操作号核对后再离开");
-            updateControls();
-            answer.complete(PageResults.<Unit>unknown("页面保存结果未确认，保留原操作号"));
-            return;
-        }
-        if (actual.status() != Status.OK) {
-            pendingOperation = null;
-            pendingSubmitted = null;
-            saving = false;
-            status.setText("页稿保存未成功：" + problemText(actual, null));
-            updateControls();
-            answer.complete(PageResults.copyFailure(actual));
-            return;
-        }
-        PageEditing beforeRebase = editing;
-        CompletionStage<Result<PageEditing>> rebased;
-        try {
-            rebased = service.rebaseAfterSave(beforeRebase, actual.value());
-            if (rebased == null) {
-                rebased = CompletableFuture.completedFuture(PageResults.failed(
-                        Code.PERSISTENCE_ERROR, "重新绑定页面没有返回结果"));
-            }
-        } catch (RuntimeException rebindFailure) {
-            rebased = CompletableFuture.completedFuture(PageResults.failed(
-                    Code.PERSISTENCE_ERROR, "重新绑定页面失败"));
-        }
-        rebased.whenComplete((bound, rebindFailure) -> onFx(() -> {
-            if (generation != loadGeneration || disposed || editing == null) {
+    private void beginSave(PageSubmission attempt, boolean reconcile, CompletableFuture<Result<Unit>> answer) {
+        long generation = loadGeneration;
+        stopAutosave();
+        saving = true;
+        updateControls();
+        status.setText(reconcile ? "正在核对原保存…" : "正在保存页稿…");
+        var result = reconcile ? service.reconcileSaved(attempt) : service.save(attempt);
+        result.whenCompleteAsync((reply, failure) -> {
+            if (disposed || generation != loadGeneration) {
                 answer.complete(PageResults.failed(Code.STATE_CONFLICT, "页稿已切换"));
                 return;
             }
-            saving = false;
-            if (rebindFailure != null || bound == null || bound.status() != Status.OK) {
-                pendingOperation = operation;
-                pendingSubmitted = submitted;
-                status.setText("页稿已保存，但重新绑定新基准失败；请按原操作号核对："
-                        + problemText(bound, rebindFailure));
-                updateControls();
-                answer.complete(PageResults.<Unit>unknown("页稿已保存，但新基准尚未绑定"));
+            if (failure != null || reply == null || reply.status() == Status.UNKNOWN) {
+                unresolved(answer, attempt, "保存结果未确认，请核对原保存");
                 return;
             }
-            pendingOperation = null;
-            pendingSubmitted = null;
-            PageEditing fetched = bound.value();
-            if (editing == beforeRebase) {
-                editing = fetched;
-            } else {
-                PageEditing latest = editing;
-                editing = new PageEditing(latest.session(), fetched.base(), null,
-                        fetched.linkRevision(), latest.keepFrom(), latest.name(), latest.layout(),
-                        latest.drafts());
+            if (reply.status() != Status.OK) {
+                pending = null;
+                saving = false;
+                status.setText("未保存。" + problemText(reply, null));
+                if (editing.drafts().localSequence() > editing.drafts().savedSequence()) scheduleAutosave();
+                updateControls();
+                answer.complete(PageResults.copyFailure(reply));
+                return;
             }
-            applyFormFields();
-            rememberSavedLocation();
-            updateSlots();
-            refreshPreview();
-            status.setText(dirty() ? "保存成功，但保存期间有新修改，请再次保存" : "页稿已保存");
-            updateControls();
-            answer.complete(PageResults.ok(Unit.DONE));
-        }));
+            var submitted = reply.value();
+            service.rebaseAfterSave(editing, submitted).whenCompleteAsync((bound, error) -> {
+                if (disposed || generation != loadGeneration) {
+                    answer.complete(PageResults.failed(Code.STATE_CONFLICT, "页稿已切换"));
+                    return;
+                }
+                if (error != null || bound == null || bound.status() != Status.OK) {
+                    unresolved(answer, attempt, "已保存，新版本尚未绑定。请核对原保存。" + problemText(bound, error));
+                    return;
+                }
+                pending = null;
+                saving = false;
+                // The detail query itself may also have been in flight during a user edit.
+                var latest = editing;
+                editing = latest.drafts().localSequence() > submitted.submitted().sequence()
+                        ? bound.value().withContentFrom(latest) : bound.value();
+                history.clear();
+                applyFormFields();
+                rememberSavedLocation();
+                updateSlots();
+                refreshPreview();
+                status.setText(dirty() ? "页稿已保存，后续修改尚未正式保存" : "页稿已保存");
+                updateControls();
+                autoStore();
+                answer.complete(PageResults.ok(Unit.DONE));
+            }, Platform::runLater);
+        }, Platform::runLater);
+    }
+
+    private void unresolved(CompletableFuture<Result<Unit>> answer, PageSubmission attempt, String message) {
+        saving = false;
+        pending = attempt;
+        status.setText(message);
+        updateControls();
+        answer.complete(PageResults.unknown(message));
     }
 
     @Override
     public CompletionStage<Result<Leave>> requestLeave() {
         if (disposed) return completed(PageResults.ok(Leave.CLEAN));
+        if (inDialog || discarding) return completed(PageResults.unknown("请先完成当前操作"));
         if (loading) return completed(PageResults.<Leave>unknown("页稿仍在读取"));
         if (saving || savingDraft) return completed(PageResults.<Leave>unknown("页稿正在保存"));
-        if (pendingOperation != null) {
+        if (pending != null) {
             return completed(PageResults.<Leave>unknown("上次保存结果尚未确认，请先核对原操作号"));
         }
         if (!dirty()) return completed(PageResults.ok(Leave.CLEAN));
+        long sequence = editing.drafts().localSequence();
         CompletionStage<Result<Boolean>> asking;
         try {
             asking = workbench.confirm("离开页稿", "页稿有未保存的正式修改，是否先保存？");
@@ -753,7 +906,8 @@ public final class PageTab implements WorkspaceTab {
                 if (confirmed == null || confirmed.status() != Status.OK) {
                     return PageResults.<Leave>unknown("无法确认放弃方式");
                 }
-                if (Boolean.TRUE.equals(confirmed.value())) {
+                if (Boolean.TRUE.equals(confirmed.value()) && sequence == editing.drafts().localSequence()) {
+                    confirmedDiscard = sequence;
                     return PageResults.ok(Leave.DISCARD);
                 }
                 return PageResults.ok(Leave.CANCEL);
@@ -763,36 +917,24 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public CompletionStage<Result<Unit>> discardConfirmed() {
-        if (editing == null || discarded) return completed(PageResults.ok(Unit.DONE));
-        if (pendingOperation != null) {
-            return completed(PageResults.<Unit>unknown("上次保存结果尚未确认，请先核对原操作号"));
+        if (discarded) return completed(PageResults.ok(Unit.DONE));
+        if (!editable() || saving || savingDraft || pending != null
+                || confirmedDiscard != editing.drafts().localSequence()) {
+            return completed(PageResults.failed(Code.STATE_CONFLICT, "请先确认放弃本次修改"));
         }
-        PageEditing snapshot = editing;
-        long generation = loadGeneration;
-        CompletionStage<Result<Unit>> result;
-        try {
-            result = snapshot.drafts().discard(snapshot.session());
-            if (result == null) {
-                result = CompletableFuture.completedFuture(PageResults.failed(
-                        Code.PERSISTENCE_ERROR, "放弃草稿没有返回结果"));
+        stopAutosave();
+        discarding = true;
+        updateControls();
+        return editing.drafts().discard(editing.session()).thenApplyAsync(result -> {
+            discarding = false;
+            if (!disposed && result.status() == Status.OK) {
+                discarded = true;
+                history.clear();
+                status.setText("草稿已放弃");
             }
-        } catch (RuntimeException failure) {
-            result = CompletableFuture.completedFuture(PageResults.failed(
-                    Code.PERSISTENCE_ERROR, "放弃草稿失败"));
-        }
-        return result.whenComplete((discardResult, failure) -> {
-            if (discardResult != null && discardResult.status() == Status.OK) {
-                onFx(() -> {
-                    if (generation == loadGeneration && editing != null
-                            && editing.drafts() == snapshot.drafts() && !disposed) {
-                        discarded = true;
-                        history.clear();
-                        status.setText("草稿已放弃");
-                        updateControls();
-                    }
-                });
-            }
-        });
+            updateControls();
+            return result;
+        }, Platform::runLater);
     }
 
     @Override
@@ -808,7 +950,23 @@ public final class PageTab implements WorkspaceTab {
     @Override
     public void activate(Location target) {
         if (disposed || loading) return;
-        if (editing == null) load(target);
+        if (otherDraft != null) {
+            if (target.draft() == null && !inDialog) load(target);
+            return;
+        }
+        if (editing == null || editing.readOnly() && !location.equals(target)) load(target);
+        else if (editing.readOnly()) refreshCurrentVersion();
+    }
+
+    private void refreshCurrentVersion() {
+        PageEditing shown = editing;
+        var q = new Query(shown.session(), UUID.randomUUID());
+        PageBatches.safe(() -> queries.summary(q, shown.base().asset()), "当前版读取失败")
+                .thenAcceptAsync(result -> {
+                    if (editing != shown || disposed) return;
+                    if (result.status() == Status.OK && shown.base().asset().equals(result.value().id())
+                            && !shown.original().info().current().equals(result.value().current())) load(location);
+                }, Platform::runLater);
     }
 
     @Override
@@ -823,8 +981,9 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public Set<TabAction> enabled() {
-        if (editing == null || disposed) return Set.of();
-        var actions = EnumSet.of(TabAction.SAVE);
+        if (!editable() || saving || savingDraft || pending != null) return Set.of();
+        var actions = EnumSet.noneOf(TabAction.class);
+        if (dirty()) actions.add(TabAction.SAVE);
         if (history.canUndo()) actions.add(TabAction.UNDO);
         if (history.canRedo()) actions.add(TabAction.REDO);
         return actions;
@@ -832,6 +991,7 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public void close() {
+        stopAutosave();
         disposed = true;
         loadGeneration++;
         previewGeneration++;
@@ -840,7 +1000,10 @@ public final class PageTab implements WorkspaceTab {
 
     private void rememberDraft(Location current) {
         if (editing == null) return;
-        location = new Location(current.view(), current.session(), current.asset(), current.exact(),
+        location = new Location(current.view(), current.session(),
+                editing.base() == null ? current.asset() : editing.base().asset(),
+                editing.original() != null && !editing.base().equals(editing.original().info().current())
+                        ? editing.base() : current.step() == null ? null : current.exact(),
                 current.compareWith(), editing.drafts().draftId(), current.position(),
                 current.linkPosition(), current.task(), current.candidate(), current.plan(),
                 current.step());
@@ -849,7 +1012,7 @@ public final class PageTab implements WorkspaceTab {
     private void rememberSavedLocation() {
         if (editing == null || editing.base() == null) return;
         location = new Location(View.PAGE, location.session(), editing.base().asset(),
-                editing.base(), null, editing.drafts().draftId(), location.position(),
+                null, null, editing.drafts().draftId(), null,
                 location.linkPosition(), location.task(), location.candidate(), location.plan(),
                 location.step());
     }
@@ -863,11 +1026,8 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private static String shortRef(Ref ref) {
-        String asset = ref.asset().toString();
-        String version = ref.version().toString();
-        if (asset.length() > 18) asset = asset.substring(0, 18) + "…";
-        if (version.length() > 18) version = version.substring(0, 18) + "…";
-        return asset + "\n" + version;
+        return "画格 " + ref.asset().value().toString().substring(0, 8)
+                + " · " + ref.version().value().toString().substring(0, 8);
     }
 
     private static String problemText(Result<?> result, Throwable failure) {
@@ -890,10 +1050,4 @@ public final class PageTab implements WorkspaceTab {
         return CompletableFuture.completedFuture(result);
     }
 
-    private record FrameChoice(Summary summary) {
-        @Override
-        public String toString() {
-            return summary.name() + " · 第" + summary.currentVersionNumber() + "版";
-        }
-    }
 }
