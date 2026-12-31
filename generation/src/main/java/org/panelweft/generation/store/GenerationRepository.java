@@ -355,6 +355,26 @@ public final class GenerationRepository {
                 session.project().value().toString(), expected.name()) == 1;
     }
 
+    /** Move a task to SUCCEEDED only after its retained candidate is actually available. */
+    public boolean markTaskSucceeded(Session session, TaskId taskId, TaskState expected,
+                                     Instant updatedAt, int availableCount, Integer percent,
+                                     String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(taskId, "taskId");
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(updatedAt, "updatedAt");
+        if (availableCount < 0 || percent != null && (percent < 0 || percent > 100)) {
+            throw new IllegalArgumentException("invalid task success counters");
+        }
+        return sql().update("""
+                UPDATE gen_task SET state='SUCCEEDED',available_count=?,percent=?,updated_at=?,
+                       message=?
+                 WHERE task_id=? AND project_id=? AND state=?
+                """, availableCount, percent, instant(updatedAt), message,
+                taskId.value().toString(), session.project().value().toString(),
+                expected.name()) == 1;
+    }
+
     /** Update local delivery state without rewriting the remote-outcome/call evidence. */
     public boolean updateDelivery(Session session, TaskId taskId, int attemptNo,
                                   AttemptRecord.Phase expectedPhase, AttemptRecord.Phase phase,
@@ -420,53 +440,64 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePreparing(Session session, CandidateId candidateId) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
+    public boolean markCandidatePreparing(Session session, CandidateRecord expected) {
         return sql().update("""
-                UPDATE gen_candidate SET state='PREPARING',revision=revision+1
-                 WHERE candidate_id=? AND state='TEMP_READY'
+                UPDATE gen_candidate SET state='PREPARING',preparation_session=?,revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='TEMP_READY'
+                   AND task_id=? AND attempt_no=? AND ordinal=1
+                   AND preparation_id IS NULL AND resource_id IS NULL AND retain_operation_id IS NULL
+                   AND temp_ref=? AND downloaded_sha256=? AND byte_size=?
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, candidateId.value().toString(), session.project().value().toString()) == 1;
+                """, session.id().value().toString(), expected.candidateId().value().toString(),
+                expected.revision(), expected.taskId().value().toString(), expected.attemptNo(),
+                expected.tempRef(), expected.downloadedSha256(), expected.byteSize(),
+                session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePrepared(Session session, CandidateId candidateId,
+    /** Only the exclusive recovery coordinator may retire an interrupted claim from an earlier open. */
+    public boolean retirePreparationClaim(Session session, CandidateRecord expected) {
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY',preparation_session=NULL,revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='PREPARING'
+                   AND (preparation_session IS NULL OR preparation_session<>?)
+                   AND preparation_id IS NULL AND resource_id IS NULL AND retain_operation_id IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, expected.candidateId().value().toString(), expected.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
+    }
+
+    private static final String CLAIM = """
+                 WHERE candidate_id=? AND task_id=? AND attempt_no=? AND revision=? AND state='PREPARING'
+                   AND preparation_session=? AND preparation_id IS NULL AND retain_operation_id IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """;
+
+    public boolean markCandidatePrepared(Session session, CandidateRecord claim,
                                          PreparationId preparationId, ResourceId resourceId,
                                          Media media, int width, int height, Access access,
                                          String message) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
-        Objects.requireNonNull(preparationId, "preparationId");
-        Objects.requireNonNull(resourceId, "resourceId");
-        Objects.requireNonNull(media, "media");
-        Objects.requireNonNull(access, "access");
-        if (width <= 0 || height <= 0) {
-            throw new IllegalArgumentException("invalid image dimensions");
-        }
+        if (width <= 0 || height <= 0) throw new IllegalArgumentException("invalid image dimensions");
         return sql().update("""
                 UPDATE gen_candidate SET state='RETAIN_PENDING',preparation_id=?,resource_id=?,
                        media=?,width=?,height=?,access=?,message=?,revision=revision+1
-                 WHERE candidate_id=? AND state='PREPARING'
-                   AND EXISTS(SELECT 1 FROM gen_task t
-                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, preparationId.value().toString(), resourceId.value().toString(), media.name(),
-                width, height, access.name(), message, candidateId.value().toString(),
-                session.project().value().toString()) == 1;
+                """ + CLAIM, preparationId.value().toString(), resourceId.value().toString(), media.name(),
+                width, height, access.name(), message, claim.candidateId().value().toString(),
+                claim.taskId().value().toString(), claim.attemptNo(), claim.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
     }
 
-    public boolean markCandidatePrepareFailed(Session session, CandidateId candidateId,
+    public boolean markCandidatePrepareFailed(Session session, CandidateRecord claim,
                                               boolean unreadable, String errorCode, String message) {
-        Objects.requireNonNull(session, "session");
-        Objects.requireNonNull(candidateId, "candidateId");
         String next = unreadable ? "UNREADABLE" : "TEMP_READY";
         return sql().update("""
-                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1
-                 WHERE candidate_id=? AND state='PREPARING'
-                   AND EXISTS(SELECT 1 FROM gen_task t
-                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
-                """, next, errorCode, message, candidateId.value().toString(),
-                session.project().value().toString()) == 1;
+                UPDATE gen_candidate SET state=?,last_fetch_error=?,message=?,revision=revision+1,
+                       preparation_session=NULL
+                """ + CLAIM, next, errorCode, message, claim.candidateId().value().toString(),
+                claim.taskId().value().toString(), claim.attemptNo(), claim.revision(),
+                session.id().value().toString(), session.project().value().toString()) == 1;
     }
 
     public boolean markCandidateUnreadable(Session session, CandidateRecord expected,
@@ -566,8 +597,8 @@ public final class GenerationRepository {
                     downloaded_sha256,byte_size,fetch_attempt_count,last_fetch_error,media,width,
                     height,access,resource_id,preparation_id,revision,retain_operation_id,
                     adopt_operation_id,adopted_asset_id,adopted_version_id,cleanup_operation_id,
-                    created_at,retained_at,adopted_at,cleaned_at,message
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    created_at,retained_at,adopted_at,cleaned_at,message,preparation_session
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT DO NOTHING
                 """,
                 candidate.candidateId().value().toString(), candidate.taskId().value().toString(),
@@ -584,7 +615,8 @@ public final class GenerationRepository {
                 uuid(candidate.adoptedVersionId() == null ? null : candidate.adoptedVersionId().value()),
                 operation(candidate.cleanupOperationId()), candidate.createdAt().toString(),
                 instant(candidate.retainedAt()), instant(candidate.adoptedAt()),
-                instant(candidate.cleanedAt()), candidate.message()) == 1;
+                instant(candidate.cleanedAt()), candidate.message(),
+                candidate.preparationId() == null ? null : session.id().value().toString()) == 1;
     }
 
     public CandidateRecord findCandidate(Session session, CandidateId candidateId) {
@@ -815,6 +847,143 @@ public final class GenerationRepository {
                                  AND t.project_id=?)
                 """, fetchedAt.toString(), candidateId.value().toString(),
                 session.project().value().toString()) == 1;
+    }
+
+    public boolean preparationUsedByOtherCandidate(Session session, CandidateId candidateId,
+                                                   PreparationId preparationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(preparationId, "preparationId");
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.preparation_id=? AND c.candidate_id<>?
+                 LIMIT 1
+                """, row -> 1, session.project().value().toString(),
+                preparationId.value().toString(), candidateId.value().toString()).isEmpty();
+    }
+
+    /** Find the sole local delivery still holding the execution slot. Never claim a remote request. */
+    public CandidateRecord interruptedDelivery(Session session) {
+        var rows = sql().query("""
+                SELECT c.* FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                    JOIN gen_attempt a ON a.task_id=c.task_id AND a.attempt_no=c.attempt_no
+                WHERE t.project_id=? AND t.current_attempt_no=c.attempt_no AND c.ordinal=1
+                  AND a.phase='DELIVERING' AND c.state IN ('TEMP_READY','PREPARING','RETAIN_PENDING')
+                LIMIT 2""", GenerationRepository::readCandidate, session.project().value().toString());
+        if (rows.size() > 1) throw new IllegalStateException("Multiple interrupted deliveries");
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    public UUID preparationOwner(Session session, CandidateRecord expected) {
+        var rows = sql().query("""
+                SELECT c.preparation_session FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.revision=? AND c.preparation_session IS NOT NULL
+                """, row -> UUID.fromString(row.getString(1)), session.project().value().toString(),
+                expected.candidateId().value().toString(), expected.revision());
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    /** Only V1 prepared rows predate the session marker and may need legacy receipt repair. */
+    public boolean legacyPreparation(Session session, CandidateId candidate) {
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.preparation_id IS NOT NULL
+                   AND c.preparation_session IS NULL
+                """, row -> 1, session.project().value().toString(), candidate.value().toString()).isEmpty();
+    }
+
+    /** Reopen a verified local response only if the prior session never allocated a retain key. */
+    public boolean resetUnsubmittedPreparation(Session session, CandidateRecord expected) {
+        return sql().update("""
+                UPDATE gen_candidate SET state='TEMP_READY', preparation_id=NULL, preparation_session=NULL,
+                       resource_id=NULL, revision=revision+1
+                 WHERE candidate_id=? AND revision=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id IS NULL AND preparation_session IS NOT NULL
+                   AND preparation_session<>? AND preparation_id=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, expected.candidateId().value().toString(), expected.revision(), session.id().value().toString(),
+                expected.preparationId().value().toString(), session.project().value().toString()) == 1;
+    }
+
+    /** Core recovers unlocked preparations from older sessions on exclusive open. */
+    public boolean preparedHere(Session session, CandidateId candidate, PreparationId preparation) {
+        return !sql().query("""
+                SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                 WHERE t.project_id=? AND c.candidate_id=? AND c.preparation_id=?
+                   AND c.preparation_session=?
+                """, row -> 1, session.project().value().toString(), candidate.value().toString(),
+                preparation.value().toString(), session.id().value().toString()).isEmpty();
+    }
+
+    /** Persist the retain operation before calling CandidateService; it is the replay key. */
+    public boolean setRetainOperation(Session session, CandidateId candidateId,
+                                      OperationId operationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        return sql().update("""
+                UPDATE gen_candidate SET retain_operation_id=?,revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id IS NULL
+                   AND resource_id IS NOT NULL AND preparation_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, operationId.value().toString(), candidateId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateAvailable(Session session, CandidateId candidateId,
+                                          OperationId retainOperationId, Instant retainedAt,
+                                          String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(retainOperationId, "retainOperationId");
+        Objects.requireNonNull(retainedAt, "retainedAt");
+        return sql().update("""
+                UPDATE gen_candidate SET state='AVAILABLE',retained_at=?,message=?,
+                       revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id=? AND resource_id IS NOT NULL
+                   AND preparation_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, retainedAt.toString(), message, candidateId.value().toString(),
+                retainOperationId.value().toString(),
+                session.project().value().toString()) == 1;
+    }
+
+    /** User chose not to use a candidate; this only marks review, never deletes history. */
+    public boolean markCandidateRejected(Session session, CandidateId candidateId,
+                                         long expectedRevision, String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        return sql().update("""
+                UPDATE gen_candidate SET state='REJECTED',message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='AVAILABLE' AND revision=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, message, candidateId.value().toString(), expectedRevision,
+                session.project().value().toString()) == 1;
+    }
+
+    public boolean markCandidateRetainFailed(Session session, CandidateId candidateId,
+                                             OperationId operationId, String errorCode,
+                                             String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        Objects.requireNonNull(errorCode, "errorCode");
+        Objects.requireNonNull(message, "message");
+        return sql().update("""
+                UPDATE gen_candidate SET state='RETAIN_FAILED',last_fetch_error=?,
+                       message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='RETAIN_PENDING'
+                   AND retain_operation_id=?
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, errorCode, message, candidateId.value().toString(),
+                operationId.value().toString(), session.project().value().toString()) == 1;
     }
 
     private TaskRecord requireTask(Session session, TaskId taskId) {

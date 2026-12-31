@@ -66,7 +66,86 @@ public final class CandidateTransactions implements CoreParticipant {
             CandidateCommand command, Function<CoreParticipant, Result<Receipt>> stage,
             Function<Receipt, Result<Unit>> associate) {
         var joint = new CandidateTransactions(write, command, stage, associate);
-        return writes.execute(write, joint.key.action(), joint.asset, command, joint::perform, joint);
+        // A caller abandoning its wait must not cancel the coordinator's submitting-- callback.
+        return writes.execute(write, joint.key.action(), joint.asset, command, joint::perform, joint)
+                .toCompletableFuture().minimalCompletionStage();
+    }
+
+    /** Synchronous check inside attach, before either participant commits. */
+    public static boolean matchesImage(ResourceId image, String expectedDigest) {
+        var stored = ResourceLedger.find(image);
+        return stored != null && stored.digest().equals(expectedDigest);
+    }
+
+    /** Recovery is read-only. PendingOperation does not expose the original preparation or ordinal. */
+    public static CompletionStage<Boolean> matchesRetain(WriteCoordinator writes, Write write, Incoming item) {
+        var joint = new CandidateTransactions(write, item, null, null);
+        return writes.read(new Query(write.session(), UUID.randomUUID()), () -> {
+            var entry = OperationRepository.find(joint.key);
+            return ok(entry != null && entry.digest().equals(joint.digest(joint.prepareBasis())));
+        }).thenApply(result -> result.status() == Status.OK && result.value());
+    }
+
+    /**
+     * A PREPARING row has no preparation id. Never guess a token by hash. Exclusive recovery
+     * has already retired unlocked older preparations. Fail closed on conflicting effects or locks.
+     */
+    public static boolean canRestartPreparation(WriteCoordinator writes, Session session,
+            CandidateId candidate, TaskId task, int attempt, String digest) {
+        return writes.pausedFor(session) && sql().query("""
+                SELECT 1 FROM operation WHERE candidate_id=? OR
+                    (action='RETAIN' AND subject_id=? AND candidate_attempt=?)
+                UNION ALL SELECT 1 FROM resource_hold WHERE purpose='CANDIDATE' AND holder=?
+                UNION ALL SELECT 1 FROM preparation p JOIN resource r ON r.id=p.resource_id
+                    WHERE p.session_id<>? AND p.state='HELD' AND r.sha256=?
+                LIMIT 1""", r -> true, candidate.value().toString(), task.value().toString(), attempt,
+                candidate.value().toString(), session.id().value().toString(), digest).isEmpty();
+    }
+
+    public enum Recovery { RECONCILE, CONTINUE, UNVERIFIED }
+
+    /**
+     * App invokes this on the exclusive project writer, after Core recovery, with B and writes paused.
+     * A missing lookup alone says nothing. Cross-check the exact preparation and absence of competing
+     * effects. A retired preparation cannot be used in another session, even for the same bytes.
+     */
+    public static Recovery recoverRetain(WriteCoordinator writes, Write write, Incoming item,
+                                         UUID owner, String responseDigest) {
+        if (!writes.pausedFor(write.session()) || write.confirmed() != null || write.step() != null
+                || write.submitted() != null || item.ordinal() != 1) return Recovery.UNVERIFIED;
+        var joint = new CandidateTransactions(write, item, null, null);
+        var existing = OperationRepository.find(joint.key);
+        String basis = joint.prepareBasis();
+        String digest = joint.digest(basis);
+        if (existing != null) {
+            return existing.digest().equals(digest) ? Recovery.RECONCILE : Recovery.UNVERIFIED;
+        }
+        String candidate = item.candidate().value().toString();
+        String task = item.task().value().toString();
+        String prep = item.preparation().value().toString();
+        String resource = item.image().value().toString();
+        boolean current = write.session().id().value().equals(owner);
+        if (owner == null || sql().query("""
+                SELECT 1 FROM preparation p JOIN resource r ON r.id=p.resource_id
+                WHERE p.id=? AND p.resource_id=? AND p.session_id=? AND p.state=? AND p.locked_op IS NULL
+                  AND r.sha256=? AND r.retired=0
+                  AND NOT EXISTS(SELECT 1 FROM operation WHERE prep_id=? OR candidate_id=?
+                      OR (action='RETAIN' AND subject_id=? AND candidate_attempt=?))
+                  AND NOT EXISTS(SELECT 1 FROM resource_hold WHERE purpose='CANDIDATE' AND holder=?)
+                """, r -> true, prep, resource, owner.toString(), current ? "HELD" : "RELEASED",
+                responseDigest, prep, candidate, task, item.attempt(), candidate).isEmpty()) {
+            return Recovery.UNVERIFIED;
+        }
+        if (current) return Recovery.CONTINUE;
+
+        // Record a definitive non-commit under the original key. A crash before B cleanup now
+        // leaves a discoverable, digest-checked failure for the ordinary receipt path.
+        long seq = OperationRepository.accept(joint.key, digest, basis, null, null, null);
+        sql().update("""
+                UPDATE operation SET candidate_id=?,subject_id=?,candidate_attempt=?,resource_id=?,prep_id=?
+                WHERE seq=?""", candidate, task, item.attempt(), resource, prep, seq);
+        OperationRepository.finish(seq, Status.FAILED, fail(Code.PERSISTENCE_ERROR).problem());
+        return Recovery.RECONCILE;
     }
 
     /** Only the observation fields and token may change on confirmation. Never persist the prompt in operation. */
@@ -87,13 +166,17 @@ public final class CandidateTransactions implements CoreParticipant {
         return new Acceptance(owner, replay.orElse(null), replay.isEmpty());
     }
 
+    private String digest(String immutable) {
+        return command instanceof Adoption item
+                ? OperationRepository.digest(immutable, write.confirmed(), item.expectedFrame(), item.observedInputs())
+                : OperationRepository.digest(immutable, write.confirmed());
+    }
+
     @Override public Optional<Result<Receipt>> previous(Write request, CandidateCommand expected) {
         if (owner != null || !write.equals(request) || !command.equals(expected)) {
             return Optional.of(fail(Code.OPERATION_MISMATCH));
         }
-        String digest = command instanceof Adoption item
-                ? OperationRepository.digest(basis, write.confirmed(), item.expectedFrame(), item.observedInputs())
-                : OperationRepository.digest(basis, write.confirmed());
+        String digest = digest(basis);
         var existing = OperationRepository.find(key);
         if (existing != null) {
             return Optional.of(existing.digest().equals(digest) ? existing.result() : fail(Code.OPERATION_MISMATCH));

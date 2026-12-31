@@ -25,6 +25,8 @@ import javax.imageio.ImageIO;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.panelweft.api.Access;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.CandidateId;
@@ -879,6 +881,77 @@ class ResponseLandingTest {
         }
     }
 
+    @Test
+    void int15LostPrepareOutcomeDoesNotAllowAnImmediateSecondPrepare() throws Exception {
+        try (var rig = new Rig("lost", 1024 * 1024)) {
+            rig.resources.enqueue(CandidateResults.unknown("响应丢失"));
+            var response = new RawImage(Media.PNG, png());
+            assertEquals(Status.UNKNOWN, await(rig.service.land(rig.session, rig.taskId, 1,
+                    List.of(response))).status());
+            var claim = rig.candidate();
+            assertEquals(CandidateRecord.State.PREPARING, claim.state());
+            assertEquals(Status.UNKNOWN, await(rig.service.recover(rig.session, rig.taskId, 1)).status());
+            assertEquals(claim, rig.candidate());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            assertEquals(1, rig.count("gen_call"));
+            assertEquals(AttemptRecord.Phase.DELIVERING, rig.attempt().phase());
+            assertArrayEquals(response.bytes(), Files.readAllBytes(rig.store.path(claim.tempRef())));
+        }
+    }
+
+    enum LateDelivery { NEW_REVISION_OK, NEW_REVISION_FAILED, REOPENED_OK, REOPENED_FAILED }
+
+    @ParameterizedTest @EnumSource(LateDelivery.class)
+    void int15LatePreparationCannotOverwriteAnotherClaim(LateDelivery scenario) throws Exception {
+        try (var rig = new Rig("late", 1024 * 1024)) {
+            var reply = new CompletableFuture<Result<PreparedImage>>();
+            rig.resources.delayed = reply;
+            var image = new RawImage(Media.PNG, png());
+            var pending = rig.service.land(rig.session, rig.taskId, 1, List.of(image));
+            rig.resources.entered.get(5, TimeUnit.SECONDS);
+            var old = rig.candidate();
+            assertEquals(CandidateRecord.State.PREPARING, old.state());
+            assertEquals(Code.RESOURCE_BUSY, await(rig.service.recover(rig.session, rig.taskId, 1)).problem().code());
+            assertEquals(1, rig.resources.prepareCalls.get());
+            boolean reopen = scenario == LateDelivery.REOPENED_OK || scenario == LateDelivery.REOPENED_FAILED;
+            var project = rig.session.project();
+            var active = reopen ? new Session(project, new SessionId(UUID.randomUUID())) : rig.session;
+            if (reopen) {
+                // Simulate the process boundary while keeping the original future solely for late delivery.
+                await(rig.storage.close(project.value()));
+                await(rig.storage.openExclusive(project.value(), rig.directory));
+                await(rig.storage.migrate(project.value()));
+                rig.storage.bind(project.value(), active.id().value());
+            }
+            var newer = await(rig.support.write(active, () -> {
+                if (reopen) {
+                    assertTrue(rig.repository.retirePreparationClaim(active, old));
+                    var ready = rig.repository.findCandidate(active, rig.candidateId);
+                    assertTrue(rig.repository.markCandidatePreparing(active, ready));
+                } else {
+                    // A later revision in the very same state must invalidate both callback types.
+                    assertEquals(1, sql().update("UPDATE gen_candidate SET revision=revision+1"));
+                }
+                return rig.repository.findCandidate(active, rig.candidateId);
+            }, value -> true));
+            assertTrue(newer.revision() > old.revision());
+            var prepared = new PreparedImage(new PreparationId(UUID.randomUUID()),
+                    new ImageInfo(new ResourceId(UUID.randomUUID()), Media.PNG, 2, 2, Access.AVAILABLE), false);
+            reply.complete(scenario == LateDelivery.NEW_REVISION_OK || scenario == LateDelivery.REOPENED_OK
+                    ? CandidateResults.ok(prepared) : CandidateResults.failed(Code.RESOURCE_UNREADABLE, "迟到失败"));
+            assertNotEquals(Status.OK, await(pending).status());
+            await(rig.support.read(active, () -> {
+                assertEquals(newer, rig.repository.findCandidate(active, rig.candidateId));
+                assertEquals(active.id().value(), rig.repository.preparationOwner(active, newer));
+                assertEquals(TaskState.RUNNING, rig.repository.findTask(active, rig.taskId).state());
+                assertEquals(AttemptRecord.Phase.DELIVERING, rig.repository.findAttempt(active, rig.taskId, 1).phase());
+                assertTrue(rig.repository.hasSuccessfulResponseEvidence(active, rig.taskId, 1));
+                return Unit.DONE;
+            }));
+            assertArrayEquals(image.bytes(), Files.readAllBytes(rig.store.path(old.tempRef())));
+        }
+    }
+
     /** Pause before a write or after commit, never while holding the SQLite transaction. */
     private static final class WriteGate implements ProjectTransactions {
         final CompletableFuture<Void> paused = new CompletableFuture<>();
@@ -1125,6 +1198,8 @@ class ResponseLandingTest {
         final AtomicInteger prepareCalls = new AtomicInteger();
         final AtomicInteger releaseCalls = new AtomicInteger();
         final Deque<Result<PreparedImage>> responses = new ArrayDeque<>();
+        final CompletableFuture<Void> entered = new CompletableFuture<>();
+        volatile CompletableFuture<Result<PreparedImage>> delayed;
         volatile Path lastFile;
         volatile boolean extensionMismatch;
 
@@ -1139,6 +1214,10 @@ class ResponseLandingTest {
             if (!Files.isRegularFile(file)) {
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         CandidateResults.failed(Code.RESOURCE_UNREADABLE, "missing image"));
+            }
+            if (delayed != null) {
+                entered.complete(null);
+                return delayed;
             }
             Result<PreparedImage> next = responses.pollFirst();
             if (next == null) {

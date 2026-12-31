@@ -204,6 +204,8 @@ public final class GenerationSchema {
                 "CREATE INDEX gen_candidate_resource ON gen_candidate(resource_id)",
                 "CREATE INDEX gen_candidate_state ON gen_candidate(state)")),
                 new Migration("generation", 2, List.of(
+                        "ALTER TABLE gen_candidate ADD COLUMN preparation_session TEXT")),
+                new Migration("generation", 3, List.of(
                         """
                         CREATE TABLE gen_remote_image(
                             candidate_id TEXT PRIMARY KEY REFERENCES gen_candidate(candidate_id),
@@ -215,7 +217,7 @@ public final class GenerationSchema {
                             created_at TEXT NOT NULL,
                             fetched_at TEXT
                         ) STRICT""")),
-                new Migration("generation", 3, List.of(
+                new Migration("generation", 4, List.of(
                         "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")));
     }
 }
