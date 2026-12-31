@@ -1,9 +1,11 @@
 package org.panelweft.app;
 
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.*;
@@ -20,11 +22,16 @@ import org.panelweft.api.*;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.candidate.RemoteImageDownloadService;
+import org.panelweft.generation.candidate.ResponseLandingService;
+import org.panelweft.generation.candidate.ResponseStore;
+import org.panelweft.generation.provider.*;
 import org.panelweft.generation.spi.CandidateParticipant;
 import org.panelweft.generation.store.*;
 import org.panelweft.generation.task.DispatchOutcome;
 import org.panelweft.generation.task.GenerationDraft;
 import org.panelweft.generation.task.GenerationPreview;
+import org.panelweft.generation.task.SendIntentCoordinator;
 import org.panelweft.persistence.Migration;
 import org.panelweft.persistence.SqliteProjectStorage;
 import org.panelweft.ui.Location;
@@ -439,6 +446,80 @@ class CandidateIntegrationTest {
         assertAvailable(read(preview.taskId()));
         assertEquals(1, count("gen_call"));
         assertEquals(0, calls());
+    }
+
+    @Test void b24ReopenAfterFetchFailureRollbackRetainsOriginalCandidateOnce() throws Exception {
+        var preview = preview("下载失败写回中断");
+        var confirmation = id();
+        var task = value(run(local -> local.submit(preview, confirmation))).task();
+        var clock = Clock.systemUTC();
+        var cache = new EndpointCapabilityCache();
+        var guard = new CredentialGuard(runtime.credentials(), cache);
+        var connections = new ConnectionService(cache, guard, setting -> fail("unexpected probe"), clock);
+        var reference = new RemoteImage("https://example.invalid/mock.png", Media.PNG);
+        var provider = new ImageProviderAdapter() {
+            final AtomicInteger sends = new AtomicInteger();
+            @Override public Mode mode() { return Mode.MOCK; }
+            @Override public CompletionStage<ProviderResult> submit(ProviderRequest request, CredentialGuard ignored) {
+                sends.incrementAndGet();
+                return CompletableFuture.completedFuture(new ProviderResult(
+                        SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                        AttemptRecord.RemoteOutcome.SUCCEEDED, List.of(), "mock", null, 200, null, null,
+                        null, null, null, 1, null, null, "MOCK", List.of(reference)));
+            }
+        };
+        var sender = new SendIntentCoordinator(repository, module.transactions, runtime.platform(), runtime.queries(),
+                connections, guard, provider, clock);
+        value(run(local -> sender.dispatch(session, task)));
+        var candidate = read(task).candidate().candidateId();
+
+        var png = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(new BufferedImage(3, 4, BufferedImage.TYPE_INT_RGB), "png", png));
+        var gets = new AtomicInteger();
+        Supplier<RemoteImageDownloadService> downloads = () -> new RemoteImageDownloadService(repository,
+                module.transactions, (url, media) -> {
+                    assertEquals(reference.url(), url);
+                    return CompletableFuture.completedFuture(gets.incrementAndGet() == 1
+                            ? org.panelweft.core.Results.fail(Code.PROVIDER_UNAVAILABLE)
+                            : org.panelweft.core.Results.ok(new RawImage(media, png.toByteArray())));
+                }, new ResponseLandingService(repository, module.transactions, module,
+                        new ResponseStore(directory.resolve(".generation-responses")), clock), clock);
+
+        // Abort after markRemoteFetchFailed has cleared the claim in the same transaction.
+        ddl("""
+                CREATE TRIGGER refuse_fetch_failure BEFORE UPDATE OF delivery_state ON gen_attempt
+                WHEN NEW.delivery_state='FAILED_RETRYABLE' BEGIN SELECT RAISE(ABORT,'delivery'); END""");
+        var failed = waitFor(run(local -> downloads.get().download(session, task, 1)));
+        assertEquals(Status.FAILED, failed.status());
+        assertEquals(Code.PERSISTENCE_ERROR, failed.problem().code());
+        var before = read(task);
+        assertEquals(CandidateRecord.State.EXPECTED, before.candidate().state());
+        assertEquals(AttemptRecord.DeliveryState.RETRIEVING, before.attempt().deliveryState());
+        assertEquals(1, count("gen_remote_image WHERE fetch_claim IS NOT NULL AND last_fetch_error IS NULL"));
+        ddl("DROP TRIGGER refuse_fetch_failure");
+
+        var old = session;
+        value(runtime.close(old));
+        session = value(runtime.open(null, old.project(), directory)).session();
+        assertNotEquals(old, session);
+        assertEquals(before, read(task));
+        var ready = value(run(local -> downloads.get().download(session, task, 1)));
+        assertEquals(candidate, ready.candidateId());
+        var view = value(run(local -> local.retain(candidate)));
+        assertEquals(view, value(run(local -> local.retain(candidate))));
+        var after = read(task);
+        assertAvailable(after);
+        assertEquals(confirmation, after.task().submitOperationId());
+        assertEquals(confirmation, after.attempt().operationId());
+        assertEquals(1, count("gen_remote_image WHERE fetch_attempt_count=2 "
+                + "AND fetch_claim IS NULL AND fetched_at IS NOT NULL"));
+        assertEquals(2, gets.get());
+        assertEquals(1, provider.sends.get());
+        assertEquals(0, calls());
+        assertEquals(1, module.calls.get());
+        for (var table : List.of("gen_call", "gen_candidate", "preparation", "operation WHERE action='RETAIN'")) {
+            assertEquals(1, count(table), table);
+        }
     }
 
     @Test void int06RestartBeforeOperationAllocationRechecksBytesWithoutNewInference() throws Exception {
