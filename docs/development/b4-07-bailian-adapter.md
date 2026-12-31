@@ -149,3 +149,29 @@
 打开库的已绑定事务入口），以区分同 Session 活跃拒绝与新 Session 旧领取接管；旧成功/旧失败
 隔离断言保留。`ResponseLandingTest` 26 项；`generation` 79 项；根 `clean verify` **616 项**
 通过，0 失败/错误/跳过。上述均为本地替身/受控事务回环，未调用真实百炼、未用真实密钥。
+
+## 2026-12-31 同步 main@44286c7（PR #20 B-S3-01）
+
+- PR #20 合入 main 后，#24 在旧 `f7033843` 基础上变 dirty（预期的 `GenerationRepository`
+  冲突）。合并提交 `6708e87` 的两个父提交为 `a7b0944` 与 `44286c7`。
+- 按组长 `docs/development/b20-integration.md` 的 B20-07 迁移顺序：
+  - 保留 main V2 `ALTER TABLE gen_candidate ADD COLUMN preparation_session TEXT`；
+  - #24 的 `CREATE TABLE gen_remote_image(...)` 从 V2 顺延为 **V3**；
+  - #24 的 `ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT` 从 V3 顺延为
+    **V4**；
+  - 没有改写任何已应用迁移语句；V1/V2 checksum 保持 main 的值。
+- 冲突处理：
+  - `GenerationRepository` 以 main 为底，只插入 #24 的 217 行 remote/fetch_claim 新增
+    （保留 main 的候选准备/恢复/保留新方法，不恢复旧签名）；
+  - `ResponseLandingTest` 用 union 合并两套纯新增测试：保留 main 的 int15 候选恢复回归，
+    同时保留 #24 的下载/接管回归；`ResponseLandingTest` 共 **31 项**；
+  - `GenerationSchema` 为 main V2 + #24 V3/V4；`GenerationPersistenceTest` 升级链断言
+    为 `[1,2,3,4]`，坏迁移编号移到 5；
+  - `GenerationMigrationTest` 更新 production 初始 4 条链与 v1 旧库升级到 4 条链的断言；
+    V1/V2 checksum 不变，V3 固定
+    `1367b03cba736382d2fb79bfe0e5098000e8dbf557e9959c0221318c6f659103`，
+    V4 固定 `d97a56250bd0eb621062fa198590f21b720351c530fab685acc2f91f94e319e9`；
+  - app 的 3 个合并冲突文件取 main（#24 相对 f703 未改 app 逻辑），只有迁移测试更新；
+  - core/WriteCoordinator、CandidateTransactions 及 #20 的 app 装配保持 main 版本。
+- 本地 `clean verify` 通过：**677 项**，失败/错误/跳过 0；generation 100 项、app 231 项。
+  未调用真实百炼、真实密钥或付费 API。
