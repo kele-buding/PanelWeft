@@ -38,7 +38,7 @@
     `Receipt.key == OpKey(project, ORDER_PAGES, opId)` 且 `structureRevision` 非空，更新
     revision/members 并 `formalSaveSucceeded(mark)`，返回 `PageOrderSubmission`；
     `CHECK` 原样返回，`UNKNOWN`/key 错/无结构修订均不推进；
-  - `reconcile` 以原编辑快照和操作号查询回执，待核对时阻止换号提交。成功的快照也不能再次提交。
+  - `reconcile` 以原编辑快照和操作号查询回执，待核对期间同号和换号都不能再次调用写接口。成功的快照也不能再次提交。
   - `reload(editing)`：只重读 `Order`，替换 revision/members，不改本地次序；
     保留旧 `local` 并清空 staged 标记，避免用冲突前的 mark 穿过确认。
   - `acceptCurrentOrder(editing)`：仅由用户显式调用，接受重载后的当前完整成员集合并把
@@ -67,7 +67,7 @@
 - order 读取失败/返回 SHOTS 类型：open 返回 FAILED/PERSISTENCE_ERROR；
 - restore 未知 DraftId：FAILED/INVALID_ARGUMENT，且不读 StructureService；
 - reorderPages 抛异常：submit 返回 UNKNOWN，revision/formalSequence 不变；同 OperationId
-  再次提交可完成并收到 structureRevision=6，证实原 staged mark 未丢；
+  再次提交曾可完成。#31 最终修订改为只查原键，仍校验 structureRevision=6、原 staged mark 和仅一次正式调用；
 - 成功提交后的 editing staged=false；不重新暂存立即再交返回 STATE_CONFLICT，零新 write；
   move 后得到 seq2 的新暂存稿，再提交成功 revision=7。
 - `latestPageOrderDraft` 空列表返回 Optional.empty；已暂存 PageOrder 后返回同
