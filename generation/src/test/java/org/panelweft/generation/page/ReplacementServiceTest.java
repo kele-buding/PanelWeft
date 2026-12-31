@@ -19,6 +19,7 @@ import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Batch;
+import org.panelweft.api.Binding;
 import org.panelweft.api.Choice;
 import org.panelweft.api.Code;
 import org.panelweft.api.Decision;
@@ -52,6 +53,7 @@ import org.panelweft.api.Status;
 import org.panelweft.api.Swap;
 import org.panelweft.api.VersionId;
 import org.panelweft.api.VersionInfo;
+import org.panelweft.api.Window;
 import org.panelweft.api.Write;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -215,7 +217,7 @@ class ReplacementServiceTest {
 
         OperationId operation = new OperationId(UUID.randomUUID());
         UUID step = UUID.randomUUID();
-        commands.replaceResponse = PageResults.ok(receipt(operation));
+        commands.replaceResponse = PageResults.ok(receipt(operation, preview));
         var committed = await(service.commit(SESSION, coordinator, preview, operation, step));
 
         assertEquals(Status.OK, committed.status());
@@ -297,7 +299,7 @@ class ReplacementServiceTest {
         assertTrue(coordinator.dirty());
         OpKey key = new OpKey(SESSION.project(), Action.REPLACE_SLOTS, operation);
         commands.receiptResponse = PageResults.ok(new Lookup(key,
-                PageResults.ok(receipt(operation))));
+                PageResults.ok(receipt(operation, preview))));
 
         var reconciled = await(service.reconcile(SESSION, coordinator, preview, operation));
 
@@ -311,9 +313,13 @@ class ReplacementServiceTest {
         var another = new PageDraftCoordinator(drafts.proxy, new DraftId(UUID.randomUUID()));
         var secondPreview = await(service.preview(SESSION, another, hints,
                 f.topSelection(), List.of(), null, null)).value();
+        OperationId second = new OperationId(UUID.randomUUID());
+        assertEquals(Status.UNKNOWN, await(service.commit(SESSION, another, secondPreview, second)).status());
+        assertEquals(Status.UNKNOWN, await(service.commit(SESSION, another, secondPreview,
+                new OperationId(UUID.randomUUID()))).status());
+        assertEquals(2, commands.replaceCalls.get());
         commands.receiptResponse = PageResults.failed(Code.PERSISTENCE_ERROR, "receipt down");
-        var unresolved = await(service.reconcile(SESSION, another, secondPreview,
-                new OperationId(UUID.randomUUID())));
+        var unresolved = await(service.reconcile(SESSION, another, secondPreview, second));
         assertEquals(Status.UNKNOWN, unresolved.status());
         assertEquals(0, another.formalSequence());
         assertTrue(another.dirty());
@@ -363,9 +369,10 @@ class ReplacementServiceTest {
         return new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
     }
 
-    private static Receipt receipt(OperationId operation) {
+    private static Receipt receipt(OperationId operation, ReplacementDraft preview) {
+        Ref saved = new Ref(preview.swap().page().asset(), new VersionId(UUID.randomUUID()));
         return new Receipt(new OpKey(SESSION.project(), Action.REPLACE_SLOTS, operation), NOW,
-                List.of(), 5L, List.of(), 1, true, UUID.randomUUID());
+                List.of(new Binding(preview.submitted().draft(), saved, 2)), null, List.of(), 1, true, UUID.randomUUID());
     }
 
     private static void assertFailed(Result<?> result) {
@@ -396,6 +403,12 @@ class ReplacementServiceTest {
         }
     }
 
+    private static <T> Result<Batch<T>> reply(Window request, Result<Batch<T>> result) {
+        if (result.status() != Status.OK) return result;
+        var batch = result.value();
+        return PageResults.ok(new Batch<>(request.query(), batch.items(), batch.nextOffset(), batch.revision()));
+    }
+
     private static final class QueryStub {
         Result<Detail> detail;
         final Map<AssetId, Result<Batch<VersionInfo>>> versions = new HashMap<>();
@@ -411,7 +424,7 @@ class ReplacementServiceTest {
                     if (method.getName().equals("versions")) {
                         versionCalls++;
                         Result<Batch<VersionInfo>> result = versions.get((AssetId) args[1]);
-                        return CompletableFuture.completedFuture(result != null ? result
+                        return CompletableFuture.completedFuture(result != null ? reply((Window) args[0], result)
                                 : PageResults.failed(Code.PERSISTENCE_ERROR, "no fake versions"));
                     }
                     throw new UnsupportedOperationException(method.getName());
@@ -426,7 +439,7 @@ class ReplacementServiceTest {
                 new Class<?>[]{DependencyService.class}, (self, method, args) -> {
                     if (method.getName().equals("impacts")) {
                         impactsCalls++;
-                        return CompletableFuture.completedFuture(impacts);
+                        return CompletableFuture.completedFuture(reply((Window) args[0], impacts));
                     }
                     throw new UnsupportedOperationException(method.getName());
                 });

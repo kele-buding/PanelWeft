@@ -11,6 +11,7 @@ import org.panelweft.api.Issue;
 import org.panelweft.api.PageLayout;
 import org.panelweft.api.Position;
 import org.panelweft.api.Ref;
+import org.panelweft.api.Session;
 import org.panelweft.api.VersionInfo;
 
 /**
@@ -21,7 +22,17 @@ import org.panelweft.api.VersionInfo;
  */
 public record ReplacementHints(Ref page, long linkRevision, PageLayout layout,
                                List<Issue> issues,
-                               Map<Position, PositionHint> positions) {
+                               Map<Position, PositionHint> positions, Session session) {
+    public ReplacementHints(Ref page, long linkRevision, PageLayout layout,
+                            List<Issue> issues, Map<Position, PositionHint> positions) {
+        this(page, linkRevision, layout, issues, positions, null);
+    }
+
+    ReplacementHints inSession(Session owner) {
+        if (session != null && !session.equals(owner)) throw new IllegalArgumentException("foreign session");
+        return session != null ? this : new ReplacementHints(page, linkRevision, layout, issues, positions, owner);
+    }
+
     public ReplacementHints {
         Objects.requireNonNull(page, "page");
         Objects.requireNonNull(layout, "layout");

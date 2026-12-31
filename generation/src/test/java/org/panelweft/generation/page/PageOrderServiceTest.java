@@ -15,6 +15,7 @@ import java.util.concurrent.CompletionStage;
 
 import org.junit.jupiter.api.Test;
 import org.panelweft.api.Action;
+import org.panelweft.api.AssetCommandService;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.Batch;
 import org.panelweft.api.Code;
@@ -25,6 +26,7 @@ import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
 import org.panelweft.api.Edit;
 import org.panelweft.api.Kind;
+import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.Order;
@@ -243,13 +245,34 @@ class PageOrderServiceTest {
         assertTrue(editing.staged());
 
         OperationId secondOperation = new OperationId(UUID.randomUUID());
-        f.structure.receipts.add(PageResults.ok(receipt(new OperationId(UUID.randomUUID()), 6L)));
         Result<PageOrderSubmission> wrongKey = await(f.service.submit(editing, secondOperation));
 
         assertEquals(Status.UNKNOWN, wrongKey.status());
         assertEquals(5L, editing.revision());
         assertEquals(0, editing.drafts().formalSequence());
-        assertEquals(2, f.structure.writes.size());
+        assertEquals(1, f.structure.writes.size());
+
+        var replies = new ArrayDeque<Result<Lookup>>();
+        var key = new OpKey(SESSION.project(), Action.ORDER_PAGES, lostOperation);
+        replies.add(PageResults.ok(new Lookup(new OpKey(SESSION.project(), Action.ORDER_PAGES, secondOperation),
+                PageResults.ok(receipt(secondOperation, 6L)))));
+        replies.add(PageResults.failed(Code.PERSISTENCE_ERROR, "receipt unavailable"));
+        replies.add(PageResults.ok(new Lookup(key, PageResults.ok(receipt(lostOperation, 6L)))));
+        var commands = (AssetCommandService) Proxy.newProxyInstance(AssetCommandService.class.getClassLoader(),
+                new Class<?>[]{AssetCommandService.class}, (self, method, args) -> {
+                    assertEquals("receipt", method.getName());
+                    assertEquals(key, args[1]);
+                    return CompletableFuture.completedFuture(replies.removeFirst());
+                });
+        assertEquals(Status.UNKNOWN, await(f.service.reconcile(editing, secondOperation, commands)).status());
+        assertEquals(Status.UNKNOWN, await(f.service.reconcile(editing, lostOperation, commands)).status());
+        assertEquals(Status.UNKNOWN, await(f.service.reconcile(editing, lostOperation, commands)).status());
+        assertEquals(0, editing.drafts().formalSequence());
+        var success = await(f.service.reconcile(editing, lostOperation, commands));
+        assertEquals(Status.OK, success.status());
+        assertEquals(6L, success.value().editing().revision());
+        assertEquals(1, editing.drafts().formalSequence());
+        assertEquals(1, f.structure.writes.size());
     }
 
     @Test
@@ -330,6 +353,18 @@ class PageOrderServiceTest {
         PageOrderSubmission accepted = await(f.service.submit(restaged, second)).value();
         assertEquals(7L, accepted.editing().revision());
         assertEquals(2, f.structure.writes.size());
+    }
+
+    @Test
+    void alreadySubmittedSnapshotCannotBeWrittenAgainUnderAnotherKey() {
+        Fixture f = new Fixture();
+        var moved = await(f.service.move(await(f.service.open(SESSION)).value(), 0, 1)).value();
+        var op = new OperationId(UUID.randomUUID());
+        f.structure.receipts.add(PageResults.ok(receipt(op, 6L)));
+        assertEquals(Status.OK, await(f.service.submit(moved, op)).status());
+        var repeated = await(f.service.submit(moved, new OperationId(UUID.randomUUID())));
+        assertEquals(Code.STATE_CONFLICT, repeated.problem().code());
+        assertEquals(1, f.structure.writes.size());
     }
 
     @Test
