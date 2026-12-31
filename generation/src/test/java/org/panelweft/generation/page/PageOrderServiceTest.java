@@ -317,9 +317,19 @@ class PageOrderServiceTest {
         assertEquals(0, editing.drafts().formalSequence());
         assertTrue(editing.staged());
         f.structure.throwOnReorder = false;
-        f.structure.receipts.add(PageResults.ok(receipt(operation, 6L)));
-
-        Result<PageOrderSubmission> retried = await(f.service.submit(editing, operation));
+        assertEquals(Status.UNKNOWN, await(f.service.submit(editing, operation)).status());
+        assertEquals(Status.UNKNOWN, await(f.service.submit(editing, new OperationId(UUID.randomUUID()))).status());
+        assertEquals(1, f.structure.writes.size());
+        var key = new OpKey(SESSION.project(), Action.ORDER_PAGES, operation);
+        var commands = (AssetCommandService) Proxy.newProxyInstance(AssetCommandService.class.getClassLoader(),
+                new Class<?>[]{AssetCommandService.class}, (self, method, args) -> {
+                    assertEquals("receipt", method.getName());
+                    assertEquals(key, args[1]);
+                    return CompletableFuture.completedFuture(PageResults.ok(
+                            new Lookup(key, PageResults.ok(receipt(operation, 6L)))));
+                });
+        Result<PageOrderSubmission> retried = await(f.service.reconcile(editing, operation, commands));
+        assertEquals(1, f.structure.writes.size());
 
         assertEquals(Status.OK, retried.status());
         assertEquals(6L, retried.value().receipt().structureRevision());

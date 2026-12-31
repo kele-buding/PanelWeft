@@ -627,6 +627,156 @@ class PageEditServiceTest {
         assertEquals(Status.OK, await(page.drafts().store(SESSION, mark, service.pageEdit(page))).status());
     }
 
+    private static <T> Result<T> orderChanged() {
+        return new Result<>(Status.CHECK, null, new Problem(Code.STRUCTURE_CONFLICT, "页序已变化",
+                null, UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(), null));
+    }
+
+    @Test
+    void onlyAConfirmedNewPageSaveConflictAllowsOrderReview() {
+        var frame = frameRef();
+        var page = pageRef();
+        var queries = new QueryStub();
+        var commands = new CommandStub();
+        var structures = new StructureStub(new Order(OrderKind.PAGES, 5, List.of()));
+        var service = service(queries, structures, commands, new DraftStub());
+        var form = await(service.open(newLocation())).value().withName("新页")
+                .withLayout(PageLayoutModel.single(frame), null);
+        var mark = form.drafts().beginEdit();
+        queries.details.put(frame, orderChanged());
+        assertEquals(Status.CHECK, await(service.save(form, new OperationId(UUID.randomUUID()), null)).status());
+        assertEquals(Status.FAILED, await(service.reviewOrder(form)).status());
+        assertEquals(0, commands.savePageCalls.get());
+
+        queries.details.put(frame, PageResults.ok(frameDetail(frame, Access.AVAILABLE, true)));
+        queries.details.put(page, PageResults.ok(pageDetail(page, form.layout(), "原页", 2)));
+        var existing = await(service.open(currentLocation(page))).value();
+        existing.drafts().beginEdit();
+        commands.response = orderChanged();
+        assertEquals(Status.CHECK, await(service.save(existing, new OperationId(UUID.randomUUID()), null)).status());
+        assertEquals(Status.FAILED, await(service.reviewOrder(existing)).status());
+        commands.response = PageResults.failed(Code.PERSISTENCE_ERROR, "保存失败");
+        assertEquals(Status.FAILED, await(service.save(form, new OperationId(UUID.randomUUID()), null)).status());
+        assertEquals(Status.FAILED, await(service.reviewOrder(form)).status());
+
+        var operation = new OperationId(UUID.randomUUID());
+        commands.response = PageResults.unknown("回执丢失");
+        assertEquals(Status.UNKNOWN, await(service.save(form, operation, null)).status());
+        assertEquals(Status.FAILED, await(service.reviewOrder(form)).status());
+        assertEquals(Status.FAILED, await(service.save(form, new OperationId(UUID.randomUUID()), null)).status());
+        assertEquals(1, structures.orderCalls.get());
+        var key = new OpKey(SESSION.project(), Action.SAVE_PAGE, operation);
+        commands.receiptResponse = PageResults.ok(new Lookup(key, orderChanged()));
+        assertEquals(Status.CHECK, await(service.reconcileSaved(form, operation, mark)).status());
+        assertEquals(Status.FAILED, await(service.save(form, new OperationId(UUID.randomUUID()), null)).status());
+        structures.orderDelay = CompletableFuture.completedFuture(PageResults.ok(new Order(OrderKind.PAGES, 6,
+                List.of(page.asset()))));
+        assertEquals(Status.OK, await(service.reviewOrder(form)).status());
+        assertEquals(3, commands.savePageCalls.get());
+        assertEquals(mark, form.drafts().submitMark());
+    }
+
+    @Test
+    void delayedOrderReviewUsesLatestEditsAndUndoRedoKeepTheConfirmedRevision() {
+        var first = frameRef();
+        var second = frameRef();
+        var queries = new QueryStub();
+        queries.details.put(first, PageResults.ok(frameDetail(first, Access.AVAILABLE, true)));
+        queries.details.put(second, PageResults.ok(frameDetail(second, Access.AVAILABLE, true)));
+        var drafts = new DraftStub();
+        var commands = new CommandStub();
+        commands.response = orderChanged();
+        var structures = new StructureStub(new Order(OrderKind.PAGES, 5, List.of()));
+        var service = service(queries, structures, commands, drafts);
+        var original = await(service.open(newLocation())).value().withName("原稿")
+                .withLayout(PageLayoutModel.stacked(first, second), null);
+        var draft = original.drafts();
+        var firstMark = draft.beginEdit();
+        var latePut = drafts.putDelay = new CompletableFuture<>();
+        var autosave = draft.store(SESSION, firstMark, service.pageEdit(original));
+        drafts.putDelay = null;
+        assertEquals(Status.CHECK, await(service.save(original, new OperationId(UUID.randomUUID()), null)).status());
+        structures.orderDelay = new CompletableFuture<>();
+        var reviewing = service.reviewOrder(original);
+        assertFalse(reviewing.toCompletableFuture().isDone());
+        var history = new PageEditHistory();
+        history.remember(original);
+        var latest = original.withName("改稿").withLayout(PageLayoutModel.single(second), Position.BOTTOM);
+        draft.beginEdit();
+        structures.orderDelay.complete(PageResults.ok(new Order(OrderKind.PAGES, 6, List.of(pageRef().asset()))));
+        var review = await(reviewing).value();
+        assertEquals(2, draft.localSequence());
+        var confirmed = await(service.confirmOrder(latest, review)).value();
+        assertEquals(6, confirmed.orderRevision());
+        assertEquals(Position.BOTTOM, confirmed.reductionChoice());
+        assertEquals(new DraftMark(firstMark.draft(), 3), drafts.marks.getLast());
+        assertEquals(service.pageEdit(confirmed), drafts.lastEdit);
+        latePut.complete(PageResults.ok(new DraftHead(firstMark.draft(), 1, Kind.PAGE, null, NOW)));
+        assertEquals(Status.OK, await(autosave).status());
+        assertEquals(3, draft.latestHead().sequence());
+        assertEquals(1, commands.savePageCalls.get());
+        var undone = history.undo(confirmed).orElseThrow();
+        draft.beginEdit();
+        assertEquals(6, undone.orderRevision());
+        assertEquals(original.layout(), undone.layout());
+        var redone = history.redo(undone).orElseThrow();
+        draft.beginEdit();
+        assertEquals(confirmed, redone);
+        var operation = new OperationId(UUID.randomUUID());
+        commands.response = PageResults.ok(receipt(operation, pageRef(), firstMark.draft()));
+        assertEquals(Status.OK, await(service.save(redone, operation, null)).status());
+        assertEquals(new PageEdit(null, "改稿", PageLayoutModel.single(second), 6L, null,
+                null, null, null), commands.lastPageEdit);
+    }
+
+    @Test
+    void failedOrAbandonedOrderReviewRetainsTheDraftAndCanBeRetried() {
+        var frame = frameRef();
+        var queries = new QueryStub();
+        queries.details.put(frame, PageResults.ok(frameDetail(frame, Access.AVAILABLE, true)));
+        var commands = new CommandStub();
+        commands.response = orderChanged();
+        var drafts = new DraftStub();
+        var structures = new StructureStub(new Order(OrderKind.PAGES, 5, List.of()));
+        var service = service(queries, structures, commands, drafts);
+        var form = await(service.open(newLocation())).value().withName("新页")
+                .withLayout(PageLayoutModel.single(frame), null);
+        var draft = form.drafts();
+        var original = await(draft.store(SESSION, service.pageEdit(form))).value();
+        assertEquals(Status.CHECK, await(service.save(form, new OperationId(UUID.randomUUID()), null)).status());
+        structures.orderDelay = CompletableFuture.failedFuture(new IllegalStateException("断开"));
+        assertEquals(Code.PERSISTENCE_ERROR, await(service.reviewOrder(form)).problem().code());
+        var order = PageResults.ok(new Order(OrderKind.PAGES, 6, List.of(pageRef().asset())));
+        structures.orderDelay = CompletableFuture.completedFuture(order);
+        var review = await(service.reviewOrder(form)).value();
+        assertEquals(1, draft.localSequence());
+        assertEquals(1, drafts.marks.size());
+
+        drafts.putDelay = new CompletableFuture<>();
+        var updating = service.confirmOrder(form, review);
+        assertEquals(Status.FAILED, await(service.confirmOrder(form, review)).status());
+        assertEquals(Status.FAILED, await(draft.store(SESSION, draft.submitMark(), service.pageEdit(form))).status());
+        assertEquals(2, drafts.marks.size());
+        var latest = form.withName("后续修改");
+        draft.beginEdit();
+        drafts.putDelay.complete(PageResults.failed(Code.PERSISTENCE_ERROR, "写入失败"));
+        assertEquals(Code.PERSISTENCE_ERROR, await(updating).problem().code());
+        assertEquals(5, latest.orderRevision());
+        assertEquals(original, draft.latestHead());
+        assertEquals(Status.FAILED, await(service.save(latest, new OperationId(UUID.randomUUID()), null)).status());
+        drafts.putDelay = null;
+        var retry = await(service.reviewOrder(latest)).value();
+        structures.orderDelay = new CompletableFuture<>();
+        var lateReview = service.reviewOrder(latest);
+        var recovered = await(service.confirmOrder(latest, retry)).value();
+        structures.orderDelay.complete(order);
+        assertEquals(Code.STALE_QUERY, await(lateReview).problem().code());
+        assertEquals("后续修改", recovered.name());
+        assertEquals(6, recovered.orderRevision());
+        assertEquals(4, draft.latestHead().sequence());
+        assertEquals(1, commands.savePageCalls.get());
+    }
+
     private PageEditService service(QueryStub queries, StructureStub structures,
                                     CommandStub commands, DraftStub drafts) {
         return new PageEditService(queries.proxy, structures.proxy, commands.proxy, drafts.proxy);
@@ -708,6 +858,7 @@ class PageEditServiceTest {
     }
 
     private static final class StructureStub {
+        CompletableFuture<Result<Order>> orderDelay;
         final AtomicInteger orderCalls = new AtomicInteger();
         final Order order;
         final StructureService proxy;
@@ -719,6 +870,7 @@ class PageEditServiceTest {
                     new Class<?>[]{StructureService.class}, (self, method, args) -> {
                         if (method.getName().equals("order")) {
                             orderCalls.incrementAndGet();
+                            if (orderDelay != null) return orderDelay;
                             return CompletableFuture.completedFuture(PageResults.ok(order));
                         }
                         throw new UnsupportedOperationException(method.getName());
@@ -763,6 +915,8 @@ class PageEditServiceTest {
     }
 
     private static final class DraftStub {
+        CompletableFuture<Result<DraftHead>> putDelay;
+        Edit lastEdit;
         final Map<DraftId, Result<Optional<Draft>>> reads = new HashMap<>();
         final List<DraftMark> marks = new ArrayList<>();
         final List<DraftHead> listHeads = new ArrayList<>();
@@ -778,6 +932,8 @@ class PageEditServiceTest {
                     if (method.getName().equals("put")) {
                         DraftMark mark = (DraftMark) args[1];
                         marks.add(mark);
+                        lastEdit = (Edit) args[2];
+                        if (putDelay != null) return putDelay;
                         return CompletableFuture.completedFuture(PageResults.ok(new DraftHead(
                                 mark.draft(), mark.sequence(), Kind.PAGE, null, NOW)));
                     }

@@ -301,10 +301,17 @@ class ReplacementServiceTest {
         commands.receiptResponse = PageResults.ok(new Lookup(key,
                 PageResults.ok(receipt(operation, preview))));
 
+        var verified = commands.receiptResponse;
+        commands.receiptResponse = PageResults.ok(new Lookup(key, PageResults.ok(new Receipt(key, NOW,
+                List.of(new Binding(preview.submitted().draft(), f.page, 1)), null, List.of(), 0, false, UUID.randomUUID()))));
+        assertEquals(Status.UNKNOWN, await(service.reconcile(SESSION, coordinator, preview, operation)).status());
+        assertEquals(0, coordinator.formalSequence());
+        assertEquals(1, commands.receiptCalls.get());
+        commands.receiptResponse = verified;
         var reconciled = await(service.reconcile(SESSION, coordinator, preview, operation));
 
         assertEquals(Status.OK, reconciled.status());
-        assertEquals(1, commands.receiptCalls.get());
+        assertEquals(2, commands.receiptCalls.get());
         assertEquals(key, commands.lastReceiptKey);
         assertEquals(1, commands.replaceCalls.get());
         assertEquals(1, coordinator.formalSequence());

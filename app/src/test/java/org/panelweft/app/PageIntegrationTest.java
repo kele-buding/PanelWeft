@@ -141,6 +141,81 @@ class PageIntegrationTest {
 
     private Ref createPage(String name, PageLayout layout) { return save(form(name, layout)).base(); }
 
+    @Test void newPageOrderReviewStagesTheSameDraftAndOnlyAnExplicitSaveAppendsIt() throws Exception {
+        var top = frame("远景", 0x224466);
+        var bottom = frame("近景", 0x778899);
+        var first = form("甲", stacked(top, bottom));
+        var mark = first.drafts().submitMark();
+        var draft = new PageEdit(null, first.name(), first.layout(), first.orderRevision(),
+                null, null, "分镜手稿", "补充近景");
+        value(first.drafts().store(session, mark, draft));
+        var second = createPage("乙", single(bottom));
+        var external = order();
+        var restored = value(editor.open(location(null, null, mark.draft())));
+        assertEquals(draft, editor.pageEdit(restored));
+        assertEquals(Code.STRUCTURE_CONFLICT, await(editor.save(restored, operation(), null)).problem().code());
+        var review = value(editor.reviewOrder(restored));
+        assertEquals(external, review.order());
+        assertEquals(mark, restored.drafts().submitMark());
+        assertEquals(draft, read(mark.draft()).edit());
+        var updated = value(editor.confirmOrder(restored, review));
+        var staged = read(mark.draft());
+        assertEquals(new DraftMark(mark.draft(), mark.sequence() + 1), updated.drafts().submitMark());
+        assertEquals(updated.drafts().latestHead(), staged.head());
+        assertEquals(new PageEdit(null, "甲", stacked(top, bottom), external.revision(),
+                null, null, "分镜手稿", "补充近景"), staged.edit());
+        assertEquals(external, order());
+
+        restart();
+        var saved = save(value(editor.open(location(null, null, mark.draft())))).base();
+        restart();
+        assertEquals(new Order(OrderKind.PAGES, external.revision() + 1,
+                List.of(second.asset(), saved.asset())), order());
+        assertEquals("甲", current(saved).name());
+        assertEquals(stacked(top, bottom), current(saved).layout());
+        assertEquals(single(bottom), current(second).layout());
+        assertTrue(value(runtime.drafts().read(query(), mark.draft())).isEmpty());
+    }
+
+    @Test void reorderedPagesAndASecondConflictPreserveExternalOrderAndAppendOnce() throws Exception {
+        var art = frame("原图", 0x778899);
+        var first = createPage("甲", single(art));
+        var second = createPage("乙", single(art));
+        var third = createPage("丙", single(art));
+        var draft = form("新页", single(art));
+        var head = value(draft.drafts().store(session, draft.drafts().submitMark(), editor.pageEdit(draft)));
+        value(orders.submit(value(orders.move(value(orders.open(session)), 0, 1)), operation()));
+        var restored = value(editor.open(location(null, null, head.id())));
+        assertEquals(Code.STRUCTURE_CONFLICT, await(editor.save(restored, operation(), null)).problem().code());
+        var review = value(editor.reviewOrder(restored));
+        assertEquals(List.of(second.asset(), first.asset(), third.asset()), review.order().members());
+        var updated = value(editor.confirmOrder(restored, review));
+        assertEquals(review.order(), order());
+        value(orders.submit(value(orders.move(value(orders.open(session)), 2, 0)), operation()));
+        assertEquals(Code.STRUCTURE_CONFLICT, await(editor.save(updated, operation(), null)).problem().code());
+        assertEquals(Code.STATE_CONFLICT, await(editor.confirmOrder(updated, review)).problem().code());
+        var again = value(editor.confirmOrder(updated, value(editor.reviewOrder(updated))));
+        assertEquals(head.sequence() + 2, read(head.id()).head().sequence());
+        var saved = save(again).base();
+        assertEquals(List.of(third.asset(), second.asset(), first.asset(), saved.asset()), order().members());
+    }
+
+    @Test void orderReviewDoesNotTransferAcrossProjectSessionsEvenForTheSameDraft() throws Exception {
+        var art = frame("原图", 0x224466);
+        var draft = form("甲", single(art));
+        var head = value(draft.drafts().store(session, draft.drafts().submitMark(), editor.pageEdit(draft)));
+        var second = createPage("乙", single(art));
+        assertEquals(Code.STRUCTURE_CONFLICT, await(editor.save(draft, operation(), null)).problem().code());
+        var old = value(editor.reviewOrder(draft));
+        restart();
+        var restored = value(editor.open(location(null, null, head.id())));
+        assertEquals(Code.STRUCTURE_CONFLICT, await(editor.save(restored, operation(), null)).problem().code());
+        assertEquals(Code.STATE_CONFLICT, await(editor.confirmOrder(restored, old)).problem().code());
+        assertEquals(head, read(head.id()).head());
+        assertEquals(editor.pageEdit(draft), read(head.id()).edit());
+        assertEquals(List.of(second.asset()), order().members());
+    }
+
     @Test void intBPage01LayoutSwitchUndoRedoAndDraftSurviveRestartWithExactFrames() throws Exception {
         var top = frame("远景", 0x224466);
         var bottom = frame("近景", 0x778899);
