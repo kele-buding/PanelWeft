@@ -7,7 +7,7 @@ import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
-import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.plan.PlanContext;
 import org.panelweft.generation.task.*;
 import org.panelweft.ui.*;
 
@@ -30,11 +30,26 @@ final class GenerationTab extends StudioTab {
     private boolean edited;
     private long revision;
     private int required;
-    private ServiceSetting setting = LocalGeneration.MOCK;
+    private ServiceSetting setting;
+    private PlanContext plan;
+    private final Label model = wrap("");
+    private Runnable unsubscribe = () -> {};
 
     GenerationTab(GenerationWorkspace studio, Location at) {
         super(studio, at);
-        if (at.exact() == null || at.plan() != null) {
+        setting = studio.selected();
+        unsubscribe = studio.onSettings(() -> {
+            setting = studio.selected();
+            model.setText(service(setting.endpoint()));
+            invalidate();
+            message.setText("生成设置或探测结果已变化，请重新预览");
+        });
+        if (at.plan() != null) {
+            message.setText("核对计划及前置步骤…");
+            show(studio.plans.read(at), this::planned);
+            return;
+        }
+        if (at.exact() == null) {
             message.setText("请从已保存的具体分镜或画格版本进入");
             body.getChildren().add(new SourcePicker(studio, Kind.SHOT, "选择分镜",
                     info -> studio.host.open(studio.at(View.GENERATE, info.ref()))));
@@ -46,6 +61,20 @@ final class GenerationTab extends StudioTab {
             else if (at.view() == View.GENERATE && detail.kind() == Kind.SHOT) open(detail, List.of());
             else message.setText("入口版本类型不匹配");
         });
+    }
+
+    private void planned(PlanContext context) {
+        plan = context;
+        if (!plan.canGenerate()) {
+            message.setText("步骤 " + plan.step().state() + " · "
+                    + Objects.requireNonNullElse(plan.step().message(), "请核对原任务与前置成果"));
+            if (plan.task() != null) body.getChildren().add(go("核对已绑定任务", Icon.CLOCK,
+                    studio.task(plan.task(), null)));
+            return;
+        }
+        frame = plan.originalFrame();
+        frameTitle = caption(plan.target());
+        show(studio.assets.detail(studio.query(), plan.shot()), item -> open(item, plan.selectedLinks()));
     }
 
     private void frame(Detail detail) {
@@ -86,7 +115,7 @@ final class GenerationTab extends StudioTab {
             return;
         }
         shot = detail;
-        entry = studio.at(View.GENERATE, detail.info().ref());
+        entry = plan == null ? studio.at(View.GENERATE, detail.info().ref()) : at;
         body.getChildren().clear();
         body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
         if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle, new Picture(this, frameTitle).from(frame)));
@@ -95,7 +124,8 @@ final class GenerationTab extends StudioTab {
             if (input.use() != Use.SOURCE) add(input, allowed(input));
         }
         for (var input : shot.effective()) add(input, false);
-        for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
+        if (plan != null) body.getChildren().add(wrap("计划输入已锁定 · 确认生成后才启动步骤"));
+        if (plan == null) for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
             var use = kind == Kind.CHARACTER ? Use.CHARACTER : Use.SCENE;
             context.getChildren().add(more(kind == Kind.CHARACTER ? "添加角色文字" : "添加场景文字",
                     new SourcePicker(studio, kind, "加入提示词", version -> add(
@@ -125,7 +155,10 @@ final class GenerationTab extends StudioTab {
     }
 
     private FlowPane options() {
-        return new FlowPane(8, 6, wrap(service(setting.endpoint())), size);
+        model.setText(service(setting.endpoint()));
+        var settings = Ui.button("服务与模型", Icon.SETTINGS, () -> studio.settings(root.getScene().getWindow()));
+        settings.setId("generation-settings");
+        return new FlowPane(8, 6, model, size, settings);
     }
 
     private static boolean usable(Detail detail) {
@@ -138,7 +171,7 @@ final class GenerationTab extends StudioTab {
     }
 
     private void add(Link input, boolean include) {
-        if (!shown.add(input.input())) {
+        if (!shown.add(input.input()) && !(plan != null && include)) {
             message.setText("此版本已在来源列表，请直接勾选");
             return;
         }
@@ -173,6 +206,7 @@ final class GenerationTab extends StudioTab {
                 var choose = new CheckBox(title);
                 choose.setWrapText(true);
                 choose.setSelected(include);
+                choose.setDisable(plan != null);
                 choose.setOnAction(event -> {
                     if (choose.isSelected()) selected.put(input, detail);
                     else selected.remove(input);
@@ -195,6 +229,7 @@ final class GenerationTab extends StudioTab {
     }
 
     private List<Link> ordered() {
+        if (plan != null) return plan.selectedLinks().stream().filter(selected::containsKey).toList();
         return selected.keySet().stream().sorted(Comparator.comparing(Link::use)).toList();
     }
 
@@ -228,14 +263,25 @@ final class GenerationTab extends StudioTab {
 
     private void preview() {
         if (required != 0) { message.setText("正在读取选中的输入，请稍后再预览"); return; }
+        if (plan != null && !ordered().equals(plan.selectedLinks())) {
+            message.setText("无法完整读取计划指定输入，请在计划内核对");
+            return;
+        }
         invalidate();
         resultBox.getChildren().clear();
         long ticket = revision;
         var draft = new GenerationDraft(new TaskId(UUID.randomUUID()), ordered(), frame,
                 addition.getText(), parameters(), setting.endpoint().id());
         message.setText("正在核对版本和模型能力…");
-        show(studio.local.preview(entry, draft), value -> {
-            if (revision != ticket) { message.setText("输入已变化，请重新预览"); return; }
+        var request = plan == null ? studio.local.preview(entry, draft)
+                : studio.plans.preview(studio.local, entry, draft);
+        request.whenCompleteAsync((reply, error) -> {
+            if (closed || ticket != revision) return;
+            if (error != null || reply == null || reply.status() != Status.OK) {
+                message.setText(reply == null ? "未能取得预览，请重新核对" : reply.problem().message());
+                return;
+            }
+            var value = reply.value();
             frozen = value;
             var endpoint = value.endpoint();
             String network = endpoint.mode() == Mode.REAL
@@ -251,7 +297,7 @@ final class GenerationTab extends StudioTab {
             send.setDisable(false);
             message.setText("请核对上方最终提示词、版本与费用");
             scrollToEnd();
-        });
+        }, Platform::runLater);
     }
 
     private void confirmGeneration() {
@@ -272,19 +318,31 @@ final class GenerationTab extends StudioTab {
         var operation = new OperationId(UUID.randomUUID());
         message.setText("正在受理并生成候选…");
         report(job, JobState.RUNNING, message.getText());
-        studio.local.generate(value, operation).whenCompleteAsync((result, failure) -> {
+        var submitted = plan == null ? studio.local.generate(value, operation)
+                : studio.plans.generate(studio.local, value, operation);
+        submitted.whenCompleteAsync((result, failure) -> {
             if (closed) return;
             busy(false);
             studio.refresh();
-            var taskLink = go("查看原任务", Icon.CLOCK, studio.task(job, null));
+            var original = job;
+            if (result != null && result.problem() != null && result.problem().code() == Code.STATE_CONFLICT) {
+                String id = result.problem().location();
+                if (id != null && id.length() == 36) {
+                    try { original = new TaskId(UUID.fromString(id)); }
+                    catch (IllegalArgumentException invalid) { /* A field location is not a task id. */ }
+                }
+            }
+            var taskLink = go("查看原任务", Icon.CLOCK, studio.task(original, null));
             if (failure != null || result == null || result.status() != Status.OK) {
                 String reason = failure != null || result == null ? "结果待核对，请查询原任务"
                         : result.problem().message();
+                if (result != null && result.status() == Status.UNKNOWN) reason = "结果待核对 · " + reason;
                 message.setText(reason);
                 resultBox.getChildren().setAll(taskLink);
                 report(job, JobState.FAILED, reason);
             } else {
                 edited = false;
+                if (plan != null) preview.setDisable(true);
                 previewBox.getChildren().clear();
                 var candidate = result.value();
                 message.setText("已获得候选，采用后才写入正式画格");
@@ -311,6 +369,11 @@ final class GenerationTab extends StudioTab {
     private void report(TaskId job, JobState state, String message) {
         studio.host.showJob(new JobView(job.value(), at.session(), "生成 · " + shot.name(), state,
                 new Progress(message, 0, null), false, message));
+    }
+
+    @Override public void close() {
+        unsubscribe.run();
+        super.close();
     }
 
     @Override public boolean dirty() { return edited; }

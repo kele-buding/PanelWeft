@@ -11,12 +11,8 @@ import javafx.stage.Stage;
 import javax.imageio.ImageIO;
 import org.panelweft.api.*;
 import org.panelweft.generation.LocalGeneration;
-import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.page.*;
-import org.panelweft.generation.spi.CandidateParticipant;
-import org.panelweft.generation.store.*;
 import org.panelweft.generation.workspace.GenerationWorkspace;
-import org.panelweft.persistence.Migration;
 import org.panelweft.ui.*;
 
 import static org.panelweft.app.EvidenceProbe.*;
@@ -25,16 +21,7 @@ import static org.panelweft.app.RedesignProbe.change;
 
 /** Test-only composition in the standard desktop. Every run gets its own disposable sample. */
 public final class GenerationWorkbenchProbe {
-    private static final class Module implements GenerationModule {
-        final ProjectGeneration delegate = new ProjectGeneration();
-        ProjectTxSupport transactions;
-        @Override public List<Migration> migrations() { return delegate.migrations(); }
-        @Override public CandidateParticipant participant() { return delegate.participant(); }
-        @Override public GenerationPort connect(Services services) {
-            transactions = new ProjectTxSupport(services.transactions());
-            return delegate.connect(services);
-        }
-    }
+    private final StudioSandbox sandbox;
 
     private final ProjectRuntime runtime;
     private final LocalGeneration local;
@@ -42,15 +29,16 @@ public final class GenerationWorkbenchProbe {
     private final Stage stage = new Stage();
     private final Path out;
 
-    private GenerationWorkbenchProbe(ProjectRuntime runtime, LocalGeneration local, Module module, Path out) {
+    private GenerationWorkbenchProbe(ProjectRuntime runtime, LocalGeneration local, StudioSandbox module, Path out) {
         this.runtime = runtime;
         this.local = local;
+        sandbox = module;
         this.out = out;
         host = new FxWorkbench(runtime);
         runtime.onLeave(host::prepareLeave, host::refreshSession);
         var evidence = new EvidenceViews(runtime, host);
-        var studio = new GenerationWorkspace(local, new GenerationRepository(), module.transactions, runtime.queries(),
-                runtime.commands(), runtime.resources(), runtime.candidates(), runtime.projects(), host);
+        var studio = new GenerationWorkspace(local, module.repository, module.transactions, runtime.queries(),
+                runtime.commands(), runtime.resources(), runtime.candidates(), runtime.projects(), runtime.plans(), host);
         var editor = new PageEditService(runtime.queries(), runtime.structures(), runtime.commands(), runtime.drafts());
         var tools = new PageTools(new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands()),
                 new PageOrderService(runtime.structures(), runtime.drafts()),
@@ -61,7 +49,7 @@ public final class GenerationWorkbenchProbe {
         var navigation = new ArrayList<>(evidence.navigation());
         navigation.replaceAll(item -> item.key().equals("generation.tasks") ? studio.navigation() : item);
         host.register(navigation, panels, List.of(new StartViews(runtime, host), evidence, studio,
-                new PageTabProvider(editor, runtime.queries(), runtime.resources(), host, tools, 800, 5000)));
+                new PageTabProvider(editor, runtime.queries(), runtime.resources(), host, tools, 800, 5000, studio.plans())));
         var scene = new Scene(host.root(), 1280, 800);
         scene.getStylesheets().add(Objects.requireNonNull(getClass().getResource("workbench.css")).toExternalForm());
         stage.setScene(scene);
@@ -96,7 +84,13 @@ public final class GenerationWorkbenchProbe {
     }
 
     private void capture(String label, int width, int height, Theme theme) throws Exception {
-        if (width == 880) size(stage, width, height);
+        if (width == 880) {
+            change(() -> {
+                stage.setWidth(width + stage.getWidth() - stage.getScene().getWidth());
+                stage.setHeight(height + stage.getHeight() - stage.getScene().getHeight());
+            });
+            until(() -> stage.getScene().getWidth() == width && stage.getScene().getHeight() == height);
+        }
         change(() -> host.themes().set(theme));
         // macOS clamps a native stage to the desktop. Lay out the same live root at the target size.
         var image = fx(() -> {
@@ -194,17 +188,129 @@ public final class GenerationWorkbenchProbe {
         check(checked.info().versionNumber() == 2 && sample.frame().equals(checked.generation().originalFrame())
                 && checked.effective().stream().anyMatch(link -> sample.role().equals(link.input()))
                 && local.calls() == 3, "Reconfirmation must preserve the approved version");
+        verifySettings(source);
         System.out.println("Generation UI: cancelled, adopted, redrawn and reconfirmed. Mock calls = 3.");
+    }
+
+    private Control setting(String name) {
+        var owner = owned(stage);
+        return owner == null ? null : (Control) owner.getScene().lookup("#service-" + name);
+    }
+
+    private void configure(String name) throws Exception {
+        until(() -> setting(name) instanceof Button b && !b.isDisabled());
+        change(() -> ((Button) setting(name)).fire());
+    }
+
+    private void verifySettings(Location source) throws Exception {
+        ok(fx(() -> host.open(source)));
+        press("generation-preview");
+        until(() -> find("generation-final") != null);
+        press("generation-settings");
+        until(() -> setting("mode") != null);
+        change(() -> ((ComboBox<?>) setting("mode")).getSelectionModel().select(1));
+        until(() -> setting("model") != null && !setting("model").isDisabled());
+        change(() -> {
+            ((TextField) setting("address")).setText("https://offline-sample.cn-beijing.maas.aliyuncs.com");
+            ((ComboBox<?>) setting("model")).getSelectionModel().select(2);
+            ((CheckBox) setting("enabled")).setSelected(true);
+        });
+        configure("save");
+        until(() -> sandbox.real != null && setting("key") != null && !setting("key").isDisabled());
+        change(() -> ((PasswordField) setting("key")).setText(UUID.randomUUID().toString()));
+        configure("set");
+        until(() -> sandbox.configured && ((PasswordField) setting("key")).getText().isEmpty());
+        configure("probe");
+        until(() -> sandbox.local.connections().cached(sandbox.real).isPresent()
+                && ((Label) setting("status")).getText().startsWith("连接测试通过"));
+        check(sandbox.requests.get() == 0, "Connection test generated an image");
+        var settings = fx(() -> raster(owned(stage).getScene().snapshot(null)));
+        check(ImageIO.write(settings, "png", out.resolve("settings.png").toFile()), "Settings PNG");
+        configure("close");
+        until(() -> owned(stage) == null);
+        check(fx(() -> find("generation-send").isDisabled()), "Changing provider kept an old preview");
+        press("generation-preview");
+        press("generation-send");
+        answer(ButtonType.YES);
+        press("generation-review");
+        until(() -> find("candidate-adopt") != null);
+        check(sandbox.requests.get() == 1, "Unexpected test transport count");
+        var id = fx(() -> tab().location().task());
+        ok(fx(() -> host.open(new Location(View.TASK, source.session(), null, null, null, null,
+                null, null, id, null, null, null))));
+        until(() -> find("task-review") != null);
+        capture("task", 1440, 900, Theme.LIGHT);
+        ok(fx(() -> host.open(new Location(View.TASK, source.session(), null, null, null, null,
+                null, null, null, null, null, null))));
+        until(() -> find("task-rows") instanceof ListView<?> rows && rows.getItems().size() >= 4);
+        change(() -> ((TextField) find("task-filter")).setText(id.value().toString()));
+        until(() -> ((ListView<?>) find("task-rows")).getItems().size() == 1);
+        change(() -> ((TextField) find("task-filter")).setText("已生成"));
+        until(() -> ((ListView<?>) find("task-rows")).getItems().size() >= 4);
+        capture("tasks", 1440, 900, Theme.DARK);
+        ok(fx(() -> host.open(source)));
+        press("generation-settings");
+        until(() -> setting("remove") instanceof Button b && !b.isDisabled());
+        // The confirmation starts a nested event loop. Let the driver answer it independently.
+        Platform.runLater(() -> ((Button) setting("remove")).fire());
+        until(() -> owned(stage) != null && owned(owned(stage)) != null);
+        change(() -> {
+            var confirm = (DialogPane) owned(owned(stage)).getScene().getRoot();
+            ((Button) confirm.lookupButton(ButtonType.YES)).fire();
+        });
+        until(() -> !sandbox.configured && sandbox.local.connections().cached(sandbox.real).isEmpty());
+        configure("close");
+        until(() -> owned(stage) == null);
+        System.out.println("PASS settings / temporary credential / probe / local provider transport / detail / removal");
+    }
+
+    private void verifyPlan(SampleProject sample) throws Exception {
+        var session = sample.session();
+        var demo = new DemoProject(session, sample.role(), sample.frame(), sample.page(), sample.issue());
+        var story = new UpdateStory(runtime, null, demo);
+        var plan = story.create();
+        var draw = new Location(View.GENERATE, session, story.shot.asset(), story.shot, null, null,
+                null, null, null, null, plan, story.draw.id());
+        ok(fx(() -> host.open(draw)));
+        until(() -> find("generation-base") instanceof TextArea area && area.getText().contains("菱形袖章"));
+        check(local.calls() == 0 && story.read().ordered().getFirst().state() == StepState.READY,
+                "Opening a step started work");
+        press("generation-preview");
+        press("generation-send");
+        answer(ButtonType.YES);
+        press("generation-review");
+        until(() -> find("candidate-adopt") != null);
+        var waiting = story.read().ordered();
+        check(waiting.getFirst().state() == StepState.AWAITING_ACCEPTANCE
+                && waiting.getLast().state() == StepState.WAITING, "Candidate unlocked page");
+        press("candidate-adopt");
+        answer(ButtonType.YES);
+        press("candidate-open");
+        var accepted = story.read().ordered();
+        check(accepted.getLast().state() == StepState.READY && local.calls() == 1, "Page not ready");
+        ok(fx(() -> host.open(new Location(View.PAGE, session, sample.page().asset(), sample.page(),
+                null, null, null, null, null, null, plan, story.replace.id()))));
+        press("plan-page-action");
+        until(() -> find("plan-page-action") instanceof Button b && b.getText().equals("保存新版本"));
+        press("plan-page-action");
+        answer(ButtonType.YES);
+        until(() -> find("plan-page-status") instanceof Label status && status.getText().contains("已保存页面"));
+        var page = story.read().ordered().getLast();
+        check(page.state() == StepState.DONE, "Page was not committed");
+        var links = ok(runtime.queries().detail(new Query(session, UUID.randomUUID()), page.result())).effective();
+        check(links.getFirst().input().equals(accepted.getFirst().result()) && links.getLast().input().equals(story.keep),
+                "Unselected slot changed");
+        System.out.println("PASS UI plan: READY / waiting for adoption / frame / selected slot / DONE");
     }
 
     public static void main(String[] args) throws Exception {
         var out = Files.createDirectories(Path.of(args[0]));
         var base = Files.createTempDirectory("panelweft-studio-");
-        var module = new Module();
+        var module = new StudioSandbox();
         Platform.startup(() -> Platform.setImplicitExit(false));
         try (var runtime = ProjectRuntime.assemble(base.resolve("catalog"), module)) {
             var sample = SampleProject.seed(runtime, base.resolve("潮汐邮局"), true);
-            var local = ok(module.delegate.execute(sample.session(), service -> FxWorkbench.success(service)));
+            var local = module.local;
             var probe = fx(() -> new GenerationWorkbenchProbe(runtime, local, module, out));
             try {
                 if (args.length > 1 && args[1].equals("--interactive")) {
@@ -213,7 +319,8 @@ public final class GenerationWorkbenchProbe {
                     ok(fx(() -> probe.host.open(new Location(View.TASK, sample.session(), null, null, null,
                             null, null, null, null, null, null, null))));
                     hidden.join();
-                } else probe.verify(sample);
+                } else if (args.length > 1 && args[1].equals("--plan")) probe.verifyPlan(sample);
+                else probe.verify(sample);
             } finally {
                 change(() -> { probe.host.close(); probe.stage.hide(); });
             }

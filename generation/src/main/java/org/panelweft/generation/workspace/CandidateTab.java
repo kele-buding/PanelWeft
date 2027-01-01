@@ -54,6 +54,10 @@ final class CandidateTab extends StudioTab {
             }
             review = current;
             render();
+            if (review.row().retainedAt() != null) studio.received(review.row()).thenAcceptAsync(ack -> {
+                if (!closed && read == version && !ack)
+                    studio.host.notifyUser("候选登记回执尚未核实，请到待核对操作查看", java.util.Optional.empty());
+            }, Platform::runLater);
         });
     }
 
@@ -137,7 +141,8 @@ final class CandidateTab extends StudioTab {
             accept.getStyleClass().add("primary");
             accept.setDisable(review.blocked() != null);
             actions.getItems().addAll(accept, Ui.button("不采用", Icon.CLOSE, () ->
-                    confirm("标记不采用", "保留原图与生成记录，此候选将不能再采用。", this::reject)));
+                    confirm("标记不采用", review.step() == null ? "保留原图与生成记录，此候选将不能再采用。" :
+                            "原图与生成记录将保留。这是本步骤唯一候选，标记后不能再采用，后续页面仍将等待。", this::reject)));
         }
         actions.getItems().addAll(reload, go("所属任务", Icon.CLOCK, studio.task(at.task(), null)));
     }
@@ -165,8 +170,19 @@ final class CandidateTab extends StudioTab {
                 "\n已核实上方差异，继续使用生成时的实际输入版本。") + "\n确认采用并写入？", () -> {
             if (previous != check || selected != review || !target.equals(name.getText().strip())
                     || !changes.equals(note.getText())) return;
-            deliver(previous == null ? studio.adoption.adopt(selected, target, changes)
+            Runnable submit = () -> deliver(previous == null ? studio.adoption.adopt(selected, target, changes)
                     : studio.adoption.reconfirm(previous));
+            if (review.step() == null) submit.run();
+            else {
+                busy(true);
+                studio.plans.ready(at.task()).whenCompleteAsync((reply, error) -> {
+                    if (closed) return;
+                    busy(false);
+                    if (error != null || reply == null) message.setText("无法核实计划步骤，请核对原任务");
+                    else if (reply.status() != Status.OK) message.setText(reply.problem().message());
+                    else submit.run();
+                }, Platform::runLater);
+            }
         });
     }
 
@@ -193,7 +209,13 @@ final class CandidateTab extends StudioTab {
                 if (!delivery.comparisons().isEmpty()) compare(delivery.comparisons());
                 evidence.requestFocus();
             }
-            studio.adoption.acknowledge(delivery).whenCompleteAsync((done, failure) -> {
+            CompletionStage<Boolean> acknowledgement;
+            if (review.step() != null && delivery.key() != null && outcome.status() == Status.FAILED) {
+                acknowledgement = studio.plans.failed(at.task(), delivery.key()).thenCompose(feedback ->
+                        feedback.status() == Status.OK ? studio.adoption.acknowledge(delivery)
+                                : CompletableFuture.completedFuture(false));
+            } else acknowledgement = studio.adoption.acknowledge(delivery);
+            acknowledgement.whenCompleteAsync((done, failure) -> {
                 if (closed) return;
                 if (failure != null || !Boolean.TRUE.equals(done)) { pending(); return; }
                 busy(false);

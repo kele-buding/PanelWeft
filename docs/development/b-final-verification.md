@@ -19,3 +19,18 @@ java -cp "app/target/test-classes:app/target/classes:generation/target/classes:a
 ```
 
 每次使用全新临时目录。触发操作通过 JavaFX 控件，等待依据是控件状态、对话框、回执与正式版本。不会调用真实模型。
+
+## B-FINAL-02 · 任务、计划和设置
+
+- [生成记录及筛选](b-final/tasks.png) · [原任务详情](b-final/task.png) · [服务设置](b-final/settings.png)。截图里的“百炼”“真实调用”是适配器分支。测试装配只使用内存凭据状态、固定协议响应和本地产图，没有访问模型服务。任务号和“已生成”两种筛选都操作了实际列表。配置保存、临时凭据设置、测试连接、删除、变更使预览失效均已重放。单独用受控传输验证清单探针。空用量与费用在历史中显示未知或未提供。
+- [计划换图浅色](b-final/plan-LIGHT.png) · [计划换图深色](b-final/plan-DARK.png)。`GenerationPlanIntegrationTest` 9 项核对启动回执、选中版本、步骤绑定、同一候选续作、前置失效、拒绝、未选格和重开。明确拒绝启动、没有发送意图的任务，原先回查会误报记录不一致。新增原任务核对断言已复现，限定计划、步骤、最终状态和未外发证据后通过。
+- `GenerationRuntimeTest` 10 项覆盖独立执行位、未知外发拒绝同请求、配置竞态、原响应未落库、下载续取、旧会话回调、主动切换和费用未返回等。开发中识别两项兼容问题。旧 V1 项目查询执行位不再依赖后续远图表。已明确登记失败的本地模拟可由用户重新确认，远端未知仍隔离。未改历史迁移。
+- `ServiceConfigurationTest` 13 项覆盖修订竞争、换端、密钥状态、换钥回执不明、重读与能力失效。`BailianModelProbeTest` 3 项验证清单查询与错误路径。参照[百炼图像模型](https://help.aliyun.com/zh/model-studio/image-model)及[查询模型列表](https://help.aliyun.com/zh/model-studio/list-models)。仅放行仓库批准的三种模型及单图参数子集。线上业务空间可见性、推理权限及账单未实测。
+
+重放时先完成上方构建。第一条从真实计划打开生成、审核及换图控件。第二条单独检查计划页面和取消确认。两者均从测试装配进入，尚未改动正式 `PlanTab` 的转交分支。
+
+```sh
+CP="app/target/test-classes:app/target/classes:generation/target/classes:app/target/lib/*"
+java -cp "$CP" org.panelweft.app.GenerationWorkbenchProbe /tmp/pw-studio --plan
+java -cp "$CP" org.panelweft.app.PlanPageWorkbenchProbe /tmp/pw-plan
+```

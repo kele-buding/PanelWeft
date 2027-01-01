@@ -3,6 +3,9 @@ package org.panelweft.generation.workspace;
 import java.util.*;
 import org.panelweft.api.*;
 import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.plan.PlanWorkflow;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.panelweft.generation.candidate.CandidateAdoption;
 import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
@@ -17,20 +20,66 @@ public final class GenerationWorkspace implements TabProvider {
     final GenerationRepository repository;
     final ProjectTxSupport transactions;
     final CandidateAdoption adoption;
+    final PlanWorkflow plans;
+    final ServiceConfiguration services;
+    final ProjectService projects;
+    private final AssetCommandService commands;
+    private final Set<Runnable> configurations = new LinkedHashSet<>();
+    private ServiceSetting selected = LocalGeneration.MOCK;
     private final Set<Runnable> observers = new LinkedHashSet<>();
 
     public GenerationWorkspace(LocalGeneration local, GenerationRepository repository,
             ProjectTxSupport transactions, AssetQueryService assets, AssetCommandService commands,
-            ResourceService resources, CandidateService candidates, ProjectService projects, Workbench host) {
+            ResourceService resources, CandidateService candidates, ProjectService projects,
+            UpdatePlanService updates, Workbench host) {
         this.session = local.session();
         this.local = local;
+        services = new ServiceConfiguration(local.platform(), local.credentials(), local.connections(), local::invalidate);
         this.repository = repository;
         this.transactions = transactions;
         this.assets = assets;
         this.resources = resources;
         this.host = host;
+        this.projects = projects;
+        this.commands = commands;
+        plans = new PlanWorkflow(session, updates, assets, commands, projects, repository, transactions);
+        local.planGuard(plans::beforeSend);
         adoption = new CandidateAdoption(session, repository, transactions, assets, commands, resources,
                 candidates, projects);
+    }
+
+    public PlanWorkflow plans() { return plans; }
+
+    public ServiceSetting selected() { return selected; }
+
+    public void settingsChanged(ServiceSetting setting) {
+        selected = Objects.requireNonNull(setting);
+        local.invalidatePreviews();
+        List.copyOf(configurations).forEach(Runnable::run);
+    }
+
+    Runnable onSettings(Runnable listener) {
+        configurations.add(listener);
+        return () -> configurations.remove(listener);
+    }
+
+    public void settings(javafx.stage.Window owner) { ServiceSettings.show(this, owner); }
+
+    /** Only after the registered candidate and source have been displayed to the user. */
+    CompletionStage<Boolean> received(CandidateRecord row) {
+        if (row.retainOperationId() == null || row.resourceId() == null) return CompletableFuture.completedFuture(false);
+        var key = new OpKey(session.project(), Action.RETAIN, row.retainOperationId());
+        return commands.receipt(query(), key).thenCompose(found -> {
+            if (found.status() != Status.OK || !key.equals(found.value().key())
+                    || found.value().outcome().status() != Status.OK
+                    || !List.of(row.candidateId().value()).equals(found.value().outcome().value().objects()))
+                return CompletableFuture.completedFuture(false);
+            return local.reconcileRetained(row.candidateId()).thenCompose(current -> {
+                if (current.status() != Status.OK || !current.value().image().equals(row.resourceId())
+                        || !current.value().source().task().equals(row.taskId())) return CompletableFuture.completedFuture(false);
+                return ReceiptDelivery.confirmDisplayed(projects, commands, Optional.of(session), key, found.value().outcome());
+            });
+        }).exceptionally(error -> false);
     }
 
     @Override public Set<View> views() {

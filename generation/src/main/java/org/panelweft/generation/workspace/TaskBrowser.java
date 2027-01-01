@@ -11,7 +11,7 @@ import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
 
 final class TaskBrowser extends VBox {
-    private record Row(TaskRecord task, CandidateRecord candidate, String title) {}
+    private record Row(TaskRecord task, CandidateRecord candidate, String title, boolean pending) {}
     private final GenerationWorkspace studio;
     private final TextField filter = new TextField();
     private final ListView<Row> list = new ListView<>();
@@ -23,6 +23,8 @@ final class TaskBrowser extends VBox {
     TaskBrowser(GenerationWorkspace studio) {
         super(8);
         this.studio = studio;
+        filter.setId("task-filter");
+        list.setId("task-rows");
         filter.setPromptText("分镜、目标、状态或任务号");
         filter.textProperty().addListener((o, old, text) -> apply());
         list.setPlaceholder(StudioTab.wrap("暂无匹配的生成记录"));
@@ -37,7 +39,8 @@ final class TaskBrowser extends VBox {
                 title.getStyleClass().add("section");
                 var text = new VBox(4, title, StudioTab.wrap(StudioTab.service(task.endpoint())),
                         StudioTab.wrap(state(task.state()) + " · 候选 " + task.availableCount()
-                                + (candidate == null ? "" : " · " + CandidateTab.state(candidate))),
+                                + (candidate == null ? "" : " · " + CandidateTab.state(candidate))
+                                + (item.pending() ? " · 有待核对事项" : "")),
                         StudioTab.wrap("创建 " + StudioTab.date(task.createdAt()) + "\n更新 " + StudioTab.date(task.updatedAt())));
                 var buttons = new FlowPane(6, 4, Ui.button("详情", Icon.FILE, () ->
                         studio.host.open(studio.task(task.taskId(), null))));
@@ -75,8 +78,14 @@ final class TaskBrowser extends VBox {
         var session = studio.session;
         studio.transactions.read(session, () -> repository.listTasks(session).stream()
                 .map(task -> new Row(task, repository.findCandidate(session, task.taskId(),
-                        task.currentAttemptNo(), 1), "")).toList())
-                .thenCompose(this::captions).whenCompleteAsync((rows, error) -> {
+                        task.currentAttemptNo(), 1), "", false)).toList())
+                .thenCompose(rows -> studio.projects.pending(Optional.of(session)).thenCompose(operations -> {
+                    if (operations.status() != Status.OK)
+                        return CompletableFuture.failedFuture(new IllegalStateException("待核对记录不可读"));
+                    var pending = new HashSet<CandidateId>();
+                    for (var item : operations.value()) if (item.candidate() != null) pending.add(item.candidate());
+                    return captions(rows, pending);
+                })).whenCompleteAsync((rows, error) -> {
                     if (stamp != ticket) return;
                     if (error != null) { status.setText("读取失败，保留原列表，请刷新"); return; }
                     all = rows;
@@ -84,7 +93,7 @@ final class TaskBrowser extends VBox {
                 }, Platform::runLater);
     }
 
-    private CompletionStage<List<Row>> captions(List<Row> rows) {
+    private CompletionStage<List<Row>> captions(List<Row> rows, Set<CandidateId> pending) {
         var titles = new HashMap<Ref, String>();
         CompletionStage<Void> loading = CompletableFuture.completedFuture(null);
         var refs = new LinkedHashSet<Ref>();
@@ -98,7 +107,9 @@ final class TaskBrowser extends VBox {
         }
         return loading.thenApply(ignored -> rows.stream().map(row -> new Row(row.task(), row.candidate(),
                 titles.get(row.task().shot()) + (row.task().originalFrame() == null ? "" :
-                        " → " + titles.get(row.task().originalFrame())))).toList());
+                        " → " + titles.get(row.task().originalFrame())),
+                row.task().state() == TaskState.UNCERTAIN || row.candidate() != null
+                        && pending.contains(row.candidate().candidateId()))).toList());
     }
 
     private void apply() {
@@ -106,7 +117,7 @@ final class TaskBrowser extends VBox {
         var fragment = filter.getText().strip().toLowerCase(Locale.ROOT);
         list.getItems().setAll(all.stream().filter(row -> (row.title() + " " + state(row.task().state())
                 + " " + row.task().state() + " " + row.task().taskId().value() + " "
-                + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
+                + (row.pending() ? "待核对 " : "") + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
                 .toLowerCase(Locale.ROOT).contains(fragment)).toList());
         if (selected != null) list.getItems().stream().filter(row -> row.task().taskId().equals(selected.task().taskId()))
                 .findFirst().ifPresent(list.getSelectionModel()::select);

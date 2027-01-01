@@ -64,9 +64,12 @@ final class Picture extends VBox {
                 new ReadImage(id, ReadUse.THUMBNAIL, edge, edge, null));
         read.thenApplyAsync(result -> {
             if (result.status() != Status.OK) return null;
-            try (var handle = result.value(); var stream = handle.stream()) {
-                var picture = new Image(stream, edge, edge, true, true);
-                return picture.isError() ? null : picture;
+            try (var handle = result.value()) {
+                if (!id.equals(handle.info().id()) || handle.info().access() != Access.AVAILABLE) return null;
+                try (var stream = handle.stream()) {
+                    var picture = new Image(stream, edge, edge, true, true);
+                    return picture.isError() ? null : picture;
+                }
             } catch (IOException error) {
                 return null;
             }

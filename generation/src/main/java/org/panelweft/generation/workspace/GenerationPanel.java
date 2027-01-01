@@ -17,8 +17,9 @@ final class GenerationPanel implements SidePanelHandle {
         var source = Ui.section("选择分镜", new SourcePicker(studio, Kind.SHOT, "进入生成",
                 v -> studio.host.open(studio.at(View.GENERATE, v.ref()))));
         source.setExpanded(false);
-        root = new VBox(8, source, Ui.button("全部任务", Icon.CLOCK, () ->
-                studio.host.open(studio.task(null, null))), browser);
+        root = new VBox(8, source, new FlowPane(6, 4, Ui.button("全部任务", Icon.CLOCK, () ->
+                studio.host.open(studio.task(null, null))), Ui.button("设置", Icon.SETTINGS,
+                () -> studio.settings(browser.getScene().getWindow()))), browser);
         root.setPadding(new Insets(8));
         VBox.setVgrow(browser, Priority.ALWAYS);
     }
