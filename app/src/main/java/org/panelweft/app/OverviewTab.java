@@ -427,10 +427,12 @@ final class OverviewTab implements WorkspaceTab {
             }
             for (var head : batch.items()) {
                 View view = head.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-                boolean available = host.registered(view) && (view == View.PAGE || EditorRoutes.editable(head.kind()));
+                boolean available = host.registered(view)
+                        && (view == View.PAGE || head.kind() == Kind.FRAME || EditorRoutes.editable(head.kind()));
                 var entry = item(Icon.kind(head.kind()), EvidenceViews.kind(head.kind()) + " · "
                                 + DATE.format(head.savedAt()) + (head.sequence() > 0 ? " · 第 " + head.sequence() + " 次编辑" : ""),
                         available ? "恢复草稿" : "此类草稿暂不支持恢复", () -> restore(head, view));
+                entry.setId("restore-draft-" + head.id().value());
                 entry.setDisable(!available);
                 drafts.getChildren().add(entry);
             }

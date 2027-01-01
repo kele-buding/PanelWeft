@@ -180,7 +180,7 @@ public final class HandEditPane extends VBox {
             if (!nameField.getText().equals(state.name())) nameField.setText(state.name());
             if (!sourceNoteField.getText().equals(state.sourceNote())) sourceNoteField.setText(state.sourceNote());
             if (!changeNoteField.getText().equals(state.changeNote())) changeNoteField.setText(state.changeNote());
-            boolean editable = state.baseLoaded();
+            boolean editable = state.baseLoaded() && state.contentResource() != null;
             nameField.setEditable(editable);
             sourceNoteField.setEditable(editable);
             changeNoteField.setEditable(editable);
@@ -189,7 +189,9 @@ public final class HandEditPane extends VBox {
                 referencesBox.getChildren().add(EditorLayout.wrap(Ui.label("本稿未添加引用，不会继承原稿的引用。", "muted")));
             } else {
                 for (Link link : state.inputs()) {
-                    referencesBox.getChildren().add(EditorLayout.wrap(Ui.label("引用位置 · " + link.position(), "muted")));
+                    referencesBox.getChildren().add(EditorLayout.wrap(Ui.label("引用位置 · " + link.position()
+                            + " · " + EditorText.shortId(link.input().asset().value()) + " @ "
+                            + EditorText.shortId(link.input().version().value()), "muted")));
                 }
             }
             status.setText(statusText(state));
@@ -220,8 +222,9 @@ public final class HandEditPane extends VBox {
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             boolean versionConflict = check != null && (check.problem().code() == Code.VERSION_CONFLICT
                     || check.problem().code() == Code.STRUCTURE_CONFLICT);
-            rebase.setVisible(versionConflict);
-            rebase.setManaged(versionConflict);
+            var plan = controller.saves().planStep();
+            rebase.setVisible(versionConflict && (plan == null || plan.independent()));
+            rebase.setManaged(rebase.isVisible());
             cancelCheck.setVisible(check != null);
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());

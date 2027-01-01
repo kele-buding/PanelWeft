@@ -21,7 +21,9 @@ import org.panelweft.editor.runtime.RequestToken;
 import org.panelweft.editor.runtime.UiScheduler;
 import org.panelweft.editor.service.PlanStepHandoff;
 import org.panelweft.ui.Icon;
+import org.panelweft.ui.Location;
 import org.panelweft.ui.Ui;
+import org.panelweft.ui.View;
 import org.panelweft.ui.Workbench;
 
 /**
@@ -46,6 +48,7 @@ final class PlanContextBar extends VBox {
     private final Label ack = bannerLabel("warning");
     private final Button start = Ui.button("开始执行", Icon.PLAY, this::start);
     private final Button reload = Ui.button("重读计划", Icon.REFRESH, this::reload);
+    private final Button back = Ui.button("返回计划", Icon.PLAN, this::back);
     private final Button exit = Ui.button("退出计划编辑", Icon.CLOSE, this::exit);
     private final Button verify = Ui.button("核对原操作", Icon.CHECK, this::verify);
     private final Button retryAck = Ui.button("重试确认交付", Icon.REFRESH, this::retryAck);
@@ -68,7 +71,7 @@ final class PlanContextBar extends VBox {
         getStyleClass().add("plan-context");
         setSpacing(4);
         start.getStyleClass().add("primary");
-        actions = EditorLayout.actions(start, reload, exit, verify, retryAck);
+        actions = EditorLayout.actions(start, reload, back, exit, verify, retryAck);
         var top = Ui.row(8, heading, target, Ui.spacer(), state);
         top.setMinWidth(0);
         getChildren().addAll(top, reason, ack, actions);
@@ -94,10 +97,11 @@ final class PlanContextBar extends VBox {
         ack.setManaged(!model.ackText().isBlank());
         show(start, model.showStart(), model.canStart());
         show(reload, model.showReload(), model.canReload());
+        show(back, !model.exited() && handoff.planId() != null && handoff.stepId() != null, !handoff.busy());
         show(exit, model.showExit(), model.canExit());
         show(verify, model.showVerify(), model.canVerify());
         show(retryAck, model.showRetryAck(), model.canRetryAck());
-        boolean any = model.showStart() || model.showReload() || model.showExit()
+        boolean any = back.isVisible() || model.showStart() || model.showReload() || model.showExit()
                 || model.showVerify() || model.showRetryAck();
         actions.setVisible(any);
         actions.setManaged(any);
@@ -129,13 +133,13 @@ final class PlanContextBar extends VBox {
                 + " · " + EditorText.shortId(base.version().value()));
         long token = targetToken.next();
         try {
-            services.queries().summary(new Query(handoff.session(), UUID.randomUUID()), base.asset())
+            services.queries().detail(new Query(handoff.session(), UUID.randomUUID()), base)
                     .whenComplete((result, error) -> ui.run(() -> {
                         if (closed || !targetToken.accepts(token) || !base.equals(namedTarget)) return;
                         if (error == null && result != null && result.status() == Status.OK) {
-                            var summary = result.value();
-                            target.setText("目标 " + summary.name()
-                                    + (base.equals(summary.current()) ? "（当前版）" : "（历史版）"));
+                            var detail = result.value();
+                            if (!base.equals(detail.info().ref())) return;
+                            target.setText("计划基准 " + detail.name() + " V" + detail.info().versionNumber());
                         }
                     }));
         } catch (RuntimeException ignored) {
@@ -151,6 +155,16 @@ final class PlanContextBar extends VBox {
         label.setVisible(false);
         label.setManaged(false);
         return label;
+    }
+
+    private void back() {
+        var route = new Location(View.PLAN, handoff.session(), null, null, null, null, null, null,
+                null, null, handoff.planId(), handoff.stepId());
+        workbench.open(route).whenComplete((reply, failure) -> ui.run(() -> {
+            if (!closed && (failure != null || reply == null || reply.status() != Status.OK)) {
+                workbench.notifyUser("无法返回原计划，请核对计划及步骤", Optional.empty());
+            }
+        }));
     }
 
     private void start() {

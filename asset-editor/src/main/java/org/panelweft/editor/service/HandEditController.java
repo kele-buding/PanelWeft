@@ -151,7 +151,7 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     public SaveCoordinator saves() { return saves; }
 
     public boolean canSave() {
-        return live() && !busy() && !releasePending() && drafts.dirty() && pendingCheck() == null
+        return live() && saves.planAllowsSave() && !busy() && !releasePending() && drafts.dirty() && pendingCheck() == null
                 && state.baseLoaded() && state.baseLinkRevision() != null && state.contentResource() != null
                 && state.name() != null && !state.name().strip().isEmpty()
                 && !(state.prepared() != null && state.prepared().extensionMismatch() && !state.formatConfirmed());
@@ -200,6 +200,30 @@ public final class HandEditController implements SaveCoordinator.Target, AutoClo
     }
 
     // ---------------------------------------------------------------- target and file
+
+    /** No draft or write is created by locating a plan. The user supplies the edited image. */
+    public CompletionStage<Result<Unit>> openPlan(Ref exact, PlanStepHandoff handoff) {
+        saves.attachPlanStep(handoff);
+        return selectTarget(exact.asset(), exact).thenCompose(detail -> {
+            if (detail.status() != Status.OK) {
+                return EditorResults.completed(new Result<Unit>(detail.status(), null, detail.problem()));
+            }
+            if (!exact.equals(detail.value().info().current())) return EditorResults.completed(
+                    EditorResults.failed(Code.STATE_CONFLICT, "画格基准已变化，请返回计划核对"));
+            return handoff.frameInputs(exact, detail.value().effective()).thenCompose(resolved -> ui.deliver(() -> {
+                if (!live() || !exact.equals(base()) || dirty()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+                if (resolved.status() != Status.OK) {
+                    return EditorResults.completed(new Result<Unit>(resolved.status(), null, resolved.problem()));
+                }
+                state.inputs().clear();
+                state.inputs().addAll(resolved.value());
+                // A plan hand edit needs a user-selected file, even if its other inputs changed.
+                state.contentResource(null);
+                changed();
+                return EditorResults.completed(EditorResults.ok(Unit.DONE));
+            }));
+        });
+    }
 
     public CompletionStage<Result<Detail>> selectTarget(AssetId frameId) {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
