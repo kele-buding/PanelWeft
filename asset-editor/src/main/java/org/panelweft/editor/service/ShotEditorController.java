@@ -6,7 +6,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -38,7 +37,6 @@ import org.panelweft.api.ProjectService;
 import org.panelweft.api.Query;
 import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
-import org.panelweft.api.Removal;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.ShotMember;
@@ -51,7 +49,6 @@ import org.panelweft.api.Unit;
 import org.panelweft.api.Use;
 import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftReconcile;
-import org.panelweft.editor.model.DraftState;
 import org.panelweft.editor.model.LinkSlot;
 import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.SaveAttempt;
@@ -61,7 +58,6 @@ import org.panelweft.editor.model.ShotFilterMatch;
 import org.panelweft.editor.model.ShotRow;
 import org.panelweft.editor.runtime.RequestToken;
 import org.panelweft.editor.runtime.UiScheduler;
-import org.panelweft.ui.Location;
 
 /**
  * A-S3-03/04 / A-DD-W09 shot editor. It reads the project's unique SHOTS order, keeps
@@ -82,9 +78,10 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     private final BooleanSupplier alive;
     private final Runnable listener;
     private final ShotEditState state = new ShotEditState();
-    private final DraftId orderDraftId;
-    private final DraftCoordinator orderDrafts;
+    private DraftId orderDraftId;
+    private DraftCoordinator orderDrafts;
     private final Map<DraftId, DraftCoordinator> contentDrafts = new LinkedHashMap<>();
+    private final Map<DraftId, ShotRow> frozenRows = new LinkedHashMap<>();
     private final Map<DraftId, Long> frozenContentMarks = new LinkedHashMap<>();
     private final SaveCoordinator saves;
     private final ShotOrderPlanner planner = new ShotOrderPlanner();
@@ -96,6 +93,11 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     private boolean closed;
     private Problem loadProblem;
+    private Problem detailProblem;
+    private Problem orderProblem;
+    private DraftId pendingDraft;
+    private boolean discarding;
+    private boolean separateDraft;
     private boolean draftIdentity;
     private DraftId draftAddress;
     private long editVersion;
@@ -117,13 +119,18 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         this.ui = Objects.requireNonNull(ui, "ui");
         this.alive = alive == null ? () -> true : alive;
         this.listener = listener == null ? () -> { } : listener;
-        this.orderDraftId = Objects.requireNonNull(orderDraftId, "orderDraftId");
-        state.orderDraftId(orderDraftId);
-        this.orderDrafts = new DraftCoordinator(session, orderDraftId, draftService, ui, this.alive,
-                snapshot -> onCoordinatorState());
+        initOrderDraft(orderDraftId);
         this.matcher = new ShotFilterMatcher(queries, structures);
         this.saves = new SaveCoordinator(session, commands, structures, projects, this, ui, this.alive,
                 this::onSaveState);
+    }
+
+    private void initOrderDraft(DraftId id) {
+        if (orderDrafts != null) orderDrafts.close();
+        this.orderDraftId = Objects.requireNonNull(id, "orderDraftId");
+        state.orderDraftId(id);
+        this.orderDrafts = new DraftCoordinator(session, id, draftService, ui, alive,
+                snapshot -> onCoordinatorState());
     }
 
     /** Opens the project's SHOTS order and selects the shot at {@code exact} (or the first row). */
@@ -180,10 +187,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     public DraftId draftAddress() { return draftAddress; }
     public long leaveVersion() { return editVersion; }
     public boolean leaveBlocked() {
-        return saving() || hasPendingUnknown() || saves.acknowledging() || saves.hasPendingAck();
+        return discarding || saving() || hasPendingUnknown() || saves.acknowledging() || saves.hasPendingAck();
     }
     public boolean loaded() { return state.loaded(); }
     public Problem loadProblem() { return loadProblem; }
+    public boolean hasSeparateDraft() { return separateDraft; }
+    public Problem detailProblem() { return detailProblem; }
+    public Problem orderProblem() { return orderProblem; }
     public CompletionStage<Void> loading() { return loadDone; }
     public SaveStatus saveStatus() { return saves.status(); }
     public PendingCheck pendingCheck() { return saves.pendingCheck(); }
@@ -204,20 +214,20 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     public boolean canSave() {
         return live() && state.loaded() && !state.readOnly() && !state.filterActive() && dirty()
-                && !hasPendingUnknown() && pendingCheck() == null && !saving() && !orderDrafts.conflict()
-                    && saves.planAllowsSave();
+                && !hasPendingUnknown() && pendingCheck() == null && !saving() && !conflict()
+                && !state.stale() && !discarding && saves.planAllowsSave();
     }
 
     private boolean live() {
         return !closed && alive.getAsBoolean();
     }
 
-    private boolean editable() {
-        return live() && state.loaded() && !state.readOnly();
+    public boolean editable() {
+        return live() && state.loaded() && !state.readOnly() && !discarding;
     }
 
     private void changed() {
-        if (!closed) listener.run();
+        if (live()) listener.run();
     }
 
     /** Runs a UI callback only while this editor is still live. */
@@ -238,8 +248,12 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     private DraftCoordinator contentDraft(DraftId id) {
-        return contentDrafts.computeIfAbsent(id, key -> new DraftCoordinator(session, key, draftService, ui,
-                alive, snapshot -> onCoordinatorState()));
+        return contentDrafts.computeIfAbsent(id, key -> {
+            var coordinator = new DraftCoordinator(session, key, draftService, ui, alive,
+                    snapshot -> onCoordinatorState());
+            if (orderDrafts.savePaused()) coordinator.saveStarted();
+            return coordinator;
+        });
     }
 
     private boolean hasNewOrCopied() {
@@ -262,7 +276,11 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     // ---------------------------------------------------------------- DraftSink router
 
-    @Override public DraftId draftId() { return topDraftId(); }
+    @Override public DraftId draftId() {
+        // Later typing can promote a single edit to an order draft. Receipt lookup
+        // must still address the operation that actually left this editor.
+        return pendingDraft != null && hasPendingUnknown() ? pendingDraft : topDraftId();
+    }
 
     @Override
     public long sequence() {
@@ -291,6 +309,22 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     @Override
     public void saveStarted() {
+        loadToken.invalidate();
+        detailToken.invalidate();
+        // encode() also runs for validation and repeat clicks. Freeze only on dispatch,
+        // and keep the same marks through UNKNOWN and original-key verification.
+        if (!frozenOrderSet && saves.inFlight() != null) {
+            frozenOrderSeq = orderDrafts.sequence();
+            frozenOrderSet = true;
+            for (ShotRow row : state.rows()) {
+                if (!row.dirty()) continue;
+                frozenRows.put(row.local(), row);
+                if (!row.isNew()) {
+                    DraftCoordinator channel = contentDrafts.get(row.contentDraftId());
+                    frozenContentMarks.put(row.contentDraftId(), channel == null ? 0L : channel.sequence());
+                }
+            }
+        }
         orderDrafts.saveStarted();
         contentDrafts.values().forEach(DraftCoordinator::saveStarted);
     }
@@ -318,22 +352,22 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 coordinator.onSaveUnknown(attempt);
             }
         }
-        if (!orderDraftId.equals(top)) {
-            for (DraftCoordinator coordinator : contentDrafts.values()) {
-                if (!coordinator.draftId().equals(top)
-                        && !frozenContentMarks.containsKey(coordinator.draftId())) {
-                    coordinator.onSaveUnknown(attempt);
-                }
-            }
-        } else {
-            for (DraftCoordinator coordinator : contentDrafts.values()) {
-                if (!frozenContentMarks.containsKey(coordinator.draftId())) {
-                    coordinator.onSaveUnknown(attempt);
-                }
+        for (DraftCoordinator coordinator : contentDrafts.values()) {
+            if (!coordinator.draftId().equals(top) && !frozenContentMarks.containsKey(coordinator.draftId())) {
+                coordinator.onSaveUnknown(attempt);
             }
         }
+        state.orderSequence(orderDrafts.sequence());
+        pendingDraft = null;
+        frozenRows.clear();
         frozenContentMarks.clear();
         frozenOrderSet = false;
+        // A display read can lose its token when a save begins. Resume only a
+        // still-unloaded selection, never a failed read or a formal write.
+        ui.run(() -> {
+            ShotRow row = state.selectedRow();
+            if (live() && row != null && !row.detailLoaded() && detailProblem == null) loadShotDetail(row.local());
+        });
     }
 
     @Override
@@ -410,6 +444,9 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                     if (summary.status() != Status.OK) {
                         return CompletableFuture.completedFuture(new Result<List<Summary>>(summary.status(), null, summary.problem()));
                     }
+                    if (!asset.equals(summary.value().id()) || summary.value().kind() != Kind.SHOT) {
+                        return EditorResults.completed(EditorResults.failed(Code.STALE_QUERY, "编排与分镜摘要不一致，请重读"));
+                    }
                     acc.add(summary.value());
                     return loadSummaries(members, index + 1, acc);
                 });
@@ -441,6 +478,12 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 select = local;
                 if (exact != null && !exact.equals(summary.current())) readOnly = true;
             }
+        }
+        // A removed shot may still be opened through an exact historical link.
+        if (exact != null && select == null) {
+            select = new DraftId(UUID.randomUUID());
+            rows.add(ShotRow.existing(select, exact.asset(), exact, "历史分镜"));
+            readOnly = true;
         }
         state.rows(rows);
         state.readOnly(readOnly);
@@ -491,9 +534,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                         return;
                     }
                     Draft draft = stored.value().get();
-                    if (draft.edit() instanceof ShotOrder order) {
+                    if (!draftId.equals(draft.head().id()) || draft.head().kind() != Kind.SHOT) {
+                        failLoad(EditorResults.problem(Code.STATE_CONFLICT, "分镜草稿身份不一致", null));
+                    } else if (draft.edit() instanceof ShotOrder order) {
                         loadOrderDraft(draft, order, token);
                     } else if (draft.edit() instanceof AssetEdit edit && edit.kind() == Kind.SHOT) {
+                        // The recovered key belongs to the body channel, not the project order.
+                        initOrderDraft(new DraftId(UUID.randomUUID()));
                         loadContentDraft(draft, edit, token);
                     } else {
                         failLoad(EditorResults.problem(Code.INVALID_ARGUMENT, "该草稿不是分镜类型", null));
@@ -534,8 +581,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             Map<AssetId, Summary> byAsset = new LinkedHashMap<>();
             for (Summary summary : data.summaries()) byAsset.put(summary.id(), summary);
             var rows = new ArrayList<ShotRow>();
-            Set<AssetId> seen = new HashSet<>();
+            Set<DraftId> locals = new HashSet<>();
+            boolean stale = core.revision() != orderEdit.revision();
             for (ShotMember member : orderEdit.members()) {
+                if (!locals.add(member.local()) || orderDraftId.equals(member.local())) {
+                    failLoad(EditorResults.problem(Code.STATE_CONFLICT, "编排草稿成员身份重复", null));
+                    return;
+                }
                 if (member.base() == null) {
                     ShotRow row = fromEdit(member.local(), null, member.copiedFrom(), member.edit(), true);
                     rows.add(row);
@@ -543,82 +595,105 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 }
                 AssetId asset = member.base().asset();
                 Summary summary = byAsset.get(asset);
-                seen.add(asset);
+                stale |= summary == null || !summary.current().equals(member.base());
                 String fallbackName = summary == null ? "分镜" : summary.name();
                 Ref base = member.base();
                 if (member.edit() != null) {
-                    rows.add(fromEdit(member.local(), asset, null, member.edit(), false).withBase(base));
+                    rows.add(fromEdit(member.local(), asset, null, member.edit(), false));
                 } else {
                     rows.add(new ShotRow(member.local(), member.local(), asset, base, null, fallbackName,
                             "", "", "", null, List.of(), false, false, false, null, null));
                 }
             }
-            // Core members added after the draft was staged: keep them visible and mark stale.
-            boolean stale = false;
-            for (Summary summary : data.summaries()) {
-                if (!seen.contains(summary.id())) {
-                    stale = true;
-                    DraftId local = new DraftId(UUID.randomUUID());
-                    rows.add(ShotRow.existing(local, summary.id(), summary.current(), summary.name()));
-                }
-            }
+            // Never append current members to a staged order from another revision.
             state.rows(rows);
             state.stale(stale);
+            if (stale) orderProblem = EditorResults.problem(Code.STRUCTURE_CONFLICT,
+                    "草稿与当前编排的依据不一致，已保留完整草稿。请核对后再处理。", null);
             state.readOnly(false);
-            state.loaded(true);
-            state.pendingProblem(null);
+            state.loaded(false);
+            state.pendingProblem(orderProblem);
             state.saveStatus(SaveStatus.DIRTY);
             state.orderSequence(draft.head().sequence());
             orderDrafts.adoptRestored(draft);
-            loadContentDraftsForRows(data, rows, token, draft);
+            loadContentDraftsForRows(rows, token);
         }));
     }
 
-    private void loadContentDraftsForRows(LoadedOrder data, List<ShotRow> rows, long token, Draft orderDraft) {
-        // Existing rows whose content was staged separately restore their AssetEdit draft.
-        loadContentDraftChain(rows, 0, data).whenComplete((ignored, error) -> ui.run(() -> {
+    private void loadContentDraftsForRows(List<ShotRow> rows, long token) {
+        // Keep the editor unavailable until all independent channels have been checked.
+        loadContentDraftChain(rows, 0, token).whenComplete((ignored, error) -> ui.run(() -> {
             if (!live() || !loadToken.accepts(token)) {
                 loadDone.complete(null);
                 return;
             }
-            DraftId select = rows.isEmpty() ? null : rows.getFirst().local();
-            state.selectedLocal(select);
-            changed();
-            if (select != null) {
-                ShotRow row = state.row(select);
-                if (row != null && !row.isNew() && !row.detailLoaded()) {
-                    loadShotDetail(select).whenComplete((r, e) -> ui.run(() -> loadDone.complete(null)));
-                } else {
-                    loadDone.complete(null);
-                }
+            if (error != null) {
+                failLoad(EditorResults.problem(Code.PERSISTENCE_ERROR, "分镜正文草稿未能完整读取，请重试", null));
+                return;
+            }
+            finishRestore(token, rows.isEmpty() ? null : rows.getFirst().local());
+        }));
+    }
+
+    private void finishRestore(long token, DraftId selection) {
+        CompletionStage<Result<Unit>> checked = EditorResults.completed(EditorResults.ok(Unit.DONE));
+        for (ShotRow row : state.rows()) {
+            if (!row.dirty() || row.isNew() || state.stale()) continue;
+            checked = checked.thenCompose(result -> result.status() == Status.OK
+                    ? checkBasis(row) : EditorResults.completed(result));
+        }
+        checked.whenComplete((result, error) -> ui.run(() -> {
+            if (!live() || !loadToken.accepts(token)) {
+                loadDone.complete(null);
+                return;
+            }
+            if (error != null || result.status() != Status.OK) {
+                state.stale(true);
+                orderProblem = error == null ? result.problem()
+                        : EditorResults.problem(Code.PERSISTENCE_ERROR, "草稿基准未能核对，请重读", null);
+            }
+            state.loaded(true);
+            state.pendingProblem(orderProblem);
+            state.selectedLocal(selection);
+            saves.markDirty();
+            ShotRow selected = state.selectedRow();
+            if (selected != null && !selected.isNew() && !selected.detailLoaded()) {
+                loadShotDetail(selection).whenComplete((r, e) -> loadDone.complete(null));
             } else {
                 loadDone.complete(null);
             }
         }));
     }
 
-    private CompletionStage<Void> loadContentDraftChain(List<ShotRow> rows, int index, LoadedOrder data) {
-        if (index >= rows.size()) return CompletableFuture.completedFuture(null);
+    private CompletionStage<Void> loadContentDraftChain(List<ShotRow> rows, int index, long token) {
+        if (index >= rows.size() || !live() || !loadToken.accepts(token)) return CompletableFuture.completedFuture(null);
         ShotRow row = rows.get(index);
-        if (row.isNew()) return loadContentDraftChain(rows, index + 1, data);
+        if (row.isNew()) return loadContentDraftChain(rows, index + 1, token);
         DraftId id = row.contentDraftId();
-        if (contentDrafts.containsKey(id) && contentDrafts.get(id).sequence() > 0) {
-            return loadContentDraftChain(rows, index + 1, data);
-        }
-        return EditorResults.guard(draftService.read(new Query(session, UUID.randomUUID()), id))
+        return ui.deliver(() -> EditorResults.guard(draftService.read(new Query(session, UUID.randomUUID()), id)))
                 .thenCompose(read -> {
-                    if (read.status() == Status.OK && read.value().isPresent()) {
+                    if (!live() || !loadToken.accepts(token)) return CompletableFuture.completedFuture(null);
+                    if (read.status() != Status.OK) {
+                        return CompletableFuture.failedFuture(new EditorApplyException(read.problem()));
+                    }
+                    if (read.value().isPresent()) {
                         Draft stored = read.value().get();
-                        if (stored.edit() instanceof AssetEdit edit && edit.kind() == Kind.SHOT
-                                && edit.base() != null && edit.base().equals(row.base())
-                                && stored.head().kind() == Kind.SHOT) {
-                            DraftCoordinator coordinator = contentDraft(id);
-                            coordinator.adoptRestored(stored);
-                            ShotRow applied = applyContentEdit(row, edit);
-                            state.replaceRow(applied);
+                        if (!(stored.edit() instanceof AssetEdit edit) || edit.kind() != Kind.SHOT
+                                || !id.equals(stored.head().id()) || stored.head().kind() != Kind.SHOT
+                                || edit.base() == null || !edit.base().equals(stored.head().base())
+                                || !row.assetId().equals(edit.base().asset())) {
+                            return CompletableFuture.failedFuture(new IllegalStateException("分镜正文草稿归属不一致"));
+                        }
+                        // The order is a complete snapshot, even for a clean member.
+                        // An independent draft can contain an earlier, reverted edit.
+                        if (row.dirty() && row.edit().equals(edit)) {
+                            contentDraft(id).adoptRestored(stored);
+                        } else {
+                            separateDraft = true;
+                            contentDraft(id).reserveSequence(stored.head().sequence());
                         }
                     }
-                    return loadContentDraftChain(rows, index + 1, data);
+                    return loadContentDraftChain(rows, index + 1, token);
                 });
     }
 
@@ -658,7 +733,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     private void loadContentDraft(Draft draft, AssetEdit edit, long token) {
-        if (edit.base() == null) {
+        if (edit.base() == null || !edit.base().equals(draft.head().base())) {
             failLoad(EditorResults.problem(Code.INVALID_ARGUMENT, "分镜内容草稿缺少基准", null));
             return;
         }
@@ -683,6 +758,11 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 if (summary.id().equals(edit.base().asset())) {
                     local = draft.head().id();
                     ShotRow baseRow = ShotRow.existing(local, summary.id(), summary.current(), summary.name());
+                    if (!summary.current().equals(edit.base())) {
+                        state.stale(true);
+                        orderProblem = EditorResults.problem(Code.VERSION_CONFLICT,
+                                "该草稿来自旧版本，已保留原基准和输入，请核对当前正式版本。", null);
+                    }
                     ShotRow applied = applyContentEdit(baseRow, edit);
                     rows.add(applied);
                     select = local;
@@ -696,71 +776,59 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             }
             state.rows(rows);
             state.readOnly(false);
-            state.loaded(true);
-            state.pendingProblem(null);
-            state.saveStatus(SaveStatus.DIRTY);
-            state.selectedLocal(select);
-            DraftCoordinator coordinator = contentDraft(draft.head().id());
-            coordinator.adoptRestored(draft);
-            changed();
-            ShotRow selected = state.row(select);
-            if (selected != null && !selected.detailLoaded()) {
-                loadShotDetail(select).whenComplete((r, e) -> ui.run(() -> loadDone.complete(null)));
-            } else {
-                loadDone.complete(null);
-            }
+            contentDraft(draft.head().id()).adoptRestored(draft);
+            finishRestore(token, select);
         }));
     }
 
-    /** Loads the exact detail of an existing row (summary-only list, detail on demand). */
+    private CompletionStage<Result<Detail>> readDetail(Ref base) {
+        return EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), base)).thenApply(result -> {
+            if (result.status() != Status.OK) return result;
+            Detail detail = result.value();
+            if (detail.kind() != Kind.SHOT || !base.equals(detail.info().ref())
+                    || !(detail.content() instanceof TextContent)) {
+                return EditorResults.failed(Code.INVALID_ARGUMENT, "分镜详情与请求版本不一致");
+            }
+            return result;
+        });
+    }
+
+    /** Display reads never retarget a dirty edit or participate in receipt application. */
     public CompletionStage<Result<Detail>> loadShotDetail(DraftId local) {
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         ShotRow row = state.row(local);
-        if (row == null) return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "分镜不存在"));
-        if (row.isNew()) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "新分镜没有正式详情"));
+        if (row == null || row.isNew() || row.dirty()) {
+            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前分镜不能重读详情"));
+        }
         long token = detailToken.next();
-        Ref base = row.base();
-        return ui.deliver(() -> EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), base)))
-                .thenCompose(detail -> ui.deliver(() -> {
-                    if (!live() || !detailToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
-                    if (detail.status() != Status.OK) {
-                        return EditorResults.completed(new Result<Detail>(detail.status(), null, detail.problem()));
-                    }
-                    Detail value = detail.value();
-                    if (value.kind() != Kind.SHOT || !base.equals(value.info().ref())) {
-                        return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "目标不是分镜版本"));
-                    }
-                    ShotRow current = state.row(local);
-                    if (current == null || !base.equals(current.base())) {
-                        return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "分镜基准已变化"));
-                    }
-                    TextContent content = value.content() instanceof TextContent text ? text : new TextContent("", "", "");
-                    Ref script = null;
-                    Link scriptLink = null;
-                    var refs = new ArrayList<LinkSlot>();
-                    for (Link link : value.effective()) {
-                        if (link.use() == Use.SCRIPT) {
-                            script = link.input();
-                            scriptLink = link;
-                        }
-                        else refs.add(new LinkSlot(link.position(), link.input(), link.use(), link.note(), "", 0, link));
-                    }
-                    ShotRow updated = current.dirty()
-                            ? current.withDetail(current.name(), current.description(), current.action(),
-                            current.dialogue(), current.scriptRef(), current.scriptLink(),
-                            current.references(), value.linkRevision())
-                            : current.withDetail(value.name(), content.text(), content.action(), content.dialogue(),
-                            script, scriptLink, refs, value.linkRevision());
-                    state.replaceRow(updated);
-                    changed();
-                    return EditorResults.completed(EditorResults.ok(value));
-                }));
+        long edits = editVersion;
+        DraftId selection = state.selectedLocal();
+        Ref filter = state.filterScript();
+        boolean inSave = saving(), unknown = hasPendingUnknown();
+        detailProblem = null;
+        return ui.deliver(() -> readDetail(row.base())).thenApply(result -> {
+            if (!live() || !detailToken.accepts(token) || state.row(local) != row
+                    || !Objects.equals(selection, state.selectedLocal()) || !Objects.equals(filter, state.filterScript())
+                    || edits != editVersion || inSave != saving() || unknown != hasPendingUnknown()) {
+                return EditorResults.failed(Code.STALE_QUERY, "分镜已切换或编辑状态已变化");
+            }
+            if (result.status() == Status.OK) {
+                state.replaceRow(row.withDetail(result.value()));
+            } else if (local.equals(selection)) {
+                detailProblem = result.problem();
+            }
+            changed();
+            return result;
+        });
     }
 
     public void selectRow(DraftId local) {
-        if (!live() || !state.loaded()) return;
+        if (!live() || !state.loaded() || discarding) return;
         ShotRow row = state.row(local);
-        if (row == null) return;
+        if (row == null || (state.readOnly() && !local.equals(state.selectedLocal()))) return;
+        if (!local.equals(state.selectedLocal())) loadToken.invalidate();
+        detailToken.invalidate();
+        detailProblem = null;
         state.selectedLocal(local);
         changed();
         if (!row.isNew() && !row.detailLoaded()) {
@@ -773,6 +841,9 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     public Result<ShotRow> addShot() {
         if (!editable()) return EditorResults.failed(Code.STATE_CONFLICT, "当前不能编辑");
         if (state.filterActive()) return EditorResults.failed(Code.STATE_CONFLICT, "筛选只读，清除筛选后才能新增分镜");
+        if (state.stale()) return EditorResults.failed(Code.STATE_CONFLICT, "顺序依据已变化，请重读后新增");
+        detailToken.invalidate();
+        detailProblem = null;
         var row = ShotRow.fresh(new DraftId(UUID.randomUUID()), null, "新分镜");
         state.rows().add(row);
         state.selectedLocal(row.local());
@@ -830,13 +901,18 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "请先读取该分镜详情"));
         }
         if (scriptRef == null) {
+            detailToken.invalidate();
             if (row.scriptRef() == null) return EditorResults.completed(EditorResults.ok(Unit.DONE));
             return applyScriptRef(row.withScriptRef(null));
         }
         long token = detailToken.next();
+        DraftId selection = state.selectedLocal();
         return ui.deliver(() -> EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), scriptRef)))
                 .thenCompose(detail -> ui.deliver(() -> {
-                    if (!live() || !detailToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+                    if (!editable() || !detailToken.accepts(token) || state.filterActive()
+                            || !Objects.equals(selection, state.selectedLocal()) || !row.sameBasis(state.row(local))) {
+                        return EditorResults.completed(EditorResults.failed(Code.STALE_QUERY, "分镜已变化，请重新选择引用"));
+                    }
                     if (detail.status() != Status.OK) {
                         return EditorResults.completed(new Result<Unit>(detail.status(), null, detail.problem()));
                     }
@@ -876,9 +952,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "分镜不支持该引用用途", "references"));
         }
         long token = detailToken.next();
+        DraftId selection = state.selectedLocal();
         return ui.deliver(() -> EditorResults.guard(queries.detail(new Query(session, UUID.randomUUID()), ref)))
                 .thenCompose(detail -> ui.deliver(() -> {
-                    if (!live() || !detailToken.accepts(token)) return EditorResults.completedFailure(Code.SESSION_INVALID);
+                    if (!editable() || !detailToken.accepts(token) || state.filterActive()
+                            || !Objects.equals(selection, state.selectedLocal()) || !row.sameBasis(state.row(local))) {
+                        return EditorResults.completed(EditorResults.failed(Code.STALE_QUERY, "分镜已变化，请重新选择引用"));
+                    }
                     if (detail.status() != Status.OK) {
                         return EditorResults.completed(new Result<LinkSlot>(detail.status(), null, detail.problem()));
                     }
@@ -947,7 +1027,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     public void toggleReferenceRemoval(DraftId local, LinkSlot slot) {
         if (!editable() || state.filterActive() || slot == null) return;
         ShotRow row = state.row(local);
-        if (row == null || !row.references().contains(slot)) return;
+        if (row == null || !row.detailLoaded() || !row.references().contains(slot)) return;
         slot.toggleRemoval();
         ShotRow updated = row.withReferences(row.references());
         state.replaceRow(updated);
@@ -1022,10 +1102,9 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     private void markOrderEdited() {
-        if (closed || !state.loaded() || state.filterActive()) return;
+        if (!editable() || state.filterActive()) return;
         editVersion++;
-        DraftMark mark = orderDrafts.markNewEdit(orderDraftSnapshot());
-        state.orderSequence(mark.sequence());
+        advanceOrderDraft();
         saves.onEdit(sequence());
         state.saveStatus(saves.status());
         state.pendingProblem(null);
@@ -1033,21 +1112,28 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     private void markContentEdited(ShotRow row) {
-        if (closed || !state.loaded() || state.filterActive()) return;
+        if (!editable() || state.filterActive()) return;
         if (row.baseLinkRevision() == null) return;
         editVersion++;
         DraftCoordinator coordinator = contentDraft(row.contentDraftId());
-        DraftMark mark = coordinator.markNewEdit(row.edit());
+        coordinator.markNewEdit(row.edit());
+        if (orderDraftId.equals(topDraftId())) advanceOrderDraft();
         saves.onEdit(sequence());
         state.saveStatus(saves.status());
         state.pendingProblem(null);
-        // Two or more edited existing shots merge into the complete order draft top mark.
-        long dirtyRows = state.rows().stream().filter(r -> !r.isNew() && r.dirty()).count();
-        if (dirtyRows >= 2) {
-            orderDrafts.markNewEdit(orderDraftSnapshot());
-            state.orderSequence(orderDrafts.sequence());
-        }
         changed();
+    }
+
+    private void advanceOrderDraft() {
+        DraftMark mark = orderDrafts.markNewEdit(orderDraftSnapshot());
+        state.orderSequence(mark.sequence());
+    }
+
+    /** A read never schedules a put. Promote a changed basis at the next explicit write. */
+    private void prepareOrderDraft() {
+        if (orderDrafts.dirty() && !orderDraftSnapshot().equals(orderDrafts.latestSnapshot())) {
+            advanceOrderDraft();
+        }
     }
 
     // ---------------------------------------------------------------- filter (read-only)
@@ -1056,16 +1142,20 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
         if (!state.loaded()) return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "尚未加载"));
         if (scriptRef == null) {
-            clearFilter();
-            return EditorResults.completed(EditorResults.ok(new ShotFilterMatch(state.orderRevision(), null,
-                    List.of(), List.of(), false)));
+            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "未指定筛选脚本"));
         }
+        if (saving() || hasPendingUnknown() || discarding || state.readOnly()) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
+        loadToken.invalidate();
+        detailToken.invalidate();
         state.filterScript(scriptRef);
         state.filterMatch(null);
         state.filterProblem(null);
         state.filterLoading(true);
         long token = filterToken.next();
         Order snapshot = baseOrder;
+        changed();
         Query query = new Query(session, UUID.randomUUID());
         return ui.deliver(() -> matcher.match(snapshot, scriptRef, query, null))
                 .thenCompose(result -> ui.deliver(() -> {
@@ -1088,6 +1178,8 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     public void clearFilter() {
         if (closed) return;
+        loadToken.invalidate();
+        detailToken.invalidate();
         filterToken.invalidate();
         state.filterScript(null);
         state.filterMatch(null);
@@ -1110,7 +1202,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对，暂不能重读顺序"));
         }
         clearFilter();
-        return reloadOrderInternal(false, false);
+        return reloadOrderInternal(false);
     }
 
     /**
@@ -1129,11 +1221,15 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         if (saving() || hasPendingUnknown()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对，暂不能重读顺序"));
         }
+        long token = filterToken.next();
         state.filterMatch(null);
         state.filterProblem(null);
         state.filterLoading(true);
         changed();
-        return reloadOrderInternal(false, false).thenCompose(reloaded -> {
+        return reloadOrderInternal(false).thenCompose(reloaded -> {
+            if (!live() || !filterToken.accepts(token) || !script.equals(state.filterScript())) {
+                return EditorResults.completedFailure(Code.STALE_QUERY);
+            }
             if (reloaded.status() != Status.OK) {
                 if (live() && script.equals(state.filterScript())) {
                     state.filterLoading(false);
@@ -1143,16 +1239,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 return EditorResults.completed(new Result<ShotFilterMatch>(reloaded.status(), null,
                         reloaded.problem()));
             }
-            if (!live() || !script.equals(state.filterScript())) {
-                return EditorResults.completedFailure(Code.SESSION_INVALID);
-            }
             return setFilterScript(script);
         });
     }
 
     /** Events invalidate any filter match; the local full order and edits are preserved. */
     public boolean onExternalEvent(org.panelweft.api.Topic topic, Ref version) {
-        if (closed || !state.loaded()) return false;
+        if (!live() || !state.loaded() || state.readOnly() || discarding) return false;
         boolean relevant = topic == org.panelweft.api.Topic.ORDER_CHANGED;
         if (!relevant && version != null) {
             if (state.filterScript() != null && version.asset().equals(state.filterScript().asset())) relevant = true;
@@ -1162,7 +1255,11 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             }
         }
         if (!relevant) return false;
+        loadToken.invalidate();
         state.stale(true);
+        if (dirty() && !saving() && !hasPendingUnknown()) {
+            orderProblem = EditorResults.problem(Code.STALE_QUERY, "正式分镜已变化，已保留本地输入和原基准，请重读核对。", null);
+        }
         if (state.filterActive()) {
             filterToken.invalidate();
             state.filterMatch(null);
@@ -1175,9 +1272,10 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     /** Flushes the current order/content drafts for a keep-draft leave; keeps input dirty. */
     public CompletionStage<Result<Unit>> keepCurrent() {
-        if (closed || !state.loaded() || leaveBlocked() || !dirty()) {
+        if (!live() || !state.loaded() || leaveBlocked() || !dirty()) {
             return EditorResults.completedFailure(Code.STATE_CONFLICT);
         }
+        prepareOrderDraft();
         CompletionStage<Result<Unit>> chain = CompletableFuture.completedFuture(EditorResults.ok(Unit.DONE));
         if (orderDrafts.dirty()) {
             chain = chain.thenCompose(previous -> previous.status() == Status.OK
@@ -1195,98 +1293,167 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     // ---------------------------------------------------------------- reload / conflict
 
-    /** Re-reads the authoritative order when there is no local dirty input. */
+    /** Automatic refresh never starts on a dirty editor. A pinned tab only reads its original Ref. */
     public CompletionStage<Result<Order>> refreshOrder() {
-        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (dirty() || saving() || hasPendingUnknown()) {
-            return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "当前有未保存输入，请先保存或放弃"));
-        }
-        return reloadOrderInternal(true);
-    }
-
-    /**
-     * After a STRUCTURE_CONFLICT the local order, selection and edits are kept. This re-reads
-     * the current order revision and merges new/removed members without auto-submitting; the
-     * user decides whether to save again with a new operation key.
-     */
-    public CompletionStage<Result<Order>> reloadOrderAfterConflict() {
-        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (dirty()) return EditorResults.completedFailure(Code.STATE_CONFLICT);
         return reloadOrderInternal(false);
     }
 
-    private CompletionStage<Result<Order>> reloadOrderInternal(boolean replaceRows) {
-        return reloadOrderInternal(replaceRows, true);
+    public CompletionStage<Result<Order>> reloadOrderAfterConflict() {
+        if (state.filterActive()) {
+            return retryFilter().thenApply(result -> result.status() == Status.OK
+                    ? EditorResults.ok(baseOrder) : new Result<>(result.status(), null, result.problem()));
+        }
+        return reloadOrderInternal(false);
     }
 
-    private CompletionStage<Result<Order>> reloadOrderInternal(boolean replaceRows, boolean reapplyFilter) {
-        long token = loadToken.next();
+    private record Refresh(long token, long edits, DraftId selected, Ref base, Ref filter, boolean discard) { }
+
+    private boolean current(Refresh read) {
+        ShotRow row = state.selectedRow();
+        return live() && loadToken.accepts(read.token()) && editVersion == read.edits()
+                && !saving() && !hasPendingUnknown() && discarding == read.discard()
+                && Objects.equals(read.selected(), state.selectedLocal())
+                && Objects.equals(read.base(), row == null ? null : row.base())
+                && Objects.equals(read.filter(), state.filterScript());
+    }
+
+    private CompletionStage<Result<Order>> reloadOrderInternal(boolean discard) {
+        if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
+        if (!state.loaded() || saving() || hasPendingUnknown() || discarding != discard) {
+            return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        }
         ShotRow selected = state.selectedRow();
-        return ui.<Result<LoadedOrder>>deliver(() -> loadOrderData()).thenCompose(loaded ->
-                ui.<Result<Order>>deliver(() -> {
-            if (!live() || !loadToken.accepts(token)) {
-                return EditorResults.completed(new Result<Order>(Status.FAILED, null,
-                        EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null)));
-            }
-            if (loaded.status() != Status.OK) {
-                return EditorResults.completed(new Result<Order>(loaded.status(), null, loaded.problem()));
-            }
+        if (state.readOnly()) return reloadSelection();
+        var read = new Refresh(loadToken.next(), editVersion, state.selectedLocal(),
+                selected == null ? null : selected.base(), state.filterScript(), discard);
+        List<ShotRow> prior = discard ? List.of() : List.copyOf(state.rows());
+        return ui.deliver(this::loadOrderData).thenCompose(loaded -> {
+            if (!current(read)) return EditorResults.completedFailure(Code.STALE_QUERY);
+            if (loaded.status() != Status.OK) return rejectReload(loaded);
             LoadedOrder data = loaded.value();
-            Order order = data.order();
-            baseOrder = order;
-            state.orderRevision(order.revision());
-            if (replaceRows) {
-                var rows = new ArrayList<ShotRow>();
-                AssetId wanted = selected == null ? null : selected.assetId();
-                DraftId select = null;
-                for (Summary summary : data.summaries()) {
-                    DraftId local = new DraftId(UUID.randomUUID());
-                    rows.add(ShotRow.existing(local, summary.id(), summary.current(), summary.name()));
-                    if (wanted != null && wanted.equals(summary.id())) select = local;
-                }
-                state.rows(rows);
-                state.selectedLocal(select != null ? select : rows.isEmpty() ? null : rows.getFirst().local());
-            } else {
-                Map<AssetId, Summary> byAsset = new LinkedHashMap<>();
-                for (Summary summary : data.summaries()) byAsset.put(summary.id(), summary);
-                var merged = new ArrayList<ShotRow>();
-                Set<AssetId> seen = new HashSet<>();
-                for (ShotRow row : state.rows()) {
-                    if (row.isNew()) {
-                        merged.add(row);
-                        continue;
-                    }
-                    Summary summary = byAsset.get(row.assetId());
-                    if (summary == null) {
-                        if (row.dirty()) merged.add(row);
-                        continue;
-                    }
-                    seen.add(row.assetId());
-                    ShotRow updated = row;
-                    if (!row.dirty()) updated = row.withBase(summary.current());
-                    merged.add(updated);
-                }
-                for (Summary summary : data.summaries()) {
-                    if (seen.contains(summary.id())) continue;
-                    DraftId local = new DraftId(UUID.randomUUID());
-                    merged.add(ShotRow.existing(local, summary.id(), summary.current(), summary.name()));
-                }
-                state.rows(merged);
-                if (state.selectedRow() == null && !merged.isEmpty()) {
-                    state.selectedLocal(merged.getFirst().local());
-                }
+            var latest = new LinkedHashMap<AssetId, Summary>();
+            for (Summary summary : data.summaries()) latest.put(summary.id(), summary);
+            boolean structureEdited = !discard && (hasNewOrCopied() || !state.pendingRemovals().isEmpty()
+                    || !prior.stream().map(ShotRow::assetId).toList().equals(baseOrder.members()));
+            if (structureEdited && (!baseOrder.members().equals(data.order().members())
+                    || baseOrder.revision() != state.orderRevision())) {
+                return rejectReload(EditorResults.failed(Code.STRUCTURE_CONFLICT,
+                        "本地和正式编排均已变化，已保留本地顺序。请取消本地调序后重读，或暂存草稿后另行核对。"));
             }
-            state.stale(false);
-            saves.cancelCheck();
-            state.pendingProblem(null);
-            state.saveStatus(saves.status());
-            if (reapplyFilter && state.filterActive()) {
-                Ref script = state.filterScript();
-                clearFilter();
-                if (script != null) setFilterScript(script);
+            // SHOTS protects membership and current versions. Same-version corrections
+            // also require comparing the exact linkRevision of every locally edited row.
+            var details = new LinkedHashMap<AssetId, Detail>();
+            CompletionStage<Result<Unit>> checked = EditorResults.completed(EditorResults.ok(Unit.DONE));
+            for (ShotRow row : prior) {
+                if (row.isNew()) continue;
+                Summary summary = latest.get(row.assetId());
+                if (!row.dirty()) {
+                    if (row.detailLoaded() && !row.local().equals(read.selected()) && summary != null) {
+                        checked = checked.thenCompose(result -> result.status() != Status.OK
+                                ? EditorResults.completed(result)
+                                : readDetail(summary.current()).thenApply(detail -> {
+                                    if (detail.status() == Status.OK) details.put(row.assetId(), detail.value());
+                                    return result;
+                                }));
+                    }
+                    continue;
+                }
+                if (summary == null || !row.base().equals(summary.current())) {
+                    return rejectReload(EditorResults.failed(Code.VERSION_CONFLICT,
+                            "分镜「" + row.name() + "」已移出编排或有新版本，保留原基准和本地输入。请暂存并核对。"));
+                }
+                checked = checked.thenCompose(result -> result.status() == Status.OK
+                        ? checkBasis(row) : EditorResults.completed(result));
             }
-            changed();
-            return EditorResults.completed(EditorResults.ok(order));
-        }));
+            var checks = checkedOrder(data.order(), checked);
+            return ui.deliver(() -> checks).thenCompose(result -> {
+                if (!current(read)) return EditorResults.completedFailure(Code.STALE_QUERY);
+                if (result.status() != Status.OK) return rejectReload(result);
+                return installOrder(data.order(), latest, prior, structureEdited, details);
+            });
+        });
+    }
+
+    private CompletionStage<Result<Unit>> checkBasis(ShotRow row) {
+        return readDetail(row.base()).thenApply(detail -> {
+            if (detail.status() != Status.OK) return new Result<>(detail.status(), null, detail.problem());
+            if (!row.base().equals(detail.value().info().current())
+                    || !Objects.equals(row.baseLinkRevision(), detail.value().linkRevision())) {
+                return EditorResults.failed(Code.VERSION_CONFLICT,
+                        "分镜「" + row.name() + "」的版本或引用已变，保留原基准和本地输入。请暂存并核对。");
+            }
+            return EditorResults.ok(Unit.DONE);
+        });
+    }
+
+    private CompletionStage<Result<Order>> checkedOrder(Order expected, CompletionStage<Result<Unit>> checks) {
+        return checks.thenCompose(result -> {
+            if (result.status() != Status.OK) {
+                return EditorResults.completed(new Result<Order>(result.status(), null, result.problem()));
+            }
+            return EditorResults.guard(structures.order(new Query(session, UUID.randomUUID()), OrderKind.SHOTS))
+                    .thenApply(actual -> actual.status() != Status.OK || expected.equals(actual.value())
+                            ? actual : EditorResults.failed(Code.STALE_QUERY, "读取期间编排已变化，请重新读取"));
+        });
+    }
+
+    private CompletionStage<Result<Order>> rejectReload(Result<?> error) {
+        state.stale(true);
+        orderProblem = error.problem();
+        state.pendingProblem(orderProblem);
+        changed();
+        return EditorResults.completed(new Result<>(error.status(), null, error.problem()));
+    }
+
+    private CompletionStage<Result<Order>> installOrder(Order order, Map<AssetId, Summary> latest,
+                                                         List<ShotRow> prior, boolean structureEdited,
+                                                         Map<AssetId, Detail> details) {
+        Map<AssetId, ShotRow> previous = new LinkedHashMap<>();
+        for (ShotRow row : prior) if (!row.isNew()) previous.put(row.assetId(), row);
+        var rows = new ArrayList<ShotRow>();
+        if (structureEdited) {
+            for (ShotRow row : prior) {
+                rows.add(row.isNew() ? row : refreshedRow(latest.get(row.assetId()), row));
+            }
+        } else {
+            for (AssetId id : order.members()) rows.add(refreshedRow(latest.get(id), previous.get(id)));
+            orderCheckpoint = null;
+            state.pendingRemovals().clear();
+        }
+        rows.replaceAll(row -> !row.isNew() && details.containsKey(row.assetId())
+                ? row.withDetail(details.get(row.assetId())) : row);
+        // Publish the order and revision together, then load the selection on demand.
+        detailToken.invalidate();
+        detailProblem = null;
+        orderProblem = null;
+        AssetId selected = state.selectedRow() == null ? null : state.selectedRow().assetId();
+        baseOrder = order;
+        state.orderRevision(order.revision());
+        state.rows(rows);
+        if (state.selectedRow() == null) {
+            state.selectedLocal(rows.stream().filter(r -> selected != null && selected.equals(r.assetId()))
+                    .map(ShotRow::local).findFirst().orElse(rows.isEmpty() ? null : rows.getFirst().local()));
+        }
+        state.stale(false);
+        saves.cancelCheck();
+        state.pendingProblem(null);
+        state.saveStatus(saves.status());
+        changed();
+        return reloadSelection();
+    }
+
+    private static ShotRow refreshedRow(Summary summary, ShotRow old) {
+        if (old != null && old.dirty()) return old;
+        DraftId id = old == null ? new DraftId(UUID.randomUUID()) : old.local();
+        return ShotRow.existing(id, summary.id(), summary.current(), summary.name());
+    }
+
+    private CompletionStage<Result<Order>> reloadSelection() {
+        ShotRow row = state.selectedRow();
+        if (row == null || row.isNew() || row.dirty()) return EditorResults.completed(EditorResults.ok(baseOrder));
+        return loadShotDetail(row.local()).thenApply(result -> result.status() == Status.OK
+                ? EditorResults.ok(baseOrder) : new Result<>(result.status(), null, result.problem()));
     }
 
     // ---------------------------------------------------------------- SaveCoordinator.Target
@@ -1312,17 +1479,14 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         if (!state.loaded() || state.readOnly()) {
             return EditorResults.failed(Code.STATE_CONFLICT, "当前不能保存");
         }
-        frozenContentMarks.clear();
-        for (ShotRow row : state.rows()) {
-            if (!row.isNew() && row.dirty()) {
-                DraftCoordinator coordinator = contentDraft(row.contentDraftId());
-                frozenContentMarks.put(row.contentDraftId(), coordinator.sequence());
-            }
+        if (state.stale() || discarding || conflict()) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "请先核对编排、版本与草稿冲突");
         }
-        frozenOrderSeq = orderDrafts.sequence();
-        frozenOrderSet = true;
         Result<ShotOrder> built = planner.build(state.rows(), state.orderRevision(), state.pendingRemovals());
         if (built.status() != Status.OK) return new Result<>(built.status(), null, built.problem());
+        if (orderDrafts.dirty() && !built.value().equals(orderDrafts.latestSnapshot())) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "编排草稿已变化，请核对后再保存");
+        }
         return EditorResults.ok(built.value());
     }
 
@@ -1349,14 +1513,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             for (ShotMember member : submitted.members()) {
                 if (member.edit() != null && !bindings.containsKey(member.local())) {
                     // A re-save of unchanged content may return no new version; only new/copied members require one.
-                    boolean isNew = state.rows().stream().anyMatch(row -> row.local().equals(member.local()) && row.isNew());
-                    if (isNew) {
+                    if (member.base() == null || member.copiedFrom() != null) {
                         throw new EditorApplyException(EditorResults.problem(Code.PENDING, "新分镜缺少正式绑定", null));
                     }
                 }
             }
         }
-        // Freeze the frozen marks for a receipt-only recovery where encode() was not called here.
+        // A restored editor may only have the original mark and its receipt.
         if (!frozenOrderSet && attempt.snapshot() == null) {
             frozenContentMarks.clear();
             if (orderDraftId.equals(attempt.submitted().draft())) {
@@ -1368,23 +1531,10 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
                 frozenContentMarks.put(attempt.submitted().draft(), attempt.snapshotSeq());
             }
         }
-        CompletionStage<Result<Long>> revisionStage;
-        if (receipt.structureRevision() != null) {
-            revisionStage = EditorResults.completed(EditorResults.ok(receipt.structureRevision()));
-        } else {
-            revisionStage = ui.deliver(() -> EditorResults.guard(
-                    structures.order(new Query(session, UUID.randomUUID()), OrderKind.SHOTS)))
-                    .thenApply(order -> order.status() == Status.OK
-                            ? EditorResults.ok(order.value().revision())
-                            : new Result<Long>(order.status(), null, order.problem()));
+        if (receipt.structureRevision() == null) {
+            throw new EditorApplyException(EditorResults.problem(Code.PENDING, "回执缺少正式编排修订，请核对原操作", null));
         }
-        return revisionStage.thenCompose(rev -> ui.deliver(() -> {
-            if (!live()) throw new EditorApplyException(EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null));
-            if (rev.status() != Status.OK) {
-                throw new EditorApplyException(EditorResults.problem(Code.PENDING, "保存结果应用待核对", null));
-            }
-            return applyBindingsAndReload(bindings, rev.value(), attempt);
-        }));
+        return applyBindingsAndReload(bindings, receipt.structureRevision(), attempt);
     }
 
     private CompletionStage<Void> applyBindingsAndReload(Map<DraftId, Binding> bindings, long newRevision,
@@ -1393,45 +1543,69 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         if (attempt.snapshot() instanceof ShotOrder submitted) {
             for (ShotMember member : submitted.members()) submittedMembers.put(member.local(), member);
         }
-        var boundRows = new ArrayList<ShotRow>();
-        for (ShotRow row : state.rows()) {
-            Binding binding = bindings.get(row.local());
-            if (binding == null) binding = bindings.get(row.contentDraftId());
-            if (binding == null) continue;
-            ShotRow updated = row.bound(binding.saved().asset(), binding.saved(), row.local());
-            // Inputs typed while the save was in flight must stay dirty under the new formal base.
-            ShotMember frozen = submittedMembers.get(updated.local());
-            if (attempt.snapshot() instanceof ShotOrder && !sameSubmittedContent(updated, frozen)) {
-                updated = updated.withDirty(true);
-            } else if (attempt.snapshot() == null && row.dirty()) {
-                updated = updated.withDirty(true);
-            }
-            state.replaceRow(updated);
-            boundRows.add(updated);
-        }
-        state.orderRevision(newRevision);
-        state.pendingRemovals().clear();
-        orderCheckpoint = null;
-        state.stale(false);
-        state.pendingProblem(null);
-        // Refresh exact link revisions of bound rows; keep local fields when newer input exists.
+        // Read back the receipt's exact versions before changing any row. In particular
+        // a selection change cannot cancel a save read or replace input typed meanwhile.
+        var details = new LinkedHashMap<DraftId, Detail>();
         CompletionStage<Void> chain = CompletableFuture.completedFuture(null);
-        for (ShotRow row : boundRows) {
-            chain = chain.thenCompose(ignored -> loadShotDetail(row.local()).thenAccept(result -> {
-                if (result != null && result.status() != Status.OK) {
+        for (Binding binding : bindings.values()) {
+            ShotRow row = state.row(binding.local());
+            ShotMember member = submittedMembers.get(binding.local());
+            if (row == null || row.assetId() != null && !row.assetId().equals(binding.saved().asset())
+                    || attempt.snapshot() != null && (member == null || member.edit() == null)) {
+                throw new EditorApplyException(EditorResults.problem(Code.PENDING, "正式绑定与提交成员不匹配", null));
+            }
+            chain = chain.thenCompose(ignored -> readDetail(binding.saved()).thenAccept(result -> {
+                if (result.status() != Status.OK) {
                     throw new EditorApplyException(EditorResults.problem(Code.PENDING,
                             "保存结果应用待核对，请重试核对原操作", null));
                 }
+                details.put(binding.local(), result.value());
             }));
         }
         return chain.thenCompose(ignored -> ui.deliver(() -> {
             if (!live()) throw new EditorApplyException(EditorResults.problem(Code.SESSION_INVALID, "会话已失效", null));
-            rebuildBaseOrder(newRevision);
-            boolean newer = orderDrafts.sequence() > frozenOrderSeq
-                    || contentDrafts.values().stream().anyMatch(c -> c.sequence()
-                    > frozenContentMarks.getOrDefault(c.draftId(), 0L))
-                    || state.rows().stream().anyMatch(row -> !row.isNew() && row.dirty()
-                    && !frozenContentMarks.containsKey(row.contentDraftId()));
+            var updated = new ArrayList<ShotRow>();
+            for (ShotRow row : state.rows()) {
+                ShotMember member = submittedMembers.get(row.local());
+                Detail detail = details.get(row.local());
+                boolean covered = member != null && member.edit() != null && row == frozenRows.get(row.local())
+                        && Objects.equals(row.base(), member.base()) && member.edit().equals(row.edit())
+                        && (row.isNew() || sameContentSequence(row));
+                if (detail != null) {
+                    // A corrected reference set must not silently become the basis
+                    // for a later edit which still contains the original references.
+                    if (!covered && row.dirty() && !detail.original().equals(detail.effective())
+                            && !detail.info().ref().equals(row.base())) {
+                        throw new EditorApplyException(EditorResults.problem(Code.PENDING,
+                                "保存后的引用已被更正，请先核对本地输入", null));
+                    }
+                    updated.add(row.afterSave(detail, !covered && row.dirty()));
+                } else if (covered && !row.isNew()) {
+                    // Core omits the binding of an unchanged existing member.
+                    updated.add(row.withDirty(false));
+                } else {
+                    updated.add(row);
+                }
+            }
+            state.rows(updated);
+            state.orderRevision(newRevision);
+            if (attempt.snapshot() instanceof ShotOrder submitted) {
+                var ids = submitted.members().stream().map(m -> bindings.containsKey(m.local())
+                        ? bindings.get(m.local()).saved().asset() : m.base().asset()).toList();
+                baseOrder = new Order(OrderKind.SHOTS, newRevision, ids);
+                // A later move can be cancelled only back to the newly committed list.
+                orderCheckpoint = state.rows().stream().map(ShotRow::assetId).toList().equals(ids) ? null
+                        : submitted.members().stream().map(ShotMember::local).toList();
+                state.pendingRemovals().removeAll(submitted.removed());
+                state.stale(false);
+                orderProblem = null;
+            } else {
+                // Recovery has no frozen member list. Never certify the local sequence
+                // using an unrelated revision from a later order query.
+                state.stale(true);
+            }
+            state.pendingProblem(null);
+            boolean newer = orderDrafts.sequence() > frozenOrderSeq || state.rows().stream().anyMatch(ShotRow::dirty);
             if (!newer) {
                 draftIdentity = false;
                 draftAddress = null;
@@ -1472,28 +1646,10 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         }));
     }
 
-    /** Compares a row's current local content with the frozen member snapshot submitted to Core. */
-    private static boolean sameSubmittedContent(ShotRow row, ShotMember frozenMember) {
-        if (frozenMember == null) return !row.dirty();
-        AssetEdit frozen = frozenMember.edit();
-        if (frozen == null) return !row.dirty();
-        if (!(frozen.content() instanceof TextContent text)) return false;
-        return frozen.kind() == Kind.SHOT
-                && row.name().strip().equals(frozen.name().strip())
-                && row.description().equals(text.text())
-                && row.action().equals(text.action())
-                && row.dialogue().equals(text.dialogue())
-                && row.links().equals(frozen.inputs())
-                && frozen.sourceNote() == null
-                && frozen.changeNote() == null;
-    }
-
-    private void rebuildBaseOrder(long revision) {
-        var members = new ArrayList<AssetId>();
-        for (ShotRow row : state.rows()) {
-            if (row.assetId() != null) members.add(row.assetId());
-        }
-        baseOrder = new Order(OrderKind.SHOTS, revision, members);
+    private boolean sameContentSequence(ShotRow row) {
+        DraftCoordinator channel = contentDrafts.get(row.contentDraftId());
+        long sequence = channel == null ? 0L : channel.sequence();
+        return Objects.equals(frozenContentMarks.get(row.contentDraftId()), sequence);
     }
 
     @Override
@@ -1512,6 +1668,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
 
     @Override
     public void onUnknown(SaveAttempt attempt) {
+        pendingDraft = attempt.submitted().draft();
         state.pendingProblem(attempt.problem());
         state.saveStatus(SaveStatus.AWAITING_VERIFY);
         changed();
@@ -1531,6 +1688,13 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         }
         if (state.filterActive()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "筛选只读，清除筛选后才能提交完整编排"));
+        }
+        if (!saving() && !hasPendingUnknown()) {
+            if (!dirty() || state.stale() || discarding) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
+                        state.stale() ? "编排或版本已变化，请先重读核对" : "当前没有可保存的修改"));
+            }
+            prepareOrderDraft();
         }
         return saves.save(this);
     }
@@ -1555,6 +1719,7 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
     }
 
     public CompletionStage<Result<Lookup>> recover(PendingOperation operation) {
+        if (ownsPending(operation) && !hasPendingUnknown()) pendingDraft = operation.submitted().draft();
         return saves.recover(operation, this);
     }
 
@@ -1571,19 +1736,26 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         if (saving() || hasPendingUnknown()) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "保存结果待核对"));
         }
+        if (discarding) return EditorResults.completedFailure(Code.STATE_CONFLICT);
+        discarding = true;
+        loadToken.invalidate();
+        detailToken.invalidate();
+        changed();
         long orderSeq = orderDrafts.sequence();
+        boolean hadOrder = orderDrafts.dirty();
         Map<DraftId, Long> contentSeqs = new LinkedHashMap<>();
         for (Map.Entry<DraftId, DraftCoordinator> entry : contentDrafts.entrySet()) {
-            contentSeqs.put(entry.getKey(), entry.getValue().sequence());
+            if (entry.getValue().dirty()) contentSeqs.put(entry.getKey(), entry.getValue().sequence());
         }
-        CompletionStage<Result<Unit>> chain = orderDrafts.discard(new DraftMark(orderDraftId, orderSeq));
+        CompletionStage<Result<Unit>> chain = hadOrder ? orderDrafts.discard(new DraftMark(orderDraftId, orderSeq))
+                : EditorResults.completed(EditorResults.ok(Unit.DONE));
         for (Map.Entry<DraftId, Long> entry : contentSeqs.entrySet()) {
             DraftCoordinator coordinator = contentDrafts.get(entry.getKey());
             chain = chain.thenCompose(result -> result.status() == Status.OK
                     ? coordinator.discard(new DraftMark(entry.getKey(), entry.getValue()))
                     : CompletableFuture.completedFuture(result));
         }
-        return chain.thenCompose(result -> ui.deliver(() -> {
+        return chain.thenCompose(result -> ui.<Result<Unit>>deliver(() -> {
             if (!live()) return EditorResults.completedFailure(Code.SESSION_INVALID);
             if (result.status() != Status.OK) {
                 changed();
@@ -1591,10 +1763,24 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
             }
             state.saveStatus(SaveStatus.CLEAN);
             state.pendingProblem(null);
+            if (state.filterActive()) clearFilter();
             saves.cancelCheck();
             return reloadOrderInternal(true).thenApply(reloaded -> reloaded.status() == Status.OK
                     ? EditorResults.ok(Unit.DONE) : new Result<Unit>(reloaded.status(), null, reloaded.problem()));
-        }));
+        })).whenComplete((ignored, error) -> {
+            discarding = false;
+            if (!live()) return;
+            // A later channel or the order read may have failed after a discard
+            // retired one of the marks. Keep every still-visible edit recoverable.
+            if ((error != null || ignored.status() != Status.OK) && (dirty() || state.stale())) {
+                if (hadOrder && !orderDrafts.dirty()) advanceOrderDraft();
+                for (var id : contentSeqs.keySet()) {
+                    ShotRow row = state.row(id);
+                    if (row != null && row.dirty() && !contentDraft(id).dirty()) contentDraft(id).markNewEdit(row.edit());
+                }
+            }
+            changed();
+        });
     }
 
     @Override

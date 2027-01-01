@@ -533,6 +533,12 @@ public final class DraftCoordinator implements DraftSink, AutoCloseable {
                 }));
     }
 
+    /** Reserve a sibling draft's occupied mark without adopting, writing or discarding its content. */
+    void reserveSequence(long occupied) {
+        if (dirty || closed || inFlight != null) throw new IllegalStateException("草稿通道已开始编辑");
+        sequence = Math.max(sequence, occupied);
+    }
+
     /** Installs a restored draft snapshot; it stays dirty relative to the formal version. */
     public void adoptRestored(Draft draft) {
         if (closed || draft == null) return;

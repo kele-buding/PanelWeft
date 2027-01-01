@@ -133,6 +133,17 @@ public final class ScriptSaveFlowDouble implements AssetCommandService, AssetQue
     private boolean loseNextReply;
     private final AssetQueryService fallbackQueries;
     private final StructureService structures;
+    private CompletableFuture<Result<Order>> heldOrder;
+    private CompletableFuture<Result<Detail>> heldDetail;
+
+    public CompletableFuture<Result<Order>> holdOrder() {
+        return heldOrder = new CompletableFuture<>();
+    }
+
+    public CompletableFuture<Result<Detail>> holdDetail() {
+        return heldDetail = new CompletableFuture<>();
+    }
+
     private Order shotOrder = new Order(OrderKind.SHOTS, 1, List.of());
 
     public ScriptSaveFlowDouble(AssetQueryService fallbackQueries, StructureService structures) {
@@ -499,6 +510,11 @@ public final class ScriptSaveFlowDouble implements AssetCommandService, AssetQue
     @Override
     public CompletionStage<Result<Order>> order(Query query, OrderKind kind) {
         if (kind != OrderKind.SHOTS) return done(EditorResults.failed(Code.STATE_CONFLICT, "替身只提供分镜顺序"));
+        if (heldOrder != null) {
+            var pending = heldOrder;
+            heldOrder = null;
+            return pending;
+        }
         return done(EditorResults.ok(shotOrder));
     }
 
@@ -707,6 +723,11 @@ public final class ScriptSaveFlowDouble implements AssetCommandService, AssetQue
 
     @Override
     public CompletionStage<Result<Detail>> detail(Query query, Ref exact) {
+        if (heldDetail != null) {
+            var pending = heldDetail;
+            heldDetail = null;
+            return pending;
+        }
         if (exact == null) return done(EditorResults.failed(Code.INVALID_ARGUMENT, "缺少版本"));
         Asset state = assets.get(exact.asset());
         if (state == null) {

@@ -545,6 +545,254 @@ class ShotEditorControllerTest {
     }
 
     @Test
+    void refreshRestoresExactDetailsAndPinsHistory() {
+        Ref script = flows.seedScript("脚本", "正文", "", "", List.of());
+        Ref a = seedShot("甲", "远景", "抬头", "对白", List.of(scriptLink(script)));
+        Ref b = seedShot("乙", "近景", "", "", List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var c = open(a)) {
+            DraftId selection = c.state().selectedLocal();
+            flows.setShotOrder(List.of(b, a));
+            assertEquals(Status.OK, join(c.refreshOrder()).status());
+            ShotRow row = c.state().selectedRow();
+            assertTrue(row.detailLoaded());
+            assertEquals(selection, row.local());
+            assertEquals(new TextContent("远景", "抬头", "对白"), row.content());
+            assertEquals(List.of(scriptLink(script)), row.links());
+            assertEquals(Status.OK, c.onDialogueChanged(row.local(), "新对白").status());
+            assertTrue(c.dirty());
+        }
+        flows.revise(a, "新版", new TextContent("二", "", ""), List.of());
+        try (var c = open(a)) {
+            assertTrue(c.readOnly());
+            assertEquals(Status.OK, join(c.refreshOrder()).status());
+            assertEquals(a, c.state().selectedRow().base());
+            assertEquals("远景", c.state().selectedRow().description());
+            assertEquals(Status.FAILED, c.onDialogueChanged(c.state().selectedLocal(), "禁写").status());
+        }
+    }
+
+    @Test
+    void delayedOrderCannotReplaceInputSelectionOrNewFilter() {
+        Ref script = flows.seedScript("脚本", "正文", "", "", List.of());
+        Ref other = flows.seedScript("另一本", "", "", "", List.of());
+        Ref a = seedShot("甲", "一", "", "", List.of(scriptLink(script)));
+        Ref b = seedShot("乙", "二", "", "", List.of(scriptLink(other)));
+        flows.setShotOrder(List.of(a, b));
+        try (var c = open(a)) {
+            DraftId first = c.state().selectedLocal();
+            var held = flows.holdOrder();
+            var read = c.refreshOrder();
+            c.onDialogueChanged(first, "等待中输入");
+            held.complete(EditorResults.ok(flows.shotOrder()));
+            assertNotEquals(Status.OK, join(read).status());
+            assertEquals("等待中输入", c.state().selectedRow().dialogue());
+            assertTrue(c.dirty());
+        }
+        try (var c = open(a)) {
+            var held = flows.holdOrder();
+            var read = c.refreshOrder();
+            c.selectRow(c.state().rows().getLast().local());
+            held.complete(EditorResults.ok(flows.shotOrder()));
+            assertNotEquals(Status.OK, join(read).status());
+            assertEquals(b, c.state().selectedRow().base());
+            assertEquals(Status.OK, join(c.setFilterScript(script)).status());
+            var prior = flows.holdOrder();
+            var retry = c.retryFilter();
+            assertEquals(Status.OK, join(c.setFilterScript(other)).status());
+            prior.complete(EditorResults.ok(flows.shotOrder()));
+            assertNotEquals(Status.OK, join(retry).status());
+            assertEquals(other, c.state().filterMatch().filterScript());
+            assertEquals(List.of(b.asset()), c.state().filterMatch().matches());
+            assertFalse(c.state().filterLoading());
+        }
+    }
+
+    @Test
+    void detailFailureBlocksInputAndRetryRestoresOnlyCurrentSelection() {
+        Ref a = seedShot("甲", "一", "", "", List.of());
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var c = open(a)) {
+            DraftId first = c.state().selectedLocal(), second = c.state().rows().getLast().local();
+            var delayed = flows.holdDetail();
+            c.selectRow(second);
+            c.selectRow(first);
+            delayed.complete(join(flows.detail(new Query(session, UUID.randomUUID()), b)));
+            assertEquals(first, c.state().selectedLocal());
+            assertFalse(c.state().row(second).detailLoaded());
+            var failed = flows.holdDetail();
+            c.selectRow(second);
+            failed.complete(EditorResults.failed(Code.PERSISTENCE_ERROR, "读取失败"));
+            assertFalse(c.state().row(second).detailLoaded());
+            assertEquals(Status.FAILED, c.onDialogueChanged(second, "不可写").status());
+            assertFalse(c.dirty());
+            assertEquals(Status.OK, join(c.loadShotDetail(second)).status());
+            assertEquals("二", c.state().selectedRow().description());
+            assertEquals(Status.OK, c.onDialogueChanged(second, "重试成功").status());
+        }
+    }
+
+    @Test
+    void retryFilterAndReturnToFullOrderPreserveExternalPositionsAndDirtyBody() {
+        Ref script = flows.seedScript("脚本", "正文", "", "", List.of());
+        Ref a = seedShot("甲", "一", "", "", List.of(scriptLink(script)));
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        Ref c = seedShot("丙", "三", "", "", List.of());
+        Ref d = seedShot("丁", "四", "", "", List.of());
+        flows.setShotOrder(List.of(a, b, c));
+        try (var editor = open(a)) {
+            DraftId local = editor.state().selectedLocal();
+            editor.onDialogueChanged(local, "保留");
+            assertEquals(Status.OK, join(editor.setFilterScript(script)).status());
+            flows.setShotOrder(List.of(c, a, d, b));
+            assertEquals(Status.OK, join(editor.retryFilter()).status());
+            assertEquals(flows.shotOrder().members(), editor.state().rows().stream().map(ShotRow::assetId).toList());
+            flows.setShotOrder(List.of(c, a, d));
+            Order current = flows.shotOrder();
+            assertEquals(Status.OK, join(editor.returnToFullOrder()).status());
+            assertEquals(local, editor.state().selectedLocal());
+            assertEquals("保留", editor.state().selectedRow().dialogue());
+            assertTrue(flows.writes.isEmpty());
+            assertEquals(Status.OK, join(editor.save()).status());
+            ShotOrder submitted = flows.shotOrders.getLast();
+            assertNull(submitted.filterScript());
+            assertEquals(current.revision(), submitted.revision());
+            assertEquals(current.members(), submitted.members().stream().map(m -> m.base().asset()).toList());
+            flows.setShotOrder(List.of(d, c));
+            assertEquals(Status.OK, join(editor.refreshOrder()).status());
+            assertEquals(d, editor.state().selectedRow().base());
+            assertTrue(editor.state().selectedRow().detailLoaded());
+        }
+    }
+
+    @Test
+    void referenceValidationKeepsConcurrentTypingButCannotFollowSelection() {
+        Ref character = flows.seedText(Kind.CHARACTER, "角色", "描述");
+        Ref scene = flows.seedText(Kind.SCENE, "场景", "描述");
+        Ref a = seedShot("甲", "一", "", "", List.of());
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var editor = open(a)) {
+            DraftId first = editor.state().selectedLocal();
+            var pending = flows.holdDetail();
+            var add = editor.addReference(first, character, Use.CHARACTER);
+            editor.onDialogueChanged(first, "正在输入");
+            pending.complete(join(flows.detail(new Query(session, UUID.randomUUID()), character)));
+            assertEquals(Status.OK, join(add).status());
+            assertEquals("正在输入", editor.state().selectedRow().dialogue());
+            assertEquals(character, editor.state().selectedRow().references().getFirst().ref());
+            var late = flows.holdDetail();
+            var stale = editor.addReference(first, scene, Use.SCENE);
+            editor.selectRow(editor.state().rows().getLast().local());
+            late.complete(join(flows.detail(new Query(session, UUID.randomUUID()), scene)));
+            assertNotEquals(Status.OK, join(stale).status());
+            assertEquals(1, editor.state().row(first).references().size());
+            assertTrue(editor.state().selectedRow().references().isEmpty());
+        }
+    }
+
+    @Test
+    void unknownBodySaveStillUsesOriginalKeyAfterOrderPromotion() {
+        Ref a = seedShot("甲", "一", "", "", List.of());
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var c = open(a)) {
+            var first = c.state().selectedLocal();
+            c.onDialogueChanged(first, "已提交");
+            flows.loseNextSaveReply();
+            assertEquals(Status.UNKNOWN, join(c.save()).status());
+            assertEquals(Status.OK, c.moveDown(first).status());
+            assertEquals(Status.UNKNOWN, join(c.save()).status());
+            assertEquals(1, flows.writes.size());
+            assertEquals(Status.OK, join(c.verifyUnknown()).status());
+            assertFalse(c.hasPendingUnknown());
+            assertEquals(flows.current(a.asset()), c.state().row(first).base());
+            assertEquals(List.of(a.asset(), b.asset()), c.baseOrder().members());
+            assertEquals(List.of(b.asset(), a.asset()), c.state().rows().stream().map(ShotRow::assetId).toList());
+            assertTrue(c.dirty());
+            assertEquals(Status.OK, join(c.save()).status());
+            assertEquals(2, flows.writes.size());
+            assertEquals(List.of(b.asset(), a.asset()), flows.shotOrder().members());
+        }
+    }
+
+    @Test
+    void lateOrderCannotReplaceSavedVersionOrCrossSession() {
+        Ref a = seedShot("甲", "一", "", "", List.of());
+        flows.setShotOrder(List.of(a));
+        try (var c = open(a)) {
+            var held = flows.holdOrder();
+            var read = c.refreshOrder();
+            c.onDialogueChanged(c.state().selectedLocal(), "已保存");
+            assertEquals(Status.OK, join(c.save()).status());
+            held.complete(EditorResults.ok(flows.shotOrder()));
+            assertNotEquals(Status.OK, join(read).status());
+            assertEquals(flows.current(a.asset()), c.state().selectedRow().base());
+            assertEquals("已保存", c.state().selectedRow().dialogue());
+        }
+        var closed = open(flows.current(a.asset()));
+        var held = flows.holdOrder();
+        var read = closed.refreshOrder();
+        var before = closed.state().selectedRow();
+        closed.close();
+        held.complete(EditorResults.ok(flows.shotOrder()));
+        assertNotEquals(Status.OK, join(read).status());
+        assertSame(before, closed.state().selectedRow());
+    }
+
+    @Test
+    void competingMovesRequireExplicitCancellationBeforeReread() {
+        Ref a = seedShot("甲", "一", "", "", List.of());
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        Ref c = seedShot("丙", "三", "", "", List.of());
+        flows.setShotOrder(List.of(a, b, c));
+        try (var editor = open(a)) {
+            long old = editor.state().orderRevision();
+            editor.moveDown(editor.state().selectedLocal());
+            flows.setShotOrder(List.of(c, a, b));
+            assertEquals(Code.STRUCTURE_CONFLICT, join(editor.reloadOrderAfterConflict()).problem().code());
+            assertEquals(old, editor.state().orderRevision());
+            assertFalse(editor.canSave());
+            assertNotEquals(Status.OK, join(editor.save()).status());
+            assertTrue(flows.writes.isEmpty());
+            assertEquals(Status.OK, editor.cancelReorder().status());
+            assertEquals(Status.OK, join(editor.reloadOrderAfterConflict()).status());
+            assertEquals(flows.shotOrder(), editor.baseOrder());
+            assertEquals(flows.shotOrder().members(), editor.state().rows().stream().map(ShotRow::assetId).toList());
+        }
+    }
+
+    @Test
+    void stagedOrderAdvancesOnFirstExistingEditAndMixedNoOpCloses() {
+        Ref a = seedShot("甲", "一", "", "原文", List.of());
+        Ref b = seedShot("乙", "二", "", "", List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var c = open(a)) {
+            DraftId first = c.state().selectedLocal(), second = c.state().rows().getLast().local();
+            c.moveDown(first);
+            ui.fireAll();
+            Draft old = drafts.stored(c.orderDraftId());
+            c.onDialogueChanged(first, "新");
+            ui.fireAll();
+            Draft next = drafts.stored(c.orderDraftId());
+            assertTrue(next.head().sequence() > old.head().sequence());
+            assertNull(((ShotOrder) old.edit()).members().getLast().edit());
+            assertEquals(drafts.stored(first).edit(), ((ShotOrder) next.edit()).members().getLast().edit());
+            c.onDialogueChanged(first, "原文");
+            c.selectRow(second);
+            c.onDialogueChanged(second, "真实修改");
+            ui.fireAll();
+            var saved = join(c.save());
+            assertEquals(Status.OK, saved.status());
+            assertEquals(drafts.stored(c.orderDraftId()).edit(), flows.shotOrders.getLast());
+            assertEquals(1, saved.value().versions().size());
+            assertEquals(a, c.state().row(first).base());
+            assertFalse(c.dirty());
+        }
+    }
+
+    @Test
     void orderAndContentDraftsRestoreAndDiscardWithoutFormalVersions() {
         Ref s1 = seedShot("进站", "闸机", "", "一", List.of());
         Ref s2 = seedShot("检票", "检票口", "", "二", List.of());

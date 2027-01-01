@@ -3,31 +3,33 @@ package org.panelweft.editor.ui;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BiFunction;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.TextInputControl;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import org.panelweft.api.Code;
+import org.panelweft.api.DraftId;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Problem;
-import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
 import org.panelweft.api.Status;
+import org.panelweft.api.Unit;
 import org.panelweft.api.Use;
 import org.panelweft.editor.model.LinkSlot;
 import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.SaveStatus;
 import org.panelweft.editor.model.ShotEditState;
-import org.panelweft.editor.model.ShotFilterMatch;
 import org.panelweft.editor.model.ShotRow;
-import org.panelweft.editor.service.ShotEditorController;
-import org.panelweft.editor.service.ReferencePickerController;
 import org.panelweft.editor.runtime.PreviewLoader;
+import org.panelweft.editor.service.ReferencePickerController;
+import org.panelweft.editor.service.ShotEditorController;
 import org.panelweft.ui.Icon;
 import org.panelweft.ui.Ui;
 import org.panelweft.ui.Workbench;
@@ -62,6 +64,8 @@ public final class ShotEditorPane extends VBox {
     private final Button save;
     private final Button confirmDuplicate;
     private final Button reloadAfterConflict;
+    private final Button retryDetail;
+    private ShotRow pickerRow;
     private final Button cancelCheck;
     private final Button verify;
     private final Button retryAck;
@@ -73,7 +77,6 @@ public final class ShotEditorPane extends VBox {
     private final VBox pickerHost = new VBox(6);
     private ReferencePickerController picker;
     private ReferencePickerPane pickerPane;
-    private Use pickerUse;
     private boolean refreshing;
 
     public ShotEditorPane(ShotEditorController controller, Workbench workbench, PreviewLoader previews) {
@@ -85,6 +88,7 @@ public final class ShotEditorPane extends VBox {
                 () -> run(controller.setScriptRef(selectedLocal(), null)));
         save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
         confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK, () -> run(controller.confirmDuplicate()));
+        retryDetail = Ui.button("重试详情", Icon.REFRESH, () -> run(controller.loadShotDetail(selectedLocal())));
         reloadAfterConflict = Ui.button("重读并查看", Icon.REFRESH, () -> {
             controller.reloadOrderAfterConflict().whenComplete((result, error) -> controller.onUi(() -> {
                 if (result != null && result.status() != Status.OK) notify(result.problem());
@@ -116,18 +120,10 @@ public final class ShotEditorPane extends VBox {
         filterProblem.setWrapText(true);
         filterProblem.managedProperty().bind(filterProblem.visibleProperty());
         save.getStyleClass().add("primary");
-        nameField.textProperty().addListener((p, o, n) -> {
-            if (!refreshing && selectedLocal() != null) controller.onNameChanged(selectedLocal(), n);
-        });
-        descriptionArea.textProperty().addListener((p, o, n) -> {
-            if (!refreshing && selectedLocal() != null) controller.onDescriptionChanged(selectedLocal(), n);
-        });
-        actionArea.textProperty().addListener((p, o, n) -> {
-            if (!refreshing && selectedLocal() != null) controller.onActionChanged(selectedLocal(), n);
-        });
-        dialogueArea.textProperty().addListener((p, o, n) -> {
-            if (!refreshing && selectedLocal() != null) controller.onDialogueChanged(selectedLocal(), n);
-        });
+        bind(nameField, controller::onNameChanged);
+        bind(descriptionArea, controller::onDescriptionChanged);
+        bind(actionArea, controller::onActionChanged);
+        bind(dialogueArea, controller::onDialogueChanged);
         rows.setPrefHeight(230);
         rows.setPlaceholder(Ui.label("尚无分镜，点击「添加到末尾」新增", "muted"));
         rows.setCellFactory(ignored -> new ListCell<>() {
@@ -176,14 +172,25 @@ public final class ShotEditorPane extends VBox {
         HBox.setHgrow(right, Priority.ALWAYS);
         var body = new HBox(12, left, right);
         HBox.setHgrow(left, Priority.SOMETIMES);
-        var actions = Ui.toolbar(save, confirmDuplicate, reloadAfterConflict, cancelCheck, verify, retryAck);
+        var actions = Ui.toolbar(save, confirmDuplicate, retryDetail, reloadAfterConflict, cancelCheck, verify, retryAck);
         getChildren().addAll(title, status, filterBar, filterProblem, body, actions, conflict, message);
         refresh();
     }
 
     public ShotEditorController controller() { return controller; }
 
-    private org.panelweft.api.DraftId selectedLocal() {
+    private void bind(TextInputControl field, BiFunction<DraftId, String, Result<Unit>> edit) {
+        field.textProperty().addListener((property, previous, value) -> {
+            if (refreshing) return;
+            Result<Unit> result = edit.apply(selectedLocal(), value);
+            if (result.status() != Status.OK) {
+                refresh();
+                notify(result.problem());
+            }
+        });
+    }
+
+    private DraftId selectedLocal() {
         return controller.state().selectedLocal();
     }
 
@@ -256,15 +263,14 @@ public final class ShotEditorPane extends VBox {
     private void openScriptPicker() {
         if (previews == null || selectedLocal() == null) return;
         closePicker();
+        pickerRow = controller.state().selectedRow();
         picker = new ReferencePickerController(controller.session(), controller.queries(), controller.structures(),
                 previews, controller.scheduler(), () -> !controller.closed(), this::refresh);
+        var owner = picker;
         picker.start(Set.of(Kind.SCRIPT), Use.SCRIPT);
         pickerPane = new ReferencePickerPane(picker, workbench, ref -> {
-            closePicker();
-            controller.setScriptRef(selectedLocal(), ref).thenAccept(result -> controller.onUi(() -> {
-                if (result.status() != Status.OK) notify(result.problem());
-                refresh();
-            }));
+            if (picker != owner || !pickerRow.sameBasis(controller.state().selectedRow())) return;
+            completeChoice(owner, controller.setScriptRef(pickerRow.local(), ref));
         }, this::closePicker);
         pickerHost.getChildren().setAll(pickerPane);
         refresh();
@@ -273,23 +279,32 @@ public final class ShotEditorPane extends VBox {
     private void openReferencePicker(Use use, Kind... kinds) {
         if (previews == null || selectedLocal() == null) return;
         closePicker();
-        pickerUse = use;
+        pickerRow = controller.state().selectedRow();
         picker = new ReferencePickerController(controller.session(), controller.queries(), controller.structures(),
                 previews, controller.scheduler(), () -> !controller.closed(), this::refresh);
+        var owner = picker;
         picker.start(Set.of(kinds), use);
         pickerPane = new ReferencePickerPane(picker, workbench, ref -> {
+            if (picker != owner || !pickerRow.sameBasis(controller.state().selectedRow())) return;
             String display = picker.selectedSummary() == null ? "" : picker.selectedSummary().name();
             long number = picker.selectedVersion() == null ? 0 : picker.selectedVersion().versionNumber();
-            Use chosen = pickerUse;
-            closePicker();
-            controller.addReference(selectedLocal(), ref, chosen, null, display, number).thenAccept(result ->
-                    controller.onUi(() -> {
-                        if (result.status() != Status.OK) notify(result.problem());
-                        refresh();
-                    }));
+            completeChoice(owner, controller.addReference(pickerRow.local(), ref, use, null, display, number));
         }, this::closePicker);
         pickerHost.getChildren().setAll(pickerPane);
         refresh();
+    }
+
+    private void completeChoice(ReferencePickerController owner, CompletionStage<? extends Result<?>> stage) {
+        // The picker stays busy until validation finishes. A late completion cannot
+        // close the next picker, even when both targeted the same shot.
+        pickerPane.setDisable(true);
+        stage.whenComplete((result, error) -> controller.onUi(() -> {
+            if (picker != owner) return;
+            closePicker();
+            if (error != null || result == null) workbench.notifyUser("未能核对引用，请重试", Optional.empty());
+            else if (result.status() != Status.OK) notify(result.problem());
+            refresh();
+        }));
     }
 
     private void closePicker() {
@@ -297,6 +312,7 @@ public final class ShotEditorPane extends VBox {
             picker.close();
             picker = null;
         }
+        pickerRow = null;
         pickerPane = null;
         pickerHost.getChildren().clear();
     }
@@ -325,11 +341,16 @@ public final class ShotEditorPane extends VBox {
             ShotEditState state = controller.state();
             title.setText("分镜 · 顺序修订 r" + state.orderRevision()
                     + (controller.dirty() ? " · 未保存" : " · 已保存"));
-            boolean editable = !state.readOnly() && state.loaded() && !state.filterActive();
-            rows.getItems().setAll(state.visibleRows());
+            boolean editable = controller.editable() && !state.filterActive();
+            var visible = state.visibleRows();
+            rows.getItems().setAll(visible);
+            rows.setDisable(state.readOnly());
             ShotRow selected = state.selectedRow();
-            if (selected != null && state.visibleRows().contains(selected)) {
+            if (selected != null && visible.contains(selected)) {
                 rows.getSelectionModel().select(selected);
+            } else {
+                rows.getSelectionModel().clearSelection();
+                selected = null;
             }
             if (selected == null) {
                 if (!nameField.getText().isEmpty()) nameField.setText("");
@@ -347,19 +368,26 @@ public final class ShotEditorPane extends VBox {
                 scriptLabel.setText(selected.scriptRef() == null ? "未关联脚本"
                         : "脚本 @ " + EditorText.shortId(selected.scriptRef().version().value()));
             }
-            nameField.setEditable(editable && selected != null);
-            descriptionArea.setEditable(editable && selected != null);
-            actionArea.setEditable(editable && selected != null);
-            dialogueArea.setEditable(editable && selected != null);
-            clearScript.setDisable(!editable || selected == null || selected.scriptRef() == null);
-            toggleRemoval.setDisable(!editable || selected == null);
-            moveUp.setDisable(!editable || selected == null || state.indexOf(selected.local()) <= 0);
-            moveDown.setDisable(!editable || selected == null
+            boolean ready = selected != null && selected.detailLoaded();
+            boolean editableNow = editable && ready;
+            for (TextInputControl field : new TextInputControl[]{nameField, descriptionArea, actionArea, dialogueArea}) {
+                field.setEditable(editableNow);
+                field.setDisable(!ready);
+            }
+            references.setDisable(!ready);
+            clearScript.setDisable(!editableNow || selected.scriptRef() == null);
+            toggleRemoval.setDisable(!editableNow);
+            retryDetail.setVisible(selected != null && !ready);
+            retryDetail.setManaged(retryDetail.isVisible());
+            retryDetail.setDisable(controller.saving() || controller.hasPendingUnknown());
+            if (picker != null && (!editableNow || !pickerRow.sameBasis(selected))) closePicker();
+            moveUp.setDisable(!editable || state.stale() || selected == null || state.indexOf(selected.local()) <= 0);
+            moveDown.setDisable(!editable || state.stale() || selected == null
                     || state.indexOf(selected.local()) >= state.rows().size() - 1);
             cancelReorder.setDisable(!editable || !controller.reorderPending());
-            addShot.setDisable(!editable);
-            filterSelected.setDisable(state.selectedRow() == null || state.selectedRow().scriptRef() == null
-                    || state.filterLoading());
+            addShot.setDisable(!editable || state.stale());
+            filterSelected.setDisable(!ready || selected.scriptRef() == null || state.readOnly()
+                    || state.filterLoading() || controller.saving() || controller.hasPendingUnknown());
             retryFilter.setVisible(state.filterActive() && state.filterProblem() != null);
             retryFilter.setManaged(retryFilter.isVisible());
             retryFilter.setDisable(state.filterLoading() || !state.filterActive());
@@ -395,8 +423,9 @@ public final class ShotEditorPane extends VBox {
             confirmDuplicate.setManaged(confirmDuplicate.isVisible());
             boolean structureConflict = check != null && (check.problem().code() == Code.STRUCTURE_CONFLICT
                     || check.problem().code() == Code.VERSION_CONFLICT);
-            reloadAfterConflict.setVisible(structureConflict);
-            reloadAfterConflict.setManaged(structureConflict);
+            reloadAfterConflict.setVisible(!state.filterActive() && (structureConflict || state.stale()));
+            reloadAfterConflict.setDisable(controller.saving() || controller.hasPendingUnknown());
+            reloadAfterConflict.setManaged(reloadAfterConflict.isVisible());
             cancelCheck.setVisible(check != null);
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());
@@ -405,7 +434,6 @@ public final class ShotEditorPane extends VBox {
             retryAck.setManaged(retryAck.isVisible());
             retryAck.setDisable(controller.saves().acknowledging());
             message.setText(messageText(state));
-            boolean editableNow = !state.readOnly() && state.loaded() && !state.filterActive() && selected != null;
             pickScript.setDisable(!editableNow);
             addCharacterRef.setDisable(!editableNow);
             addSceneRef.setDisable(!editableNow);
@@ -435,7 +463,12 @@ public final class ShotEditorPane extends VBox {
     }
 
     private String messageText(ShotEditState state) {
+        if (controller.detailProblem() != null) {
+            return "分镜详情读取失败，请点击「重试详情」。" + EditorText.describe(controller.detailProblem());
+        }
+        if (state.selectedRow() != null && !state.selectedRow().detailLoaded()) return "分镜详情尚未就绪，可重试读取。";
         if (controller.saves().hasPendingAck()) return "结果已应用，确认交付失败，请重试确认。";
+        if (controller.hasSeparateDraft()) return "已按整单草稿恢复。另有不同的独立分镜草稿，可在项目概览中单独核对。";
         if (state.filterActive()) return "筛选仅显示引用所选脚本确切版本的分镜，不写入任何顺序或草稿。";
         if (state.selectedRow() != null && state.selectedRow().blank()) return "所选分镜正文待补充（仍可保存）。";
         if (state.pendingProblem() != null && state.saveStatus() == SaveStatus.FAILED) {
@@ -445,6 +478,7 @@ public final class ShotEditorPane extends VBox {
     }
 
     private String conflictText(PendingCheck check, ShotEditState state) {
+        if (controller.orderProblem() != null) return controller.orderProblem().message();
         if (check == null) return "";
         if (check.problem().code() == Code.DUPLICATE_NAME) {
             return "已存在同名分镜 " + check.problem().matches().size() + " 项。确认后继续保存；取消可继续修改。";

@@ -221,6 +221,62 @@ class D7FaultAcceptanceTest {
         controller.close();
     }
 
+    @Test
+    void newShotWithoutBindingKeepsOriginalOperationAndLeaveProtection() {
+        var gate = new GatedStructures(flows);
+        try (var editor = ShotEditorController.newOrderDraft(session, new DraftId(UUID.randomUUID()),
+                flows, gate, flows, drafts, projects, ui, () -> true, null)) {
+            editor.loading().toCompletableFuture().join();
+            var local = editor.state().selectedLocal();
+            gate.holdNextShots();
+            var saving = editor.save().toCompletableFuture();
+            Write sent = gate.heldWrites().getFirst();
+            var key = new OpKey(session.project(), Action.SAVE_SHOTS, sent.id());
+            gate.answers.getFirst().complete(new Result<>(Status.OK, new Receipt(key, Instant.now(),
+                    List.of(), 2L, List.of(), 0, true, UUID.randomUUID()), null));
+            assertEquals(Status.UNKNOWN, saving.join().status());
+            assertTrue(editor.state().row(local).isNew());
+            assertTrue(editor.dirty());
+            assertTrue(editor.leaveBlocked());
+            assertEquals(key, editor.saves().pendingUnknown(editor.draftId()).key());
+            assertEquals(Status.UNKNOWN, editor.save().toCompletableFuture().join().status());
+            assertTrue(flows.writes.isEmpty());
+        }
+    }
+
+    @Test
+    void receiptReadIsIndependentOfSelectionAndContinuedTyping() {
+        Ref a = flows.seed(Kind.SHOT, "甲", new TextContent("一", "", ""), List.of());
+        Ref b = flows.seed(Kind.SHOT, "乙", new TextContent("二", "", ""), List.of());
+        flows.setShotOrder(List.of(a, b));
+        try (var editor = ShotEditorController.open(session, a, flows, flows, flows, drafts,
+                projects, ui, () -> true, null)) {
+            editor.loading().toCompletableFuture().join();
+            var first = editor.state().selectedLocal();
+            var second = editor.state().rows().getLast().local();
+            editor.onDialogueChanged(first, "冻结");
+            var pending = flows.holdDetail();
+            var saving = editor.save().toCompletableFuture();
+            assertFalse(saving.isDone());
+            var saved = flows.current(a.asset());
+            assertNotEquals(a, saved);
+            editor.onDialogueChanged(first, "回读期间");
+            editor.selectRow(second);
+            editor.onDialogueChanged(second, "新增输入");
+            pending.complete(flows.detail(new Query(session, UUID.randomUUID()), saved).toCompletableFuture().join());
+            assertEquals(Status.OK, saving.join().status());
+            assertEquals(second, editor.state().selectedLocal());
+            assertEquals("回读期间", editor.state().row(first).dialogue());
+            assertEquals(saved, editor.state().row(first).base());
+            assertEquals("新增输入", editor.state().selectedRow().dialogue());
+            assertTrue(editor.state().rows().stream().allMatch(r -> r.dirty()));
+            assertEquals(Status.OK, editor.save().toCompletableFuture().join().status());
+            assertFalse(editor.dirty());
+            assertEquals("回读期间", ((TextContent) flows.contentOf(flows.current(a.asset()))).dialogue());
+            assertEquals("新增输入", ((TextContent) flows.contentOf(flows.current(b.asset()))).dialogue());
+        }
+    }
+
     /** Structure double that holds the saveShots response without touching the delegate until release. */
     private static final class GatedStructures implements StructureService {
         private final ScriptSaveFlowDouble delegate;
