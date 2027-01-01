@@ -9,6 +9,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.panelweft.api.*;
 import org.panelweft.api.Feedback;
 import org.panelweft.core.Results;
+import org.panelweft.editor.runtime.UiScheduler;
+import org.panelweft.editor.service.PlanStepHandoff;
+import org.panelweft.editor.service.SettingsEditorController;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.candidate.CandidateAdoption;
@@ -58,6 +61,7 @@ class GenerationPlanIntegrationTest {
         plans = new PlanWorkflow(session, updates, runtime.queries(), runtime.commands(), runtime, repository, tx);
         local = ok(runtime.localGeneration().orElseThrow().execute(session,
                 service -> CompletableFuture.completedFuture(new Result<>(Status.OK, service, null))));
+        plans.useReadyCheck(runtime.plans()::generationReady);
         local.planGuard(plans::beforeSend);
         adoption = new CandidateAdoption(session, repository, tx, runtime.queries(), runtime.commands(),
                 runtime.resources(), runtime.candidates(), runtime);
@@ -202,6 +206,7 @@ class GenerationPlanIntegrationTest {
             return request.fact().fact() == cut ? CompletableFuture.completedFuture(Results.fail(Code.PENDING)) : null;
         });
         plans = new PlanWorkflow(session, updates, runtime.queries(), commands, projects, repository, tx);
+        plans.useReadyCheck(runtime.plans()::generationReady);
         local.planGuard(plans::beforeSend);
     }
 
@@ -567,6 +572,283 @@ class GenerationPlanIntegrationTest {
         assertNotEquals(originalPlan.id(), newSelection.create());
         assertEquals(READY, newSelection.read().ordered().getFirst().state());
         assertEquals(1, count("gen_task"));
+    }
+
+    private UUID createPlan(StepSpec... steps) {
+        var preview = ok(runtime.plans().preview(query(), List.of(steps)));
+        var saved = ok(runtime.plans().create(new Write(session, id(), null, null, null), preview));
+        ok(runtime.acknowledge(Optional.of(session), saved.key(), Status.OK));
+        return saved.objects().getFirst();
+    }
+
+    private Location route(UUID plan, StepSpec step, Ref source) {
+        return new Location(View.GENERATE, session, source.asset(), source, null, null,
+                null, null, null, null, plan, step.id());
+    }
+
+    private GenerationDraft draft(PlanContext context) {
+        return new GenerationDraft(new TaskId(randomUUID()), context.selectedLinks(), context.originalFrame(),
+                "保留远景和两侧衣袖", new Parameters(1, null, null, null), LocalGeneration.MOCK.endpoint().id(), context);
+    }
+
+    @Test void rejectedCandidateNeedsAnExplicitNewPlanAndSingleFrameAcceptanceCompletesOnlyThatPlan() {
+        var first = generate();
+        var prior = story.read();
+        ok(adoption.reject(ok(adoption.review(first.source().candidate()))));
+        assertEquals(demo.frame(), detail(demo.frame()).info().current());
+        var redraw = new UpdateStory(runtime, null, demo).draw;
+        var replacement = createPlan(redraw);
+        var target = route(replacement, redraw, story.shot);
+        var preview = ok(plans.preview(local, target, draft(ok(plans.read(target)))));
+        assertEquals(1, count("gen_call"));
+        var next = ok(plans.generate(local, preview, id()));
+        assertNotEquals(first.source().task(), next.source().task());
+        assertEquals(0, count("generation_archive"));
+        var review = ok(adoption.review(next.source().candidate()));
+        var result = await(adoption.adopt(review, "甲 · 远眺", "另行确认重绘"));
+        assertEquals(Status.OK, result.outcome().status());
+        assertTrue(await(adoption.acknowledge(result)));
+        reopen();
+        var done = ok(runtime.plans().get(query(), replacement)).ordered().getFirst();
+        assertEquals(DONE, done.state());
+        assertEquals(demo.frame().asset(), done.result().asset());
+        assertEquals(2, detail(done.result()).info().versionNumber());
+        assertEquals(next.source(), detail(done.result()).generation());
+        assertEquals(1, count("gen_candidate WHERE state='REJECTED'"));
+        assertEquals(1, count("gen_candidate WHERE state='ADOPTED'"));
+        assertEquals(2, count("gen_call"));
+        assertEquals(1, count("generation_archive"));
+        assertEquals(prior.revision(), story.read().revision());
+        assertEquals(first.source().task(), story.read().ordered().getFirst().task());
+        assertTrue(story.read().ordered().stream().noneMatch(s -> s.state() == DONE));
+    }
+
+    @Test void adoptionCommittedBeforeAckKeepsItsReceiptAndUnlocksTheSameFrameAcrossRestart() {
+        var view = generate();
+        var candidate = view.source().candidate();
+        var saved = await(adoption.adopt(ok(adoption.review(candidate)), "甲 · 远眺", "采用候选"));
+        assertEquals(Status.OK, saved.outcome().status());
+        var frame = saved.outcome().value().versions().getFirst().saved();
+        states(DONE, READY);
+        reopen();
+        var delivery = ok(adoption.review(candidate));
+        assertEquals(saved.key(), delivery.pending());
+        assertEquals(frame, delivery.adopted());
+        assertEquals(story.plan, delivery.plan());
+        assertEquals(story.draw.id(), delivery.step());
+        assertEquals(Status.FAILED, await(plans.ready(view.source().task())).status());
+        var repeated = await(adoption.reconcile(delivery));
+        assertEquals(saved.outcome(), repeated.outcome());
+        assertEquals(repeated.outcome(), await(adoption.reconcile(delivery)).outcome());
+        assertTrue(await(adoption.acknowledge(repeated)));
+        assertNull(ok(adoption.review(candidate)).pending());
+        assertEquals(List.of(new SlotChange(Position.TOP, demo.frame(), frame)), ok(plans.read(page())).changes());
+        assertEquals(1, count("operation WHERE action='ADOPT'"));
+        assertEquals(2, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(1, count("generation_archive"));
+        assertEquals(1, count("gen_call"));
+        assertEquals(2, detail(frame).info().currentVersionNumber());
+    }
+
+    @Test void separatePlanPreviewsOfOneStepShareOneConfirmationScope() {
+        var older = preview();
+        var latest = preview();
+        assertNotEquals(older.taskId(), latest.taskId());
+        var first = plans.generate(local, older, id());
+        var second = plans.generate(local, latest, id());
+        assertEquals(Status.FAILED, await(first).status());
+        assertEquals(latest.taskId(), ok(second).source().task());
+        assertChain(latest.taskId(), 2, 1);
+        reopen();
+        var read = ok(plans.read(draw()));
+        assertEquals(latest.taskId(), read.task());
+        assertFalse(read.canGenerate());
+        assertEquals(Status.FAILED, await(plans.preview(local, draw(), draft(read))).status());
+        assertChain(latest.taskId(), 2, 1);
+    }
+
+    @Test void concurrentConfirmationsAndRepeatedAdoptionCannotCreateExtraCallsOrVersions() {
+        var frozen = preview();
+        var first = plans.generate(local, frozen, id());
+        var repeated = plans.generate(local, frozen, id());
+        var replies = List.of(await(first), await(repeated));
+        assertEquals(1, replies.stream().filter(r -> r.status() == Status.OK).count());
+        var candidate = replies.stream().filter(r -> r.status() == Status.OK).findFirst().orElseThrow().value();
+        assertChain(frozen.taskId(), 2, 1);
+        assertEquals(Status.FAILED, await(plans.generate(local, frozen, id())).status());
+        var review = ok(adoption.review(candidate.source().candidate()));
+        var save = adoption.adopt(review, "甲 · 远眺", "");
+        var again = adoption.adopt(review, "甲 · 远眺", "");
+        var deliveries = List.of(await(save), await(again));
+        assertEquals(1, deliveries.stream().filter(d -> d.outcome().status() == Status.OK).count());
+        var saved = deliveries.stream().filter(d -> d.outcome().status() == Status.OK).findFirst().orElseThrow();
+        assertTrue(await(adoption.acknowledge(saved)));
+        assertTrue(await(adoption.acknowledge(saved)));
+        assertEquals(1, count("operation WHERE action='ADOPT'"));
+        assertEquals(1, count("operation WHERE action='RETAIN'"));
+        assertEquals(2, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(1, count("gen_call"));
+        assertEquals(1, count("generation_archive"));
+        assertEquals(2, detail(demo.frame()).info().currentVersionNumber());
+        states(DONE, READY);
+    }
+
+    @Test void unrelatedStepProgressRequiresFreshPlanAndPreviewBeforeDispatch() {
+        var first = new UpdateStory(runtime, null, demo).draw;
+        var inputs = detail(story.keep).effective();
+        var other = new StepSpec(randomUUID(), story.keep, Work.GENERATE, List.of(),
+                List.of(new Requirement(inputs.getFirst().input(), null), new Requirement(story.role, null)));
+        var plan = createPlan(first, other);
+        var one = route(plan, first, story.shot);
+        var two = route(plan, other, inputs.getFirst().input());
+        var original = draft(ok(plans.read(one)));
+        var pending = ok(plans.preview(local, one, original));
+        var parallel = ok(plans.preview(local, two, draft(ok(plans.read(two)))));
+        ok(plans.generate(local, parallel, id()));
+        assertEquals(Status.FAILED, await(plans.generate(local, pending, id())).status());
+        assertEquals(Status.FAILED, await(plans.preview(local, one, original)).status());
+        assertEquals(1, count("gen_task"));
+        assertEquals(1, count("gen_call"));
+        var fresh = ok(plans.preview(local, one, draft(ok(plans.read(one)))));
+        assertEquals(original.userPrompt(), fresh.userPrompt());
+        assertTrue(fresh.plan().plan().revision() > pending.plan().plan().revision());
+        ok(plans.generate(local, fresh, id()));
+        assertEquals(2, count("gen_task"));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @Test void changedInputsBetweenCandidateReviewAndAdoptionDoNotAllocateASecondReadyKey() {
+        var candidate = generate();
+        var task = candidate.source().task();
+        var id = candidate.source().candidate();
+        var review = ok(adoption.review(id));
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.inspectCandidate(task, id)).step().state());
+        var other = new CandidateId(randomUUID());
+        assertEquals(Status.FAILED, await(plans.inspectCandidate(task, other)).status());
+        assertEquals(Status.FAILED, await(plans.ready(task, other)).status());
+        EvidenceProbe.text(runtime, session, Kind.CHARACTER, story.role, "林遥", "新袖章");
+        states(BLOCKED, BLOCKED);
+        assertEquals(Status.FAILED, await(plans.inspectCandidate(task, id)).status());
+        assertEquals(Status.FAILED, await(plans.ready(task)).status());
+        assertEquals(2, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(1, count("gen_plan_feedback WHERE fact='READY_TO_ACCEPT'"));
+        var stale = await(adoption.adopt(review, "甲 · 远眺", ""));
+        assertNotEquals(Status.OK, stale.outcome().status());
+        assertEquals(0, count("generation_archive"));
+        assertEquals(demo.frame(), detail(demo.frame()).info().current());
+        assertEquals(1, count("gen_call"));
+    }
+
+    @Test void temporarilyInactiveInputBlocksReviewWithoutPoisoningTheOriginalReadyFeedback() {
+        var draw = new StepSpec(randomUUID(), demo.frame(), Work.GENERATE, List.of(), story.draw.inputs());
+        var location = route(createPlan(draw), draw, story.shot);
+        var preview = ok(plans.preview(local, location, draft(ok(plans.read(location)))));
+        var candidate = ok(plans.generate(local, preview, id()));
+        var task = candidate.source().task();
+        for (boolean active : List.of(false, true)) {
+            var usage = ok(runtime.dependencies().usage(query(), story.role.asset()));
+            var changed = ok(runtime.versions().setActive(new Write(session, id(), null, null, null),
+                    story.role, !active, active, usage.revision()));
+            ok(runtime.acknowledge(Optional.of(session), changed.key(), Status.OK));
+            var status = active ? Status.OK : Status.FAILED;
+            assertEquals(status, await(plans.inspectCandidate(task, candidate.source().candidate())).status());
+            assertEquals(status, await(plans.ready(task)).status());
+            assertEquals(2, count("operation WHERE action='FEEDBACK'"));
+            assertEquals(1, count("gen_plan_feedback WHERE fact='READY_TO_ACCEPT'"));
+        }
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.read(location)).step().state());
+        assertEquals(1, count("gen_call"));
+    }
+
+    @Test void manualPredecessorMustSaveBeforeItsExactResultCanBeGenerated() {
+        var prior = new StepSpec(randomUUID(), story.role, Work.MANUAL, List.of(), List.of());
+        var draw = new StepSpec(randomUUID(), demo.frame(), Work.GENERATE, List.of(),
+                List.of(new Requirement(story.shot, null), new Requirement(null, prior.id())));
+        var plan = createPlan(draw, prior);
+        var location = route(plan, draw, story.shot);
+        assertEquals(Status.FAILED, await(plans.read(location)).status());
+        var ui = UiScheduler.direct();
+        Ref result;
+        try (var handoff = new PlanStepHandoff(session, runtime.plans(), runtime.projects(), runtime.commands(),
+                ui, () -> true, null);
+             var editor = SettingsEditorController.open(session, story.role.asset(), story.role, runtime.queries(),
+                     runtime.drafts(), runtime.commands(), runtime.projects(), ui, () -> true, null)) {
+            await(editor.loading());
+            ok(handoff.load(new Location(View.EDIT, session, story.role.asset(), story.role, null, null, null,
+                    null, null, null, plan, prior.id())));
+            editor.saves().attachPlanStep(handoff);
+            assertEquals(RUNNING, ok(handoff.start()).state());
+            assertEquals(Status.FAILED, await(plans.read(location)).status());
+            editor.onDescriptionChanged("计划手改，外套左臂为银色袖章。");
+            result = ok(editor.save()).versions().getFirst().saved();
+        }
+        var context = ok(plans.read(location));
+        assertEquals(DONE, context.plan().ordered().getFirst().state());
+        assertEquals(result, context.plan().ordered().getFirst().result());
+        assertNotEquals(story.role, result);
+        assertEquals(result, context.selectedLinks().getFirst().input());
+        var preview = ok(plans.preview(local, location, draft(context)));
+        assertTrue(preview.prompt().contains("银色袖章"));
+        assertFalse(preview.prompt().contains("菱形袖章"));
+        assertEquals(0, count("gen_call"));
+        var candidate = ok(plans.generate(local, preview, id()));
+        assertEquals(result, candidate.source().inputs().getLast().input());
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.read(location)).step().state());
+    }
+
+    @Test void keepHistoricalSceneAndOneOfTwoPositionsWhileTheOtherUsesANewerRole() {
+        var role = detail(demo.frame()).effective().getLast();
+        var mirror = new Link(role.input(), role.use(), "镜中旧装", null, null, null);
+        var scene = detail(story.shot).effective().stream().filter(l -> l.use() == Use.SCENE).findFirst().orElseThrow();
+        var shot = detail(demo.frame()).effective().getFirst();
+        var script = detail(story.shot).effective().stream()
+                .filter(l -> l.use() == Use.SCRIPT).findFirst().orElseThrow().input();
+        var keeper = detail(script).effective().stream().filter(l -> l.use() == Use.CHARACTER).findFirst().orElseThrow();
+        var oldLinks = List.of(shot, scene, role, mirror, keeper);
+        var changed = ok(runtime.dependencies().correct(new Write(session, id(), null, null, null),
+                demo.frame(), detail(demo.frame()).linkRevision(), oldLinks, "登记两个服饰位置"));
+        ok(runtime.acknowledge(Optional.of(session), changed.key(), Status.OK));
+        var newerKeeper = EvidenceProbe.text(runtime, session, Kind.CHARACTER, keeper.input(), "阿岑", "白色披肩");
+        var bell = detail(script).effective().stream().filter(l -> l.use() == Use.PROP).findFirst().orElseThrow().input();
+        var newerBell = EvidenceProbe.text(runtime, session, Kind.PROP, bell, "铜铃", "新铃换了红穗");
+        var newerScene = EvidenceProbe.text(runtime, session, Kind.SCENE, scene.input(), "灯塔湾", "风雨来临");
+        var draw = new StepSpec(randomUUID(), demo.frame(), Work.GENERATE, List.of(), List.of(
+                new Requirement(shot.input(), null), new Requirement(scene.input(), null),
+                new Requirement(story.role, null), new Requirement(mirror.input(), null),
+                new Requirement(keeper.input(), null)));
+        var plan = createPlan(draw);
+        var route = route(plan, draw, story.shot);
+        var context = ok(plans.read(route));
+        var preview = ok(plans.preview(local, route, draft(context)));
+        assertEquals(List.of(story.role, mirror.input(), keeper.input(), scene.input()),
+                preview.selectedLinks().stream().map(Link::input).toList());
+        assertFalse(preview.prompt().contains("白色披肩"));
+        assertTrue(preview.prompt().contains("黑色披肩"));
+        assertFalse(preview.prompt().contains("风雨来临"));
+        assertFalse(preview.prompt().contains("新铃换了红穗"));
+        assertTrue(preview.prompt().contains("菱形袖章") && preview.prompt().contains("圆形袖章"));
+        var candidate = ok(plans.generate(local, preview, id()));
+        var review = ok(adoption.review(candidate.source().candidate()));
+        var first = await(adoption.adopt(review, "甲 · 远眺", "保留镜中旧装与清晨"));
+        assertEquals(Status.CHECK, first.outcome().status());
+        assertTrue(first.canReconfirm());
+        assertTrue(await(adoption.acknowledge(first)));
+        ok(plans.ready(candidate.source().task()));
+        var saved = await(adoption.reconfirm(first));
+        assertEquals(Status.OK, saved.outcome().status(), () -> saved.outcome().problem().message());
+        assertTrue(await(adoption.acknowledge(saved)));
+        reopen();
+        var output = ok(runtime.plans().get(query(), plan)).ordered().getFirst().result();
+        var result = detail(output);
+        assertEquals(oldLinks, detail(demo.frame()).effective());
+        assertEquals(newerScene, detail(scene.input()).info().current());
+        assertEquals(newerKeeper, detail(keeper.input()).info().current());
+        assertEquals(newerBell, detail(bell).info().current());
+        assertTrue(detail(script).effective().stream().anyMatch(link -> link.input().equals(bell)));
+        assertEquals(candidate.source(), result.generation());
+        assertEquals(List.of(shot, new Link(story.role, role.use(), role.position(), role.note(), null, null),
+                mirror, keeper, scene), result.effective());
+        assertEquals(1, count("gen_call"));
     }
 
     @Test void changedPredecessorCannotSilentlySubstituteTheNewCurrentFrameIntoThePlan() throws Exception {

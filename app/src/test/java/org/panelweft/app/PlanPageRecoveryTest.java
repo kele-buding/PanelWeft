@@ -68,6 +68,7 @@ class PlanPageRecoveryTest {
     private void wire(UpdatePlanService updates) {
         plans = new PlanWorkflow(session, updates, runtime.queries(), runtime.commands(), runtime,
                 new GenerationRepository(), tx);
+        plans.pageWrites().useResumeCheck(runtime.plans()::resumeReplacement);
     }
 
     @BeforeEach void setup(TestInfo info) {
@@ -417,6 +418,151 @@ class PlanPageRecoveryTest {
         assertEquals(1, swaps().size());
         assertEquals(after, story.read());
         verify(AWAITING_ACCEPTANCE, 1, 2);
+    }
+
+    @Test @Tag("independent") void journalProvesTwoUnrelatedTransitionsStillNeedOneOriginalFailure() throws Exception {
+        var key = failSwap(true);
+        long origin = story.read().revision();
+        story.report(independent.getFirst(), Fact.STARTED);
+        var current = story.report(independent.getLast(), Fact.STARTED);
+        reopen();
+        var core = runtime.plans();
+        var id = story.replace.id();
+        long observed = current.revision();
+        assertEquals(origin + 2, observed);
+        assertEquals(origin, ok(core.replacementProgress(query(), story.plan, id, observed, demo.page(), mark, key, origin)));
+        assertNotEquals(Status.OK, await(core.replacementProgress(query(), story.plan, id, observed - 1, demo.page(),
+                mark, key, origin)).status());
+        assertNotEquals(Status.OK, await(core.replacementProgress(query(), story.plan, id, observed, demo.page(),
+                new DraftMark(mark.draft(), mark.sequence() + 1), key, origin)).status());
+        assertNotEquals(Status.OK, await(core.replacementProgress(query(), story.plan, independent.getFirst().id(),
+                observed, demo.page(), mark, key, origin)).status());
+        assertNotEquals(Status.OK, await(core.replacementProgress(query(), story.plan, id, observed, demo.page(),
+                mark, key, origin - 1)).status(), "Page was not ready at the forged revision");
+        assertNotEquals(Status.OK, await(core.replacementProgress(query(), story.plan, id, observed, newFrame,
+                mark, key, origin)).status());
+        assertEquals(current, story.read());
+        plans.pageWrites().useHistory(core::replacementProgress);
+        assertNotEquals(Status.OK, await(plans.pageWrites().reviewHistory(demo.page().asset())).status());
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+        assertFalse(ok(review(key)).historical());
+        assertFalse(ok(review(key)).historical());
+        verify(BLOCKED, 1, 3);
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        assertEquals(key, swaps().getFirst().key());
+        ok(runtime.acknowledge(runtime.session(), key, Status.FAILED));
+        assertTrue(swaps().isEmpty());
+    }
+
+    @Test @Tag("independent") void journalSeparatesResumedPageFromChangesToOtherSteps() throws Exception {
+        var key = failSwap(true);
+        story.report(independent.getFirst(), Fact.STARTED);
+        story.report(story.replace, Fact.FAILED);
+        var resumed = story.report(story.replace, Fact.READY_TO_ACCEPT);
+        var current = story.report(independent.getLast(), Fact.STARTED);
+        reopen();
+        plans.pageWrites().useHistory(runtime.plans()::replacementProgress);
+        var review = ok(review(key));
+        assertTrue(review.historical());
+        assertEquals(resumed.ordered().getLast(), review.current().step());
+        assertEquals(current, story.read());
+        assertEquals(key, swaps().getFirst().key());
+        verify(AWAITING_ACCEPTANCE, 1, 4);
+        ok(plans.pageWrites().confirmHistory(review));
+        assertTrue(swaps().isEmpty());
+        assertEquals(current, story.read());
+        verify(AWAITING_ACCEPTANCE, 1, 4);
+    }
+
+    @Test void failedJournalReadCannotDowngradeToSnapshotOrAcknowledge() throws Exception {
+        var key = failSwap(true);
+        plans.pageWrites().useHistory((q, plan, step, revision, base, origin, op, at) ->
+                CompletableFuture.completedFuture(Results.fail(Code.PERSISTENCE_ERROR)));
+        assertNotEquals(Status.OK, await(review(key)).status());
+        assertEquals(key, swaps().getFirst().key());
+        verify(AWAITING_ACCEPTANCE, 1, 0);
+    }
+
+    @Test void aSecondBlockAfterResumeNeedsExplicitReviewOfTheOriginalFailure() throws Exception {
+        var key = failSwap(true);
+        plans.pageWrites().useHistory(runtime.plans()::replacementProgress);
+        assertFalse(ok(review(key)).historical());
+        story.report(story.replace, Fact.READY_TO_ACCEPT);
+        var later = story.report(story.replace, Fact.FAILED);
+        reopen();
+        plans.pageWrites().useHistory(runtime.plans()::replacementProgress);
+        var review = ok(review(key));
+        assertTrue(review.historical());
+        assertEquals(later, review.current().plan());
+        assertEquals(key, swaps().getFirst().key());
+        verify(BLOCKED, 1, 3);
+        ok(plans.pageWrites().confirmHistory(review));
+        assertTrue(swaps().isEmpty());
+        assertEquals(later, story.read());
+        verify(BLOCKED, 1, 3);
+    }
+
+    @Test void changedPredecessorWhileConfirmingCannotBindTheSwapOrUseNewCurrent() throws Exception {
+        var displayed = ok(plans.read(page()));
+        assertEquals(newFrame, displayed.changes().getFirst().replacement());
+        var hand = home.resolve("另一版手稿.png");
+        assertTrue(javax.imageio.ImageIO.write(DemoProject.draw(3), "png", hand.toFile()));
+        var image = ok(runtime.resources().prepare(session, hand));
+        var frame = ok(runtime.queries().detail(query(), newFrame));
+        var later = ok(runtime.commands().save(new Write(session, id(), null,
+                new DraftMark(new DraftId(randomUUID()), 1), null), new AssetEdit(Kind.FRAME, newFrame,
+                frame.linkRevision(), frame.name(), new ImageContent(image.image().id()), frame.effective(),
+                image.preparation(), null, "计划外另存")));
+        ok(runtime.acknowledge(runtime.session(), later.key(), Status.OK));
+        assertEquals(3, later.versions().getFirst().versionNumber());
+        var write = new Write(session, id(), null, mark, story.replace.id());
+        assertEquals(Status.FAILED, await(plans.pageWrites().record(displayed, write, swap)).status());
+        assertEquals(0, count("gen_plan_replacement"));
+        assertEquals(newFrame, story.read().ordered().getFirst().result());
+        assertEquals(newFrame, ok(plans.read(page())).changes().getFirst().replacement());
+        assertEquals(Code.STATE_CONFLICT, await(runtime.plans().handoff(query(), story.plan, story.replace.id(),
+                null, Work.REPLACE, null, null)).problem().code());
+        assertEquals(Status.FAILED, await(plans.startPage(page())).status());
+        verify(BLOCKED, 0, 0);
+    }
+
+    @Test void cancelledPageRestartsFromVerifiedStartBeforeBecomingReadyAgain() {
+        story.report(story.replace, Fact.CANCELLED);
+        verify(BLOCKED, 0, 1);
+        reopen();
+        var started = ok(plans.startPage(page()));
+        assertEquals(RUNNING, started.step().state());
+        assertEquals(started, ok(plans.startPage(page())));
+        var ready = ok(plans.pageReady(started));
+        assertEquals(AWAITING_ACCEPTANCE, ready.step().state());
+        assertEquals(ready, ok(plans.pageReady(ready)));
+        verify(AWAITING_ACCEPTANCE, 0, 3);
+    }
+
+    @Test void repeatedConfirmationCommitsOneVersionAndReopensByOriginalKey() {
+        var write = planned(null);
+        var first = runtime.commands().replaceSlots(write, swap);
+        var second = runtime.commands().replaceSlots(write, swap);
+        // The two preparations race. Either caller may observe the same key while its owner is still writing.
+        var replies = List.of(await(first), await(second));
+        var result = replies.stream().filter(reply -> reply.status() == Status.OK).findFirst().orElseThrow().value();
+        for (var reply : replies) {
+            if (reply.status() == Status.OK) assertEquals(result, reply.value());
+            else {
+                assertEquals(Status.UNKNOWN, reply.status());
+                assertEquals(Code.PENDING, reply.problem().code());
+            }
+        }
+        assertEquals(result, ok(runtime.commands().replaceSlots(write, swap)));
+        verify(DONE, 1, 0);
+        reopen();
+        var original = swaps().getFirst();
+        assertEquals(result.key(), original.key());
+        assertEquals(mark, original.submitted());
+        assertEquals(result, receipt(original.key()).value());
+        ok(runtime.acknowledge(runtime.session(), original.key(), Status.OK));
+        assertTrue(swaps().isEmpty());
+        verify(DONE, 1, 0);
     }
 
     @Test void alreadyReportedFailureBecomesHistoryWhenTheStepResumesBeforeDelivery() throws Exception {

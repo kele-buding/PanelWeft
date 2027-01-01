@@ -17,6 +17,7 @@ import org.panelweft.ui.Location;
 import org.panelweft.ui.View;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -44,6 +45,26 @@ class ViewRegistryTest {
         var b = EvidenceViews.plan(scope, id, UUID.randomUUID());
         assertTrue(ViewRegistry.sameTab(a, b));
         assertNotEquals(ViewRegistry.identity(a), ViewRegistry.identity(EvidenceViews.plan(scope, UUID.randomUUID(), null)));
+    }
+
+    @Test void sameTaskAndCandidateReuseTheReviewOnlyWithinTheVerifiedBinding() {
+        var scope = new Session(new ProjectId(UUID.randomUUID()), new SessionId(UUID.randomUUID()));
+        var task = new org.panelweft.api.TaskId(UUID.randomUUID());
+        var plan = UUID.randomUUID();
+        var step = UUID.randomUUID();
+        for (var view : List.of(View.TASK, View.CANDIDATE)) {
+            var candidate = view == View.TASK ? null : new org.panelweft.api.CandidateId(UUID.randomUUID());
+            var bound = new Location(view, scope, null, null, null, null, null, null, task, candidate, plan, step);
+            var plain = new Location(view, scope, null, null, null, null, null, null, task, candidate, null, null);
+            assertTrue(ViewRegistry.sameTab(bound, plain));
+            assertTrue(ViewRegistry.sameTab(plain, bound));
+            assertFalse(ViewRegistry.sameTab(bound, new Location(view, scope, null, null, null, null,
+                    null, null, task, candidate, plan, UUID.randomUUID())));
+            assertFalse(ViewRegistry.sameTab(bound, new Location(view, scope, null, null, null, null,
+                    null, null, task, candidate, UUID.randomUUID(), step)));
+            assertFalse(ViewRegistry.sameTab(bound, new Location(view, scope, null, null, null, null,
+                    null, null, task, new org.panelweft.api.CandidateId(UUID.randomUUID()), plan, step)));
+        }
     }
 
     @Test void installsNavigationAndProvidersInOrderExactlyOnce() {
