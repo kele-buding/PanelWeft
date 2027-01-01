@@ -60,9 +60,18 @@ final class Picture extends VBox {
         resource = id;
         int stamp = ++revision;
         int edge = expanded ? 1600 : 640;
-        CompletionStage<Result<ImageHandle>> read = owner.studio.resources.acquire(owner.studio.query(),
+        read(owner.studio, id, edge).whenCompleteAsync((image, error) -> {
+            if (owner.closed || stamp != revision) return;
+            screen.setImage(image);
+            status.setText(image == null ? title + " · 原图不可读或占用中，请重新读取" : title);
+        }, Platform::runLater);
+        return this;
+    }
+
+    static CompletionStage<Image> read(GenerationWorkspace studio, ResourceId id, int edge) {
+        CompletionStage<Result<ImageHandle>> read = studio.resources.acquire(studio.query(),
                 new ReadImage(id, ReadUse.THUMBNAIL, edge, edge, null));
-        read.thenApplyAsync(result -> {
+        return read.thenApplyAsync(result -> {
             if (result.status() != Status.OK) return null;
             try (var handle = result.value()) {
                 if (!id.equals(handle.info().id()) || handle.info().access() != Access.AVAILABLE) return null;
@@ -73,11 +82,6 @@ final class Picture extends VBox {
             } catch (IOException error) {
                 return null;
             }
-        }).whenCompleteAsync((image, error) -> {
-            if (owner.closed || stamp != revision) return;
-            screen.setImage(image);
-            status.setText(image == null ? title + " · 原图不可读或占用中，请重新读取" : title);
-        }, Platform::runLater);
-        return this;
+        });
     }
 }

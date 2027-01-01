@@ -48,7 +48,7 @@ final class CandidateTab extends StudioTab {
         show(studio.adoption.review(at.candidate()), current -> {
             if (read != version) return;
             if (!at.task().equals(current.row().taskId())
-                    || at.step() != null && !at.step().equals(current.step())) {
+                    || at.plan() != null && (!at.plan().equals(current.plan()) || !java.util.Objects.equals(at.step(), current.step()))) {
                 message.setText("候选与指定任务或计划不匹配");
                 return;
             }

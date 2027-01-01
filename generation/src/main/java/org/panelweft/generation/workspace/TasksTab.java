@@ -42,7 +42,7 @@ final class TasksTab extends StudioTab {
                         return;
                     }
                     var task = snapshot.task();
-                    if (at.plan() != null && (!at.plan().equals(task.planId()) || !at.step().equals(task.planStepId()))) {
+                    if (at.plan() != null && (!at.plan().equals(task.planId()) || !java.util.Objects.equals(at.step(), task.planStepId()))) {
                         message.setText("任务与当前计划步骤不符");
                         return;
                     }

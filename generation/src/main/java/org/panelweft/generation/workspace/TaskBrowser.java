@@ -5,6 +5,7 @@ import java.util.concurrent.*;
 import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
+import javafx.scene.image.ImageView;
 import org.panelweft.api.*;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.store.*;
@@ -14,6 +15,9 @@ final class TaskBrowser extends VBox {
     private record Row(TaskRecord task, CandidateRecord candidate, String title, boolean pending) {}
     private final GenerationWorkspace studio;
     private final TextField filter = new TextField();
+    private final CheckBox showImages = new CheckBox("候选图库");
+    private CompletionStage<Void> thumbnails = CompletableFuture.completedFuture(null);
+    private boolean closed;
     private final ListView<Row> list = new ListView<>();
     private final Label status = StudioTab.wrap("");
     private List<Row> all = List.of();
@@ -23,13 +27,18 @@ final class TaskBrowser extends VBox {
     TaskBrowser(GenerationWorkspace studio) {
         super(8);
         this.studio = studio;
+        showImages.setId("candidate-gallery");
+        showImages.selectedProperty().addListener((o, old, value) -> { apply(); list.refresh(); });
         filter.setId("task-filter");
         list.setId("task-rows");
         filter.setPromptText("分镜、目标、状态或任务号");
         filter.textProperty().addListener((o, old, text) -> apply());
         list.setPlaceholder(StudioTab.wrap("暂无匹配的生成记录"));
         list.setCellFactory(view -> new ListCell<>() {
+            private int revision;
+
             @Override protected void updateItem(Row item, boolean empty) {
+                int current = ++revision;
                 super.updateItem(item, empty);
                 setGraphic(null);
                 if (empty || item == null) return;
@@ -48,13 +57,36 @@ final class TaskBrowser extends VBox {
                     buttons.getChildren().add(Ui.button("候选", Icon.IMAGE, () ->
                             studio.host.open(studio.task(task.taskId(), candidate.candidateId()))));
                 }
+                if (showImages.isSelected() && candidate != null && candidate.resourceId() != null) {
+                    var picture = new ImageView();
+                    picture.setFitWidth(144);
+                    picture.setFitHeight(100);
+                    picture.setPreserveRatio(true);
+                    var surface = new StackPane(StudioTab.wrap("读取中…"));
+                    surface.setPrefSize(144, 100);
+                    surface.getStyleClass().add("thumbnail-view");
+                    buttons.getChildren().addFirst(surface);
+                    // Candidates have no formal Ref. Use a sequential resource lease for visible cells only.
+                    thumbnails = thumbnails.thenComposeAsync(ignored -> {
+                        if (closed || revision != current) return CompletableFuture.completedFuture(null);
+                        return Picture.read(studio, candidate.resourceId(), 288).thenAcceptAsync(image -> {
+                            if (closed || revision != current) return;
+                            if (image == null) surface.getChildren().setAll(StudioTab.wrap("缩略图暂不可用"));
+                            else {
+                                picture.setImage(image);
+                                picture.getStyleClass().add("candidate-thumbnail");
+                                surface.getChildren().setAll(picture);
+                            }
+                        }, Platform::runLater);
+                    }, Platform::runLater).exceptionally(failure -> null);
+                }
                 text.getChildren().add(buttons);
                 text.prefWidthProperty().bind(list.widthProperty().subtract(38));
                 setGraphic(text);
             }
         });
         VBox.setVgrow(list, Priority.ALWAYS);
-        getChildren().addAll(filter, list, status);
+        getChildren().addAll(filter, showImages, list, status);
         unsubscribe = studio.listen(this::refresh);
         refresh();
     }
@@ -115,7 +147,9 @@ final class TaskBrowser extends VBox {
     private void apply() {
         var selected = list.getSelectionModel().getSelectedItem();
         var fragment = filter.getText().strip().toLowerCase(Locale.ROOT);
-        list.getItems().setAll(all.stream().filter(row -> (row.title() + " " + state(row.task().state())
+        list.getItems().setAll(all.stream()
+                .filter(row -> !showImages.isSelected() || row.candidate() != null && row.candidate().resourceId() != null)
+                .filter(row -> (row.title() + " " + state(row.task().state())
                 + " " + row.task().state() + " " + row.task().taskId().value() + " "
                 + (row.pending() ? "待核对 " : "") + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
                 .toLowerCase(Locale.ROOT).contains(fragment)).toList());
@@ -124,5 +158,5 @@ final class TaskBrowser extends VBox {
         status.setText(list.getItems().size() + " 条记录");
     }
 
-    void close() { ticket++; unsubscribe.run(); }
+    void close() { closed = true; ticket++; unsubscribe.run(); }
 }

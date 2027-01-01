@@ -68,8 +68,11 @@ final class GenerationTab extends StudioTab {
         if (!plan.canGenerate()) {
             message.setText("步骤 " + plan.step().state() + " · "
                     + Objects.requireNonNullElse(plan.step().message(), "请核对原任务与前置成果"));
-            if (plan.task() != null) body.getChildren().add(go("核对已绑定任务", Icon.CLOCK,
-                    studio.task(plan.task(), null)));
+            if (plan.task() != null) {
+                var bound = go("核对已绑定任务", Icon.CLOCK, studio.task(plan.task(), null));
+                bound.setId("plan-existing-task");
+                body.getChildren().add(bound);
+            }
             return;
         }
         frame = plan.originalFrame();

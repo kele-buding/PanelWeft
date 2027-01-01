@@ -22,14 +22,14 @@ public final class CandidateAdoption {
                              String before, String now, String state, boolean blocked) {}
 
     public record Review(Session session, CandidateView view, CandidateRecord row, List<Comparison> comparisons,
-                         UUID step, OpKey pending, String blocked) {
+                         UUID plan, UUID step, OpKey pending, String blocked) {
         public Review { comparisons = List.copyOf(comparisons); }
         public Ref adopted() {
             return row.adoptedAssetId() == null ? null : new Ref(row.adoptedAssetId(), row.adoptedVersionId());
         }
     }
 
-    private record Selection(CandidateView view, CandidateRecord row, UUID step) {}
+    private record Selection(CandidateView view, CandidateRecord row, UUID plan, UUID step) {}
     private record Submission(OpKey key, Adoption command) {}
 
     /** Keep the exact immutable command for a possible CHECK, without leaking creative content in logs. */
@@ -99,7 +99,8 @@ public final class CandidateAdoption {
         if (row == null) return failed(Code.INVALID_ARGUMENT, "找不到当前项目中的候选");
         var view = new CandidateViewAssembler(repository).assemble(session, row);
         if (view.status() != Status.OK) return copyFailure(view);
-        return ok(new Selection(view.value(), row, repository.findTask(session, row.taskId()).planStepId()));
+        var task = repository.findTask(session, row.taskId());
+        return ok(new Selection(view.value(), row, task.planId(), task.planStepId()));
     }
 
     public CompletionStage<Result<Review>> review(CandidateId id) {
@@ -146,7 +147,7 @@ public final class CandidateAdoption {
                             break;
                         }
                     }
-                    return ok(new Review(session, view, selected.row(), rows, selected.step(), key, reason));
+                    return ok(new Review(session, view, selected.row(), rows, selected.plan(), selected.step(), key, reason));
                 }));
     }
 
@@ -185,7 +186,8 @@ public final class CandidateAdoption {
             if (fresh.status() != Status.OK) return declined(review, fresh.problem().message());
             var current = fresh.value();
             if (current.blocked() != null) return declined(current, current.blocked());
-            if (!current.view().equals(command.selected()) || !Objects.equals(current.step(), review.step())) {
+            if (!current.view().equals(command.selected()) || !Objects.equals(current.plan(), review.plan())
+                    || !Objects.equals(current.step(), review.step())) {
                 return declined(current, "候选修订、来源或计划已变化，请重新核对");
             }
             var write = new Write(session, new OperationId(UUID.randomUUID()), evidence, null, current.step());

@@ -22,6 +22,7 @@ import static org.panelweft.app.RedesignProbe.change;
 /** Test-only composition in the standard desktop. Every run gets its own disposable sample. */
 public final class GenerationWorkbenchProbe {
     private final StudioSandbox sandbox;
+    private final GenerationWorkspace studio;
 
     private final ProjectRuntime runtime;
     private final LocalGeneration local;
@@ -37,7 +38,7 @@ public final class GenerationWorkbenchProbe {
         host = new FxWorkbench(runtime);
         runtime.onLeave(host::prepareLeave, host::refreshSession);
         var evidence = new EvidenceViews(runtime, host);
-        var studio = new GenerationWorkspace(local, module.repository, module.transactions, runtime.queries(),
+        studio = new GenerationWorkspace(local, module.repository, module.transactions, runtime.queries(),
                 runtime.commands(), runtime.resources(), runtime.candidates(), runtime.projects(), runtime.plans(), host);
         var editor = new PageEditService(runtime.queries(), runtime.structures(), runtime.commands(), runtime.drafts());
         var tools = new PageTools(new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands()),
@@ -248,6 +249,9 @@ public final class GenerationWorkbenchProbe {
         change(() -> ((TextField) find("task-filter")).setText("已生成"));
         until(() -> ((ListView<?>) find("task-rows")).getItems().size() >= 4);
         capture("tasks", 1440, 900, Theme.DARK);
+        change(() -> ((CheckBox) find("candidate-gallery")).fire());
+        until(() -> !tab().content().lookupAll(".candidate-thumbnail").isEmpty());
+        capture("gallery", 1440, 900, Theme.LIGHT);
         ok(fx(() -> host.open(source)));
         press("generation-settings");
         until(() -> setting("remove") instanceof Button b && !b.isDisabled());
@@ -264,21 +268,67 @@ public final class GenerationWorkbenchProbe {
         System.out.println("PASS settings / temporary credential / probe / local provider transport / detail / removal");
     }
 
+    private Button planAction(String label) {
+        if (!(tab() instanceof PlanTab)) return null;
+        return tab().content().lookupAll(".button").stream().filter(Button.class::isInstance)
+                .map(Button.class::cast).filter(b -> !b.isDisabled() && label.equals(b.getText())).findFirst().orElse(null);
+    }
+
+    private void handoff(String label) throws Exception {
+        until(() -> planAction(label) != null);
+        change(() -> planAction(label).fire());
+    }
+
     private void verifyPlan(SampleProject sample) throws Exception {
         var session = sample.session();
         var demo = new DemoProject(session, sample.role(), sample.frame(), sample.page(), sample.issue());
         var story = new UpdateStory(runtime, null, demo);
         var plan = story.create();
+        var started = new CompletableFuture<TaskId>();
+        var proceed = new CompletableFuture<Void>();
+        local.planGuard(id -> {
+            started.complete(id);
+            return proceed.thenCompose(ignored -> studio.plans().beforeSend(id));
+        });
         var draw = new Location(View.GENERATE, session, story.shot.asset(), story.shot, null, null,
                 null, null, null, null, plan, story.draw.id());
-        ok(fx(() -> host.open(draw)));
+        var planEntry = new Location(View.PLAN, session, null, null, null, null, null, null,
+                null, null, plan, story.draw.id());
+        ok(fx(() -> host.open(planEntry)));
+        handoff("前往生成");
         until(() -> find("generation-base") instanceof TextArea area && area.getText().contains("菱形袖章"));
         check(local.calls() == 0 && story.read().ordered().getFirst().state() == StepState.READY,
                 "Opening a step started work");
         press("generation-preview");
         press("generation-send");
         answer(ButtonType.YES);
-        press("generation-review");
+        var task = started.get(15, TimeUnit.SECONDS);
+        var drawTab = fx(() -> host.tabs().getSelectionModel().getSelectedItem());
+        try {
+            check(story.read().ordered().getFirst().state() == StepState.RUNNING && local.calls() == 0,
+                    "Sending raced the start acknowledgement");
+            change(() -> javafx.event.Event.fireEvent(drawTab, new javafx.event.Event(Tab.TAB_CLOSE_REQUEST_EVENT)));
+            until(drawTab::isClosable);
+            check(fx(() -> host.tabs().getTabs().contains(drawTab)), "A dispatching tab was discarded");
+        } finally {
+            proceed.complete(null);
+        }
+        until(() -> find("generation-review") != null);
+        change(() -> javafx.event.Event.fireEvent(drawTab, new javafx.event.Event(Tab.TAB_CLOSE_REQUEST_EVENT)));
+        until(() -> !host.tabs().getTabs().contains(drawTab));
+        var duplicate = fx(() -> host.open(draw)).toCompletableFuture().get(10, TimeUnit.SECONDS);
+        check(duplicate.problem() != null && duplicate.problem().code() == Code.STATE_CONFLICT,
+                "Already bound step allowed a second generation");
+        until(() -> tab() instanceof PlanTab);
+        handoff("查看候选");
+        try {
+            until(() -> find("task-review") != null);
+        } catch (AssertionError timeout) {
+            throw new AssertionError(fx(() -> "Previous task handoff " + tab().location().view() + " " +
+                    (tab() instanceof PlanTab detail ? detail.status.getText() : "no candidate action")), timeout);
+        }
+        check(task.equals(fx(() -> tab().location().task())), "Reopened a different task");
+        press("task-review");
         until(() -> find("candidate-adopt") != null);
         var waiting = story.read().ordered();
         check(waiting.getFirst().state() == StepState.AWAITING_ACCEPTANCE

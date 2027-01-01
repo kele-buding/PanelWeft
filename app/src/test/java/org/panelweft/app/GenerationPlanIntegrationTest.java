@@ -125,6 +125,7 @@ class GenerationPlanIntegrationTest {
 
     private Receipt adopt(CandidateView view) {
         var review = ok(adoption.review(view.source().candidate()));
+        assertEquals(story.plan, review.plan());
         assertEquals(story.draw.id(), review.step());
         var result = await(adoption.adopt(review, "甲 · 远眺", "按计划采用新稿"));
         assertEquals(Status.OK, result.outcome().status(), () -> result.outcome().problem().message());
