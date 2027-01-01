@@ -26,6 +26,8 @@
 .tool-title, .section, .project-name { -fx-font-size: 14px; -fx-font-weight: bold; }
 .muted, .hint, .subtitle { -fx-font-size: 12px; -fx-text-fill: -pw-muted; }
 .badge { -fx-font-size: 12px; -fx-background-radius: 4; -fx-background-color: -pw-panel; -fx-padding: 2 6; }
+.plan-context { -fx-background-color: -pw-panel; -fx-background-radius: 5; -fx-border-color: -pw-line; -fx-border-radius: 5; -fx-padding: 8 10; }
+.plan-context .label.section { -fx-font-size: 13px; }
 .label.warning { -fx-text-fill: -pw-warning; }
 .label.success { -fx-text-fill: -pw-success; }
 .label.error, .label.danger { -fx-text-fill: -pw-danger; }

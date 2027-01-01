@@ -56,9 +56,11 @@ class LocalTaskManagerTest {
             assertEquals("导入", tasks.cancel(session, a.id()).toCompletableFuture().join().value().label());
             first.complete(Feedback.failed(Code.CANCELLED));
             second.complete(new Result<>(Status.OK, "原件", null));
-            control.get().report(new Progress("迟到", 99, 99L));
             assertEquals(Code.CANCELLED, a.completion().toCompletableFuture().join().problem().code());
             assertEquals("原件", b.completion().toCompletableFuture().join().value());
+            // The late report is only late once the completion handler has actually finished the job;
+            // report it after both completions so this test cannot race the worker thread.
+            control.get().report(new Progress("迟到", 99, 99L));
             assertEquals(JobState.COMPLETED, tasks.cancel(session, b.id()).toCompletableFuture().join().value().state());
             assertTrue(tasks.pauseIfIdle());
             assertEquals(2, ui.size());

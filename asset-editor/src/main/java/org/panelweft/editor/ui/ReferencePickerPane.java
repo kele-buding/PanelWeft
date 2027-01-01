@@ -2,6 +2,7 @@ package org.panelweft.editor.ui;
 
 import java.util.Optional;
 import java.util.function.Consumer;
+import javafx.beans.binding.Bindings;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -11,6 +12,7 @@ import javafx.scene.control.TextField;
 import javafx.scene.image.ImageView;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import org.panelweft.api.Kind;
 import org.panelweft.api.Ref;
@@ -34,6 +36,7 @@ public final class ReferencePickerPane extends VBox {
     private final ListView<Summary> assetList = new ListView<>();
     private final ListView<VersionInfo> versionList = new ListView<>();
     private final ImageView previewView = new ImageView();
+    private final StackPane previewFrame = new StackPane(previewView);
     private final Label previewLabel = Ui.label("", "muted");
     private final Label status = Ui.label("", "hint");
     private final Button confirm = Ui.button("选定", Icon.CHECK, this::confirm);
@@ -112,10 +115,16 @@ public final class ReferencePickerPane extends VBox {
                 refresh();
             }
         });
-        previewView.setFitWidth(240);
-        previewView.setFitHeight(150);
+        // Fit the selected image proportionally into the available preview area at any width.
+        previewFrame.setMinSize(0, 120);
+        previewFrame.setPrefSize(240, 160);
+        previewFrame.setMaxWidth(Double.MAX_VALUE);
+        previewFrame.setAccessibleText("参考图预览");
         previewView.setPreserveRatio(true);
-        var previewBox = new VBox(4, previewView, EditorLayout.wrap(previewLabel));
+        previewView.setSmooth(true);
+        previewView.fitWidthProperty().bind(Bindings.max(0, previewFrame.widthProperty().subtract(12)));
+        previewView.fitHeightProperty().bind(Bindings.max(0, previewFrame.heightProperty().subtract(12)));
+        var previewBox = new VBox(4, previewFrame, EditorLayout.wrap(previewLabel));
         var lists = new HBox(12, new VBox(4, Ui.label("图片", "section"), assetList, moreAssets),
                 new VBox(4, Ui.label("版本", "section"), versionList, moreVersions));
         HBox.setHgrow(lists.getChildren().get(0), Priority.ALWAYS);
@@ -159,11 +168,21 @@ public final class ReferencePickerPane extends VBox {
             if (!assetList.getItems().equals(controller.assets())) assetList.getItems().setAll(controller.assets());
             if (controller.selectedSummary() != null) {
                 assetList.getSelectionModel().select(controller.selectedSummary());
-            } else assetList.getSelectionModel().clearSelection();
+                if (assetList.getItems().contains(controller.selectedSummary())) {
+                    assetList.scrollTo(controller.selectedSummary());
+                }
+            } else {
+                assetList.getSelectionModel().clearSelection();
+            }
             if (!versionList.getItems().equals(controller.versions())) versionList.getItems().setAll(controller.versions());
             if (controller.selectedVersion() != null) {
                 versionList.getSelectionModel().select(controller.selectedVersion());
-            } else versionList.getSelectionModel().clearSelection();
+                if (versionList.getItems().contains(controller.selectedVersion())) {
+                    versionList.scrollTo(controller.selectedVersion());
+                }
+            } else {
+                versionList.getSelectionModel().clearSelection();
+            }
             PreviewState preview = controller.previewState();
             if (preview != null && preview.image() instanceof javafx.scene.image.Image image) {
                 previewView.setImage(image);

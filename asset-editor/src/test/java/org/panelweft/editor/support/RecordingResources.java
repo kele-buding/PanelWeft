@@ -71,13 +71,19 @@ public final class RecordingResources implements ResourceService {
 
     private CompletableFuture<Result<ImageHandle>> heldAcquireRequest;
     private final Deque<Code> acquireFaults = new ArrayDeque<>();
+    private final Deque<Code> prepareFaults = new ArrayDeque<>();
 
     public void failNextAcquire(Code code) { acquireFaults.add(code); }
+    public void failNextPrepare(Code code) { prepareFaults.add(code); }
 
     @Override
     public CompletionStage<Result<PreparedImage>> prepare(Session session, Path authorizedFile) {
         prepareCalls++;
         prepared.add(authorizedFile);
+        if (!prepareFaults.isEmpty()) {
+            Code code = prepareFaults.poll();
+            return CompletableFuture.completedFuture(EditorResults.failed(code, code.name()));
+        }
         if (prepareCalls == holdPrepareAt) {
             heldPrepare = new CompletableFuture<>();
             return heldPrepare;

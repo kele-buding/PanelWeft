@@ -105,6 +105,11 @@ public final class StructuredDraftDouble implements DraftService {
     public Draft stored(DraftId id) { return stored.get(id); }
     public boolean hasDraft(DraftId id) { return stored.containsKey(id); }
 
+    /** Test hook to model a concurrent/external writer that left same-sequence different content. */
+    public void forceStore(Draft draft) {
+        stored.put(draft.head().id(), draft);
+    }
+
     private static Kind kindOf(Edit edit) {
         return switch (edit) {
             case AssetEdit asset -> asset.kind();
