@@ -65,6 +65,7 @@ public final class PageTabProvider implements TabProvider {
         if (target.plan() != null && plans != null) {
             return new PlanPageTab(target, plans, tools, queries, resources, workbench);
         }
-        return new PageTab(target, editor, queries, resources, workbench, tools, pauseMillis, continuousMillis);
+        return new PageTab(target, editor, queries, resources, workbench, tools, pauseMillis, continuousMillis,
+                plans == null ? null : plans.pageWrites());
     }
 }

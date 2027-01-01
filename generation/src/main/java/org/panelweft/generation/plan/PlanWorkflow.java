@@ -20,6 +20,7 @@ import static org.panelweft.generation.store.AttemptRecord.Phase.*;
 public final class PlanWorkflow {
     private final Set<TaskId> active = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final PlanSteps steps;
+    private final PlanPageWrites pageWrites;
     private final Session session;
     private final GenerationRepository repository;
     private final ProjectTxSupport tx;
@@ -28,6 +29,7 @@ public final class PlanWorkflow {
                         AssetCommandService commands, ProjectService projects,
                         GenerationRepository repository, ProjectTxSupport tx) {
         this.steps = new PlanSteps(session, plans, assets, commands, projects, repository, tx);
+        this.pageWrites = new PlanPageWrites(session, tx, projects, commands, steps);
         this.session = session;
         this.repository = repository;
         this.tx = tx;
@@ -275,10 +277,13 @@ public final class PlanWorkflow {
         });
     }
 
+    public PlanPageWrites pageWrites() { return pageWrites; }
+
     /** Read-only until the user explicitly starts a page step or confirms a reconstructed preview. */
     public CompletionStage<Result<PlanContext>> startPage(Location entry) {
-        if (entry.view() != View.PAGE) return reject("请选择目标页面");
-        return read(entry).thenCompose(reply -> {
+        if (entry.view() != View.PAGE || entry.exact() == null) return reject("请选择目标页面");
+        return pageWrites.clearToStart(entry).thenCompose(clear -> clear.status() == Status.OK
+                ? read(entry) : PlanSteps.<PlanContext>failure(clear)).thenCompose(reply -> {
             if (reply.status() != Status.OK) return failure(reply);
             var context = reply.value();
             return switch (context.step().state()) {
@@ -301,7 +306,7 @@ public final class PlanWorkflow {
 
     public CompletionStage<Result<PlanContext>> pageFailed(PlanContext context) {
         if (context.step().spec().work() != Work.REPLACE) return reject("请选择换图步骤");
-        return steps.report(context, Fact.FAILED, null);
+        return pageWrites.failed(context.entry(), null, null, null);
     }
 
     /** Receipt verification only. A successful formal write itself advanced the Core step. */

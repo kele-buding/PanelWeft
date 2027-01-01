@@ -50,7 +50,8 @@ final class PlanPageTab implements WorkspaceTab {
         this.queries = queries;
         this.loader = new PagePreviewLoader(queries, resources);
         this.host = host;
-        delivery = new PageCommandDelivery(entry.session(), tools);
+        delivery = new PageCommandDelivery(entry.session(), tools, plans.pageWrites(), entry);
+        refresh.setId("plan-page-refresh");
         status.setId("plan-page-status");
         title.setWrapText(true);
         status.setWrapText(true);
@@ -222,8 +223,11 @@ final class PlanPageTab implements WorkspaceTab {
                 run("请确认页面新版本", host.confirm("保存换图结果", warning + summary + "\n保留页面历史与原有页序。"),
                         confirmed -> {
                             if (!confirmed) { message("已取消，未保存页面"); return; }
-                            receive(tools.replacements().commit(entry.session(), draft, frozen,
-                                    new OperationId(UUID.randomUUID()), entry.step(), delivery, evidence), false);
+                            var write = new Write(entry.session(), new OperationId(UUID.randomUUID()), evidence,
+                                    frozen.submitted(), entry.step());
+                            run("正在记录原稿和步骤…", plans.pageWrites().record(current, write, frozen.swap()),
+                                    ignored -> receive(tools.replacements().commit(entry.session(), draft, frozen,
+                                            write.id(), write.step(), delivery, write.confirmed()), false));
                         });
             });
         }
@@ -263,6 +267,14 @@ final class PlanPageTab implements WorkspaceTab {
             }
             var result = delivery.accept(reply, lookup);
             if (result.status() == Status.UNKNOWN) { message(result.problem().message()); return; }
+            if (result.status() == Status.FAILED) {
+                frozen = null;
+                run("换图未保存，正在核对原操作和计划反馈…", delivery.reportFailure(), blocked -> {
+                    message("换图未保存，计划步骤已受阻。请重新核对后续存。" + result.problem().message());
+                    acknowledge();
+                });
+                return;
+            }
             if (result.status() == Status.OK) {
                 frozen = null;
                 message("已保存页面 V" + result.value().versions().getFirst().versionNumber() + "，可返回计划查看成果");
@@ -285,11 +297,8 @@ final class PlanPageTab implements WorkspaceTab {
             if (closed) return;
             busy = false;
             if (!Boolean.TRUE.equals(ack)) { message("结果已显示，交付确认失败，请重试确认"); return; }
-            var result = delivery.terminal();
             delivery.clear();
-            if (result.status() == Status.FAILED && shown != null) {
-                run("保存失败，正在核对原步骤…", plans.pageFailed(shown), ignored -> message("保存失败，重新核对后可续存原稿"));
-            } else message(status.getText());
+            message(status.getText());
         }, Platform::runLater);
     }
 

@@ -61,6 +61,7 @@ import org.panelweft.api.Slot;
 import org.panelweft.api.Status;
 import org.panelweft.api.Swap;
 import org.panelweft.api.Unit;
+import org.panelweft.generation.plan.PlanPageWrites;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.TabAction;
@@ -100,6 +101,7 @@ public final class PageTab implements WorkspaceTab {
     private final Button order = new Button("页序…");
     private final Button export = new Button("导出 PNG…");
     private final Button reviewCommandButton = new Button("核对原提交");
+    private final PlanPageWrites planWrites;
     private PageCommandDelivery delivery;
     private boolean checkingCommand;
     private Draft otherDraft;
@@ -130,7 +132,8 @@ public final class PageTab implements WorkspaceTab {
 
     PageTab(Location target, PageEditService service, AssetQueryService queries,
             ResourceService resources, Workbench workbench, PageTools tools,
-            long pauseMillis, long continuousMillis) {
+            long pauseMillis, long continuousMillis, PlanPageWrites planWrites) {
+        this.planWrites = planWrites;
         this.tools = tools;
         pause = new PauseTransition(Duration.millis(pauseMillis));
         continuous = new PauseTransition(Duration.millis(continuousMillis));
@@ -264,7 +267,7 @@ public final class PageTab implements WorkspaceTab {
         }
         Ref base = swap ? (otherDraft == null ? editing.base() : otherDraft.head().base()) : null;
         var asset = swap ? base.asset() : null;
-        var receiver = new PageCommandDelivery(location.session(), tools);
+        var receiver = new PageCommandDelivery(location.session(), tools, planWrites, null);
         delivery = receiver;
         stopAutosave();
         status.setText("正在检查项目待核对操作…");

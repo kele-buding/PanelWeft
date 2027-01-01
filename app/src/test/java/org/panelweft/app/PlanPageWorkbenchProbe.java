@@ -1,6 +1,7 @@
 package org.panelweft.app;
 
 import java.nio.file.Files;
+import java.sql.DriverManager;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
@@ -93,7 +94,7 @@ public final class PlanPageWorkbenchProbe {
         });
     }
 
-    private void exercise(Location page, UpdateStory story, Path out) throws Exception {
+    private void exercise(Location page, UpdateStory story, Path out, Path project) throws Exception {
         ok(fx(() -> host.open(page)));
         await(() -> !action().isDisabled() && action().getText().equals("开始换图"));
         check(story.read().ordered().getLast().state() == StepState.READY, "Opening started a page operation");
@@ -109,6 +110,40 @@ public final class PlanPageWorkbenchProbe {
         answer(ButtonType.NO);
         await(() -> message().contains("已取消"));
         check(story.read().ordered().getLast().state() == StepState.AWAITING_ACCEPTANCE, "Cancel saved a page");
+        // Reject a page version and deliberately lose its ACK. The original FAILED is still
+        // pending, but its Core step must already be blocked before any ACK is attempted.
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + project.resolve("panelweft.sqlite").toUri());
+             var statement = db.createStatement()) {
+            statement.execute("""
+                    CREATE TRIGGER stop_page BEFORE INSERT ON asset_version
+                    BEGIN SELECT RAISE(ABORT,'page fault'); END
+                    """);
+            statement.execute("""
+                    CREATE TRIGGER stop_ack BEFORE UPDATE OF delivered ON operation
+                    WHEN NEW.action='REPLACE_SLOTS' AND NEW.delivered=1
+                    BEGIN SELECT RAISE(ABORT,'ack fault'); END
+                    """);
+            click(stage, "#plan-page-action");
+            answer(ButtonType.YES);
+            await(() -> !action().isDisabled() && action().getText().equals("重试确认"));
+            check(story.read().ordered().getLast().state() == StepState.BLOCKED,
+                    "Page ACK attempted before reporting the failed write to Core");
+            statement.execute("DROP TRIGGER stop_page");
+            statement.execute("DROP TRIGGER stop_ack");
+        }
+        // Discard the original tab and its in-memory PlanContext before confirming delivery.
+        var old = fx(() -> host.tabs().getSelectionModel().getSelectedItem());
+        change(() -> old.getOnCloseRequest().handle(new javafx.event.Event(Tab.TAB_CLOSE_REQUEST_EVENT)));
+        await(() -> !host.tabs().getTabs().contains(old));
+        ok(fx(() -> host.open(page)));
+        await(() -> stage.getScene().lookup("#plan-page-action") instanceof Button button
+                && !button.isDisabled() && button.getText().equals("核对原换图"));
+        click(stage, "#plan-page-action");
+        await(() -> !node(stage, "#plan-page-refresh").isDisabled());
+        click(stage, "#plan-page-refresh");
+        await(() -> !action().isDisabled() && action().getText().equals("核对后续存"));
+        click(stage, "#plan-page-action");
+        await(() -> !action().isDisabled() && action().getText().equals("保存新版本"));
         click(stage, "#plan-page-action");
         answer(ButtonType.YES);
         await(() -> message().contains("已保存页面") && !((WorkspaceTab) host.tabs().getSelectionModel()
@@ -157,12 +192,12 @@ public final class PlanPageWorkbenchProbe {
                     null, null, null, null, plan, story.replace.id());
             var probe = fx(() -> new PlanPageWorkbenchProbe(runtime, plans));
             try {
-                probe.exercise(page, story, out);
+                probe.exercise(page, story, out, home.resolve("story"));
                 var finalPage = story.read().ordered().getLast().result();
                 var links = ok(runtime.queries().detail(new Query(session, UUID.randomUUID()), finalPage)).effective();
                 check(links.getFirst().input().equals(saved.outcome().value().versions().getFirst().saved())
                         && links.getLast().input().equals(story.keep), "Wrong slot versions");
-                System.out.println("PASS plan route, isolated preview, explicit start, cancel, save, exact slot versions");
+                System.out.println("PASS plan route, isolated preview, explicit start, cancel, FAILED before ACK, reopen, save, exact slot versions");
             } finally {
                 change(() -> { probe.host.close(); probe.stage.hide(); });
             }

@@ -6,6 +6,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.panelweft.api.*;
+import org.panelweft.generation.plan.PlanContext;
+import org.panelweft.generation.plan.PlanPageWrites;
+import org.panelweft.ui.Location;
 import org.panelweft.ui.ReceiptDelivery;
 
 /**
@@ -15,6 +18,8 @@ import org.panelweft.ui.ReceiptDelivery;
 final class PageCommandDelivery {
     final Session session;
     final PageTools tools;
+    private final PlanPageWrites writes;
+    private final Location planEntry;
     private PageCommand command;
     private PageDraftCoordinator drafts;
     private Result<Receipt> terminal;
@@ -23,6 +28,12 @@ final class PageCommandDelivery {
     private CompletionStage<Boolean> confirming;
 
     PageCommandDelivery(Session session, PageTools tools) {
+        this(session, tools, null, null);
+    }
+
+    PageCommandDelivery(Session session, PageTools tools, PlanPageWrites writes, Location planEntry) {
+        this.writes = writes;
+        this.planEntry = planEntry;
         this.session = session;
         this.tools = tools;
     }
@@ -36,6 +47,16 @@ final class PageCommandDelivery {
     /** A live editor has the exact payload. On reopen use only the new session's durable index. */
     CompletionStage<Result<Optional<PageCommand>>> discover(AssetId asset) {
         var detached = PageCommand.detached(session, asset);
+        if (asset != null && writes != null) {
+            if (detached != null && planEntry == null && detached.step() == null) {
+                return CompletableFuture.completedFuture(PageResults.ok(Optional.of(detached)));
+            }
+            return writes.pending(planEntry, asset).thenApply(reply -> {
+                if (reply.status() != Status.OK) return PageResults.copyFailure(reply);
+                return PageResults.ok(reply.value().map(item -> new PageCommand(item.key(), item.submitted(), asset,
+                        null, planEntry == null ? null : planEntry.step(), null)));
+            });
+        }
         return detached != null ? CompletableFuture.completedFuture(PageResults.ok(Optional.of(detached)))
                 : recordedCommand(asset, null);
     }
@@ -69,6 +90,10 @@ final class PageCommandDelivery {
     void start(PageCommand original, PageDraftCoordinator coordinator) {
         drafts = coordinator;
         command = original;
+    }
+
+    CompletionStage<Result<PlanContext>> reportFailure() {
+        return writes.failed(planEntry, command.key(), command.mark(), terminal);
     }
 
     boolean sameDraft(Draft draft) {
