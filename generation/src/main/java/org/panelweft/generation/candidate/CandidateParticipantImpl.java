@@ -5,6 +5,7 @@ import java.util.Objects;
 import java.util.function.BiPredicate;
 
 import org.panelweft.api.Access;
+import org.panelweft.api.Adoption;
 import org.panelweft.api.CandidateCommand;
 import org.panelweft.api.CandidateId;
 import org.panelweft.api.Cleanup;
@@ -140,14 +141,77 @@ public final class CandidateParticipantImpl
 
     @Override
     public Result<Unit> lock(Write write, CandidateCommand expected) {
-        // B-S3-02 supplies the real adoption lock. Until then deny adoption.
-        return CandidateResults.failed(Code.STATE_CONFLICT, "候选采用锁定尚未接入");
+        if (write == null || expected == null) {
+            return CandidateResults.failed(Code.INVALID_ARGUMENT, "候选采用请求不完整");
+        }
+        if (!(expected instanceof Adoption adoption)) {
+            return CandidateResults.failed(Code.STATE_CONFLICT,
+                    "首版只允许候选采用，不允许候选清理");
+        }
+        try {
+            if (write.submitted() != null) {
+                return CandidateResults.failed(Code.INVALID_ARGUMENT,
+                        "候选采用不是草稿提交");
+            }
+            var selected = adoption.selected();
+            var source = selected.source();
+            CandidateRecord candidate = repository.findCandidate(write.session(),
+                    source.candidate());
+            if (candidate == null) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选不存在或不属于当前项目");
+            }
+            if (candidate.state() != CandidateRecord.State.AVAILABLE) {
+                return CandidateResults.failed(Code.STATE_CONFLICT, "候选当前状态不可采用");
+            }
+            if (candidate.revision() != selected.revision()) {
+                return CandidateResults.failed(Code.STATE_CONFLICT, "候选修订已变化，请重新预览");
+            }
+            if (candidate.resourceId() == null || candidate.access() != Access.AVAILABLE
+                    || !candidate.resourceId().equals(selected.image())) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选原图不可用或与选中的原图不一致");
+            }
+            Result<org.panelweft.api.CandidateView> view = views.assemble(write.session(),
+                    candidate);
+            if (view.status() != org.panelweft.api.Status.OK) {
+                return CandidateResults.copyFailure(view);
+            }
+            if (!view.value().equals(selected)) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选生成来源已变化，必须重新预览");
+            }
+            if (matchesImage != null
+                    && !matchesImage.test(candidate.resourceId(), candidate.downloadedSha256())) {
+                return CandidateResults.failed(Code.RESOURCE_UNREADABLE,
+                        "准备的原图与已保存的响应摘要不一致");
+            }
+            if (!repository.lockCandidateAdoption(write.session(), candidate.candidateId(),
+                    candidate.revision(), write.id())) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选修订或采用状态已变化");
+            }
+            return CandidateResults.ok(Unit.DONE);
+        } catch (RuntimeException failure) {
+            return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选采用核对失败");
+        }
     }
 
     @Override
     public Result<Unit> link(Write write, CandidateId candidate, Ref frame) {
-        // B-S3-03 supplies the formal adoption link. Until then do not write an association.
-        return CandidateResults.failed(Code.STATE_CONFLICT, "候选采用关联尚未接入");
+        if (write == null || candidate == null || frame == null) {
+            return CandidateResults.failed(Code.INVALID_ARGUMENT, "候选采用关联请求不完整");
+        }
+        try {
+            if (!repository.linkCandidateAdoption(write.session(), candidate, write.id(), frame,
+                    clock.instant(), "候选已采用")) {
+                return CandidateResults.failed(Code.STATE_CONFLICT,
+                        "候选采用关联失败或状态已变化");
+            }
+            return CandidateResults.ok(Unit.DONE);
+        } catch (RuntimeException failure) {
+            return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选采用关联失败");
+        }
     }
 
     @Override

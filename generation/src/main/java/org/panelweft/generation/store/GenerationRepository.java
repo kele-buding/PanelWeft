@@ -953,6 +953,53 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
+    /**
+     * Lock one AVAILABLE candidate for this adoption attempt inside the caller's transaction.
+     * adopt_operation_id is only a transaction-visible marker until link moves the candidate to
+     * ADOPTED in the same Core transaction; a rollback leaves no persistent ADOPTING state.
+     */
+    public boolean lockCandidateAdoption(Session session, CandidateId candidateId,
+                                         long expectedRevision, OperationId operationId) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        return sql().update("""
+                UPDATE gen_candidate SET adopt_operation_id=?, revision=revision+1
+                 WHERE candidate_id=? AND state='AVAILABLE' AND revision=?
+                   AND adopt_operation_id IS NULL AND access='AVAILABLE'
+                   AND resource_id IS NOT NULL AND retained_at IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, operationId.value().toString(), candidateId.value().toString(),
+                expectedRevision, session.project().value().toString()) == 1;
+    }
+
+    /**
+     * Finish adoption in the same transaction as Core's formal version and receipt. The
+     * candidate must still be AVAILABLE and carry exactly this adoption operation marker.
+     */
+    public boolean linkCandidateAdoption(Session session, CandidateId candidateId,
+                                         OperationId operationId, Ref frame, Instant adoptedAt,
+                                         String message) {
+        Objects.requireNonNull(session, "session");
+        Objects.requireNonNull(candidateId, "candidateId");
+        Objects.requireNonNull(operationId, "operationId");
+        Objects.requireNonNull(frame, "frame");
+        Objects.requireNonNull(adoptedAt, "adoptedAt");
+        Objects.requireNonNull(message, "message");
+        return sql().update("""
+                UPDATE gen_candidate SET state='ADOPTED',adopted_asset_id=?,
+                       adopted_version_id=?,adopted_at=?,message=?,revision=revision+1
+                 WHERE candidate_id=? AND state='AVAILABLE' AND adopt_operation_id=?
+                   AND access='AVAILABLE' AND resource_id IS NOT NULL
+                   AND adopted_asset_id IS NULL AND adopted_version_id IS NULL
+                   AND EXISTS(SELECT 1 FROM gen_task t
+                              WHERE t.task_id=gen_candidate.task_id AND t.project_id=?)
+                """, frame.asset().value().toString(), frame.version().value().toString(),
+                adoptedAt.toString(), message, candidateId.value().toString(),
+                operationId.value().toString(), session.project().value().toString()) == 1;
+    }
+
     /** User chose not to use a candidate; this only marks review, never deletes history. */
     public boolean markCandidateRejected(Session session, CandidateId candidateId,
                                          long expectedRevision, String message) {
