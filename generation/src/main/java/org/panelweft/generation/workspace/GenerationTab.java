@@ -7,6 +7,7 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.generation.plan.PlanContext;
+import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.task.*;
 import org.panelweft.ui.*;
 
@@ -32,6 +33,7 @@ final class GenerationTab extends StudioTab {
     private boolean edited;
     private long revision;
     private boolean planSubmitted;
+    private CandidateId submittedCandidate;
     private boolean planChanged;
     private int planRequest;
     private Runnable releasePlan = () -> {};
@@ -71,6 +73,26 @@ final class GenerationTab extends StudioTab {
             else if (at.view() == View.GENERATE && detail.kind() == Kind.SHOT) open(detail, List.of());
             else message.setText("入口版本类型不匹配");
         });
+    }
+
+    @Override public void activate(Location target) {
+        super.activate(target);
+        // A review may have finished while this tab kept the original preview.
+        var id = submittedCandidate;
+        if (id == null) return;
+        studio.transactions.read(at.session(), () -> studio.repository.findCandidate(at.session(), id))
+                .thenAcceptAsync(row -> {
+                    if (closed || !id.equals(submittedCandidate) || row == null) return;
+                    boolean rejected = row.state() == CandidateRecord.State.REJECTED;
+                    if (!rejected && row.state() != CandidateRecord.State.ADOPTED) return;
+                    submittedCandidate = null;
+                    var review = go(rejected ? "查看拒绝记录" : "查看采用记录", Icon.REVIEW, studio.task(row.taskId(), id));
+                    review.setId("generation-review");
+                    var links = new FlowPane(8, 6, review, go("查看原任务", Icon.CLOCK, studio.task(row.taskId(), null)));
+                    if (rejected) links.getChildren().add(go("重新规划", Icon.PLAN, studio.at(View.IMPACT, frame)));
+                    message.setText(rejected ? "唯一候选已拒绝，如需重绘请重新规划。" : "候选已采用，可查看正式成果。");
+                    resultBox.getChildren().setAll(new Picture(this, "候选 · " + CandidateTab.state(row)).load(row.resourceId()), links);
+                }, studio::runLater);
     }
 
     private void planTools(String title) {
@@ -455,6 +477,7 @@ final class GenerationTab extends StudioTab {
                 edited = false;
                 if (plan != null) {
                     planSubmitted = true;
+                    submittedCandidate = result.value().source().candidate();
                     planHeader(at.plan(), at.step(), "任务 " + shortId(job.value()) + " · 已生成候选");
                     preview.setDisable(true);
                 }

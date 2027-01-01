@@ -183,7 +183,9 @@ final class CandidateTab extends StudioTab {
                             : prior.input().equals(input.input()) ? "沿用" : "更新";
                     origins.add(input.position() + " · " + origin);
                 }
-                basis.setText(String.join("　", origins));
+                var pending = context.step().state() != StepState.AWAITING_ACCEPTANCE;
+                basis.setText((pending ? "原候选已生成，计划状态尚未同步。确认采用时将先核对并尝试恢复，不会重新调用模型。\n" : "")
+                        + String.join("　", origins));
             }
             controls();
         }, studio::runLater);
@@ -242,17 +244,17 @@ final class CandidateTab extends StudioTab {
                     confirm("标记不采用", review.step() == null ? "保留原图与生成记录，此候选将不能再采用。" :
                             "这是本步骤唯一候选。标记后保留原图和记录，后续页面继续等待。需要重绘时请从变更清单重新规划。", this::reject)));
         } else if (review.plan() != null && review.row().state() == CandidateRecord.State.REJECTED) {
-            var replan = go("重新规划", Icon.PLAN, studio.at(View.IMPACT, null));
+            var replan = go("重新规划", Icon.PLAN, studio.at(View.IMPACT, review.view().source().originalFrame()));
             replan.setId("candidate-replan");
             actions.getItems().add(replan);
-            message.setText("候选已拒绝，原计划未完成。请从变更清单选择目标，再创建新计划重绘。");
+            message.setText("唯一候选已拒绝，不能继续采用。原计划和历史已保留。如需重绘，请从影响清单重新规划。");
         }
         actions.getItems().addAll(reload, go("所属任务", Icon.CLOCK, studio.task(at.task(), null)));
     }
 
     private void reject() {
         busy(true);
-        studio.adoption.reject(review).whenCompleteAsync((result, error) -> {
+        studio.reject(review).whenCompleteAsync((result, error) -> {
             if (closed) return;
             busy(false);
             if (error != null || result == null) message.setText("状态待核对，请重新读取");
@@ -269,7 +271,8 @@ final class CandidateTab extends StudioTab {
         var selected = review;
         var target = name.getText().strip();
         var changes = note.getText();
-        confirm(title, target + "\n" + changes + (previous == null ? "" :
+        var sync = selected.step() == null ? "" : "\n将先核对原候选和计划，必要时恢复就绪反馈，不会重新调用模型。";
+        confirm(title, target + "\n" + changes + sync + (previous == null ? "" :
                 "\n已核实上方差异，继续使用生成时的实际输入版本。") + "\n确认采用并写入？", () -> {
             if (previous != check || selected != review || !target.equals(name.getText().strip())
                     || !changes.equals(note.getText())) return;
@@ -278,7 +281,7 @@ final class CandidateTab extends StudioTab {
             if (review.step() == null) submit.run();
             else {
                 busy(true);
-                studio.plans.ready(at.task(), at.candidate()).whenCompleteAsync((reply, error) -> {
+                studio.plans.restoreReady(at.task(), at.candidate()).whenCompleteAsync((reply, error) -> {
                     if (closed) return;
                     busy(false);
                     if (error != null || reply == null) message.setText("无法核实计划步骤，请核对原任务");

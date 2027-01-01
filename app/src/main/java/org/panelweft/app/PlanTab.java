@@ -26,8 +26,8 @@ final class PlanTab extends EvidenceTab {
             new javafx.animation.PauseTransition(javafx.util.Duration.millis(100));
     private final EvidenceRead captions = reader();
     private final Button more = flat("加载更多", Icon.DOWN, () -> list(false));
-    private final EvidencePages<Plan> pages = new EvidencePages<>(this, more::setDisable);
-    private final TableView<Plan> plans = new TableView<>();
+    private final EvidencePages<PlanReview> pages = new EvidencePages<>(this, more::setDisable);
+    private final TableView<PlanReview> plans = new TableView<>();
     private final TableView<Step> steps = new TableView<>();
     private final Map<UUID, String> times = new HashMap<>();
     private final VBox inspector = new VBox(9);
@@ -38,6 +38,7 @@ final class PlanTab extends EvidenceTab {
     PlanEditor editor() { return editor.get(); }
     ReadOnlyObjectProperty<PlanEditor> editorProperty() { return editor.getReadOnlyProperty(); }
     private Plan plan;
+    private PlanReview review;
     private UUID focus;
     private boolean visible;
     private boolean reconciling;
@@ -73,14 +74,6 @@ final class PlanTab extends EvidenceTab {
         return plan.ordered().stream().filter(s -> s.state() == StepState.DONE).count() + " / " + plan.ordered().size();
     }
 
-    static String summary(Plan plan) {
-        var groups = plan.ordered().stream().collect(Collectors.groupingBy(Step::state, Collectors.counting()));
-        if (groups.getOrDefault(StepState.DONE, 0L) == plan.ordered().size()) return "全部完成";
-        return List.of(StepState.READY, StepState.RUNNING, StepState.AWAITING_ACCEPTANCE,
-                StepState.BLOCKED, StepState.WAITING).stream().filter(groups::containsKey)
-                .map(key -> state(key) + " " + groups.get(key)).collect(Collectors.joining("  ·  "));
-    }
-
     static String work(Work work) {
         return switch (work) {
             case GENERATE -> "重新生成";
@@ -100,19 +93,19 @@ final class PlanTab extends EvidenceTab {
         };
     }
 
-    private String targets(Plan item) {
-        return item.ordered().stream().map(s -> name(s.spec().base())).collect(Collectors.joining("、"));
+    private String targets(PlanReview item) {
+        return item.plan().ordered().stream().map(s -> name(s.spec().base())).collect(Collectors.joining("、"));
     }
 
     private void setupList() {
         plans.setId("plans");
         plans.getColumns().add(column("更新范围", 320, 96, p -> text(targets(p)), this::targets));
-        var date = column("创建时间", 154, 132, (Plan p) -> text(times.getOrDefault(p.id(), "读取中…"), "muted"),
-                p -> p.id().toString());
+        var date = column("创建时间", 154, 132, (PlanReview p) -> text(times.getOrDefault(p.plan().id(), "读取中…"), "muted"),
+                p -> p.plan().id().toString());
         date.visibleProperty().bind(root.widthProperty().greaterThan(630));
         plans.getColumns().add(date);
-        plans.getColumns().add(column("完成", 78, 58, p -> text(progress(p)), PlanTab::progress));
-        plans.getColumns().add(column("下一步", 242, 94, p -> text(summary(p), "issue-change"), PlanTab::summary));
+        plans.getColumns().add(column("完成", 78, 58, p -> text(progress(p.plan())), p -> progress(p.plan())));
+        plans.getColumns().add(column("下一步", 242, 94, p -> text(p.summary(), "issue-change"), PlanReview::summary));
         plans.setPlaceholder(text("从影响清单勾选需要更新的成稿，再创建预案", "muted"));
         plans.setOnMouseClicked(e -> { if (e.getClickCount() == 2) openSelected(); });
         plans.setOnKeyPressed(e -> { if (e.getCode() == javafx.scene.input.KeyCode.ENTER) openSelected(); });
@@ -120,7 +113,7 @@ final class PlanTab extends EvidenceTab {
 
     private void openSelected() {
         var selected = plans.getSelectionModel().getSelectedItem();
-        if (selected != null) showPlan(selected.id(), null);
+        if (selected != null) showPlan(selected.plan().id(), null);
     }
 
     private void showPlan(UUID plan, UUID step) {
@@ -143,13 +136,14 @@ final class PlanTab extends EvidenceTab {
         }
         status.setText("正在读取计划…");
         var selected = plans.getSelectionModel().getSelectedItem();
-        pages.read(reset, runtime.plans()::list, batch -> batch.stream().flatMap(p -> p.ordered().stream())
+        pages.read(reset, host.planReviews()::list, batch -> batch.stream().flatMap(p -> p.plan().ordered().stream())
                 .map(s -> s.spec().base()).collect(Collectors.toSet()), (batch, names) -> {
             if (reset) plans.getItems().clear();
             labels.putAll(names);
             plans.getItems().addAll(batch.items());
             more.setVisible(pages.more());
-            for (var item : batch.items()) {
+            for (var row : batch.items()) {
+                var item = row.plan();
                 if (times.containsKey(item.id())) continue;
                 runtime.plans().created(query(), item.id()).thenAcceptAsync(at -> {
                     if (!alive()) return;
@@ -157,7 +151,7 @@ final class PlanTab extends EvidenceTab {
                     plans.refresh();
                 }, Platform::runLater);
             }
-            if (selected != null) plans.getItems().stream().filter(p -> p.id().equals(selected.id()))
+            if (selected != null) plans.getItems().stream().filter(p -> p.plan().id().equals(selected.plan().id()))
                     .findFirst().ifPresent(plans.getSelectionModel()::select);
             if (plans.getSelectionModel().isEmpty()) plans.getSelectionModel().selectFirst();
             status.setText("已加载 " + plans.getItems().size() + " 项计划    ·    仅正式结果计入完成数");
@@ -168,12 +162,12 @@ final class PlanTab extends EvidenceTab {
         steps.setId("plan-steps");
         steps.getColumns().add(column("目标原稿", 240, 85, s -> asset(s.spec().base()), s -> name(s.spec().base())));
         steps.getColumns().add(column("操作", 126, 78, s -> text(work(s.spec().work())), s -> work(s.spec().work())));
-        steps.getColumns().add(column("状态", 132, 86, s -> text(state(s.state()), switch (s.state()) {
+        steps.getColumns().add(column("状态", 132, 86, s -> text(review.label(s), switch (s.state()) {
             case BLOCKED -> "issue-danger";
             case DONE -> "issue-done";
             case WAITING -> "muted";
             default -> "issue-change";
-        }), s -> state(s.state())));
+        }), s -> review.label(s)));
         var result = column("正式结果 / 前置", 260, 110, (Step s) -> text(outcome(s)), this::outcome);
         result.visibleProperty().bind(root.widthProperty().greaterThan(495));
         steps.getColumns().add(result);
@@ -195,6 +189,14 @@ final class PlanTab extends EvidenceTab {
 
     private String outcome(Step item) {
         if (item.result() != null) return name(item.result());
+        if (review.rejected(item) != null) return "唯一候选已拒绝，需重新规划";
+        if (review.unsynced(item)) return "原候选已生成，需核对原任务";
+        for (var input : item.spec().inputs()) {
+            var parent = index.get(input.predecessor());
+            if (parent != null && review.rejected(parent) != null) {
+                return "缺少正式前置成果 · " + name(parent.spec().base()) + " 的候选已拒绝";
+            }
+        }
         if (item.message() != null) {
             for (var input : item.spec().inputs()) {
                 var parent = index.get(input.predecessor());
@@ -224,7 +226,8 @@ final class PlanTab extends EvidenceTab {
         // the incoming revision and could otherwise be silently cancelled by inspect().
         inspector.setDisable(true);
         status.setText("正在核对计划…");
-        read.start(q -> runtime.plans().get(q, id), item -> {
+        read.start(q -> host.planReviews().get(q, id), checked -> {
+            var item = checked.plan();
             Set<Ref> refs = new LinkedHashSet<>();
             for (var step : item.ordered()) {
                 refs.add(step.spec().base());
@@ -234,11 +237,12 @@ final class PlanTab extends EvidenceTab {
             captions.start(q -> runtime.display().captions(q, refs), names -> {
                 labels.putAll(names);
                 plan = item;
+                review = checked;
                 index.clear();
                 for (var step : plan.ordered()) index.put(step.spec().id(), step);
                 heading.setText("计划 " + id.toString().substring(0, 8) + "    ·    已完成 " + progress(plan)
-                        + (PlansPanel.completed(plan) ? "" : "    ·    " + summary(plan)));
-                heading.setTooltip(new Tooltip("计划 " + id + "  ·  " + summary(plan)));
+                        + (PlansPanel.completed(plan) ? "" : "    ·    " + review.summary()));
+                heading.setTooltip(new Tooltip("计划 " + id + "  ·  " + review.summary()));
                 host.title(this, "计划 · " + name(item.ordered().getFirst().spec().base()));
                 var chosen = focus == null ? null : index.get(focus);
                 if (chosen == null) chosen = plan.ordered().stream().filter(s -> s.state() == StepState.READY)
@@ -284,6 +288,22 @@ final class PlanTab extends EvidenceTab {
             edit.setId("plan-page-export");
             inspector.getChildren().add(edit);
         }
+        if (review.rejected(step) != null || review.unsynced(step)) {
+            var rejected = review.rejected(step) != null;
+            var status = text(rejected
+                    ? "唯一候选已拒绝，无法继续采用。后续步骤缺少正式前置成果。如需再次生成，请重新规划。"
+                    : "原候选已生成，计划状态尚未同步。请核对原任务，恢复后可继续采用，不会重新调用模型。",
+                    "issue-change");
+            status.setWrapText(true);
+            status.setId("plan-review-status");
+            var row = line(status);
+            if (rejected) {
+                var replan = flat("重新规划", Icon.PLAN, () -> open(View.IMPACT, step.spec().base()));
+                replan.setId("plan-replan");
+                row.getChildren().add(replan);
+            }
+            inspector.getChildren().add(row);
+        }
         if (step.message() != null) {
             var reason = text(outcome(step), step.state() == StepState.BLOCKED ? "issue-danger" : "muted");
             reason.setWrapText(true);
@@ -312,7 +332,7 @@ final class PlanTab extends EvidenceTab {
                         steps.getSelectionModel().select(parent);
                         steps.scrollTo(parent);
                     });
-                    refs.getChildren().add(line(text(position + "前置", "muted"), jump, text(state(parent.state())),
+                    refs.getChildren().add(line(text(position + "前置", "muted"), jump, text(review.label(parent)),
                             ref == null ? text("等待正式版本", "muted") : assetLink(ref)));
                 }
             }
@@ -327,7 +347,7 @@ final class PlanTab extends EvidenceTab {
             var task = flat("任务详情", Icon.CLOCK, () -> route(View.TASK, step, null));
             var row = line(text("任务 " + step.task().value().toString().substring(0, 6)
                     + " · 第 " + step.attempt() + " 次尝试", "muted"), task);
-            if (step.state() != StepState.DONE) row.getChildren().add(
+            if (step.state() != StepState.DONE && review.rejected(step) == null) row.getChildren().add(
                     flat("核对原任务", Icon.REFRESH, () -> reconcile(step)));
             inspector.getChildren().add(row);
         }
@@ -339,7 +359,9 @@ final class PlanTab extends EvidenceTab {
         if (step.task() == null && step.state() == StepState.BLOCKED && step.spec().work() == Work.GENERATE) {
             return "核对原因";
         }
-        if (step.task() != null) return step.state() == StepState.AWAITING_ACCEPTANCE ? "查看候选" : "打开原任务";
+        if (review.rejected(step) != null) return "查看拒绝记录";
+        if (step.task() != null) return step.state() == StepState.AWAITING_ACCEPTANCE
+                && review.candidates().containsKey(step.task()) ? "查看候选" : "打开原任务";
         return switch (step.spec().work()) {
             case GENERATE -> "前往生成";
             case REPLACE -> switch (step.state()) {
@@ -362,7 +384,10 @@ final class PlanTab extends EvidenceTab {
             else replace(step); // Standalone Core host without a generation participant.
             return;
         }
-        if (step.task() != null) { route(View.TASK, step, null); return; }
+        if (step.task() != null) {
+            route(review.rejected(step) != null ? View.CANDIDATE : View.TASK, step, null);
+            return;
+        }
         if (step.spec().work() == Work.GENERATE && step.state() == StepState.BLOCKED) {
             open(View.IMPACT, step.spec().base());
             return;
@@ -385,7 +410,8 @@ final class PlanTab extends EvidenceTab {
         BooleanSupplier current = () -> visible && alive() && routing == token && plan == seen
                 && step.spec().id().equals(focus);
         host.open(new Location(view, session, ref == null ? null : ref.asset(), ref, null, null,
-                null, null, step.task(), null, id, step.spec().id()), seen.revision(), current).thenAccept(result -> {
+                null, null, step.task(), view == View.CANDIDATE ? review.rejected(step) : null,
+                id, step.spec().id()), seen.revision(), current).thenAccept(result -> {
             if (current.getAsBoolean() && result.status() != Status.OK) failed(result.problem().code());
         });
     }
@@ -513,7 +539,7 @@ final class PlanTab extends EvidenceTab {
         return switch (task.state()) {
             case SUCCEEDED -> task.available() == 0
                     ? FxWorkbench.failure(Code.STATE_CONFLICT, "没有可采用的候选，请查看原任务或从影响清单重新规划。")
-                    : workflow.ready(task.task()).thenApply(PlanTab::outcomeOnly);
+                    : workflow.restoreReady(task.task(), null).thenApply(PlanTab::outcomeOnly);
             case FAILED, CANCELLED -> workflow.reconcileFailed(task.task()).thenApply(PlanTab::outcomeOnly);
             case UNCERTAIN -> runtime.plans().uncertain(session, id, key, task.task(), task.attempt(), seen.revision());
             case RUNNING, CANCELLING -> runtime.plans().resumeTracking(

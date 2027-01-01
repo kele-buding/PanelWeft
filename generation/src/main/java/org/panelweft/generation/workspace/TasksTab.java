@@ -64,16 +64,31 @@ final class TasksTab extends StudioTab {
                     || task.state() == TaskState.UNCERTAIN) {
                 body.getChildren().add(wrap("若步骤仍在执行，请打开关联计划，选择“核对原任务”同步步骤状态。"));
             }
+            var candidate = history.attempts().stream()
+                    .filter(row -> row.attempt().attemptNo() == task.currentAttemptNo())
+                    .map(TaskHistory.Attempt::candidate).filter(Objects::nonNull).findFirst().orElse(null);
             var state = wrap("读取计划步骤…");
+            state.setId("task-plan-status");
             body.getChildren().add(state);
             studio.plans.read(new Location(View.GENERATE, at.session(), task.shot().asset(), task.shot(), null,
                     null, null, null, null, null, task.planId(), task.planStepId()))
                     .whenCompleteAsync((reply, error) -> {
                         if (closed || token != stamp) return;
                         if (error != null || reply == null) state.setText("无法核实步骤，请刷新或打开关联计划");
-                        else state.setText(reply.status() == Status.OK ?
-                                "计划步骤 · " + state(reply.value().step().state()) + "　" +
-                                Objects.requireNonNullElse(reply.value().step().message(), "") : reply.problem().message());
+                        else if (reply.status() != Status.OK) state.setText(reply.problem().message());
+                        else {
+                            var step = reply.value().step();
+                            if (!task.taskId().equals(step.task()) || !Objects.equals(task.currentAttemptNo(), step.attempt())) {
+                                state.setText("任务或尝试已变化，请返回计划核对。");
+                            } else if (candidate != null && candidate.state() == CandidateRecord.State.REJECTED) {
+                                state.setText("唯一候选已拒绝。原计划未完成，后续步骤缺少正式前置成果。如需重绘，请重新规划。");
+                            } else if (candidate != null && candidate.state() == CandidateRecord.State.AVAILABLE
+                                    && step.state() == StepState.RUNNING) {
+                                state.setText("原候选已生成，计划状态尚未同步。点击「核对步骤就绪」尝试恢复，"
+                                        + "不会重新调用模型。恢复成功后可继续采用原候选。");
+                            } else state.setText("计划步骤 · " + state(step.state()) + "　"
+                                    + Objects.requireNonNullElse(step.message(), ""));
+                        }
                     }, studio::runLater);
         }
         for (var row : history.attempts()) {
@@ -84,12 +99,14 @@ final class TasksTab extends StudioTab {
             for (var send : row.sends()) body.getChildren().add(wrap(TaskHistory.usage(send.call())));
             if (image != null && image.resourceId() != null) {
                 body.getChildren().add(new Picture(this, CandidateTab.state(image)).load(image.resourceId()));
-                var view = go("查看候选", Icon.REVIEW, studio.task(task.taskId(), image.candidateId()));
+                boolean rejected = task.planId() != null && image.state() == CandidateRecord.State.REJECTED;
+                var view = go(rejected ? "查看拒绝记录" : "查看候选", Icon.REVIEW, studio.task(task.taskId(), image.candidateId()));
                 view.setId("task-review");
                 actions.getItems().addFirst(view);
-                if (task.planId() != null && image.state() == CandidateRecord.State.REJECTED) {
-                    body.getChildren().add(wrap("原候选已标记不采用。需重绘时从变更清单重新规划，原任务仍保留。"));
-                    body.getChildren().add(go("重新规划", Icon.PLAN, studio.at(View.IMPACT, null)));
+                if (rejected && attempt.attemptNo() == task.currentAttemptNo()) {
+                    var replan = go("重新规划", Icon.PLAN, studio.at(View.IMPACT, task.originalFrame()));
+                    replan.setId("task-replan");
+                    actions.getItems().add(replan);
                 }
                 if (image.adoptedAssetId() != null) actions.getItems().add(go("正式成果", Icon.IMAGE,
                         studio.at(View.FRAME, new Ref(image.adoptedAssetId(), image.adoptedVersionId()))));
@@ -167,7 +184,7 @@ final class TasksTab extends StudioTab {
         }
         if (task.planId() != null && row.candidate() != null
                 && row.candidate().state() == CandidateRecord.State.AVAILABLE) {
-            actions.getItems().add(Ui.button("核对步骤就绪", Icon.PLAN, () -> run(studio.plans.ready(taskId))));
+            actions.getItems().add(Ui.button("核对步骤就绪", Icon.PLAN, () -> run(studio.plans.restoreReady(taskId, null))));
         }
     }
 
