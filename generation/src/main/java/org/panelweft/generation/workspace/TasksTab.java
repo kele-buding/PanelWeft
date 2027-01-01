@@ -59,9 +59,7 @@ final class TasksTab extends StudioTab {
         body.getChildren().setAll(wrap(service(task.endpoint()) + " · " + output(task.parameters())),
                 wrap("创建 " + date(task.createdAt()) + "　更新 " + date(task.updatedAt())));
         if (task.planId() != null) {
-            var plan = new Location(View.PLAN, at.session(), null, null, null, null, null, null,
-                    null, null, task.planId(), task.planStepId());
-            actions.getItems().add(go("关联计划", Icon.PLAN, plan));
+            planHeader(task.planId(), task.planStepId(), "任务 " + shortId(task.taskId().value()));
             if (task.state() == TaskState.FAILED || task.state() == TaskState.CANCELLED
                     || task.state() == TaskState.UNCERTAIN) {
                 body.getChildren().add(wrap("若步骤仍在执行，请打开关联计划，选择“核对原任务”同步步骤状态。"));
@@ -74,7 +72,7 @@ final class TasksTab extends StudioTab {
                         if (closed || token != stamp) return;
                         if (error != null || reply == null) state.setText("无法核实步骤，请刷新或打开关联计划");
                         else state.setText(reply.status() == Status.OK ?
-                                "计划步骤 · " + reply.value().step().state() + "　" +
+                                "计划步骤 · " + state(reply.value().step().state()) + "　" +
                                 Objects.requireNonNullElse(reply.value().step().message(), "") : reply.problem().message());
                     }, studio::runLater);
         }
@@ -89,6 +87,10 @@ final class TasksTab extends StudioTab {
                 var view = go("查看候选", Icon.REVIEW, studio.task(task.taskId(), image.candidateId()));
                 view.setId("task-review");
                 actions.getItems().addFirst(view);
+                if (task.planId() != null && image.state() == CandidateRecord.State.REJECTED) {
+                    body.getChildren().add(wrap("原候选已标记不采用。需重绘时从变更清单重新规划，原任务仍保留。"));
+                    body.getChildren().add(go("重新规划", Icon.PLAN, studio.at(View.IMPACT, null)));
+                }
                 if (image.adoptedAssetId() != null) actions.getItems().add(go("正式成果", Icon.IMAGE,
                         studio.at(View.FRAME, new Ref(image.adoptedAssetId(), image.adoptedVersionId()))));
             }

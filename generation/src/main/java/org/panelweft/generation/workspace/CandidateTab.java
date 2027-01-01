@@ -19,12 +19,18 @@ final class CandidateTab extends StudioTab {
     private int read;
     private int refresh;
     private final Runnable unsubscribe;
+    private final Runnable releaseSources;
+    private final Label basis = wrap("");
+    private boolean planReady;
+    private int basisRead;
     private Review review;
     private Delivery check;
 
     CandidateTab(GenerationWorkspace studio, Location at) {
         super(studio, at);
         unsubscribe = studio.listen(this::refreshReview);
+        releaseSources = studio.onSources(this::refreshReview);
+        basis.setId("candidate-plan-basis");
         name.setId("candidate-name");
         name.setPromptText("正式画格名称");
         note.setPromptText("变更说明（选填）");
@@ -77,8 +83,11 @@ final class CandidateTab extends StudioTab {
         var before = review;
         show(studio.adoption.review(at.candidate()), () -> token == refresh && active && !busy && before == review,
                 current -> {
-                    if (!matches(current) || before.row().equals(current.row())
-                            && java.util.Objects.equals(before.pending(), current.pending())) return;
+                    if (!matches(current)) return;
+                    if (before.equals(current)) {
+                        inspectPlan();
+                        return;
+                    }
                     check = null;
                     review = current;
                     render();
@@ -100,6 +109,7 @@ final class CandidateTab extends StudioTab {
 
     @Override public void close() {
         unsubscribe.run();
+        releaseSources.run();
         super.close();
     }
 
@@ -123,6 +133,12 @@ final class CandidateTab extends StudioTab {
                         read("任务 " + at.task().value() + "\n候选 " + at.candidate().value()
                                 + "\n尝试 " + source.attempt() + " · 修订 " + row.revision(), 3))));
         compare(review.comparisons());
+        if (review.plan() != null) {
+            planHeader(review.plan(), review.step(), "任务 " + shortId(at.task().value()));
+            body.getChildren().add(2, basis);
+            planReady = false;
+            inspectPlan();
+        }
         if (row.state() == CandidateRecord.State.AVAILABLE) {
             if (!edited) {
                 var target = review.comparisons().stream().filter(Comparison::target).findFirst();
@@ -134,6 +150,43 @@ final class CandidateTab extends StudioTab {
         } else edited = false;
         message.setText(review.blocked() == null ? "请核对实际用版。采用会保留历史引用" : review.blocked());
         controls();
+    }
+
+    private void inspectPlan() {
+        if (review.plan() == null) return;
+        int ticket = ++basisRead;
+        if (review.pending() != null || review.row().state() != CandidateRecord.State.AVAILABLE) {
+            basis.setManaged(false);
+            basis.setVisible(false);
+            return;
+        }
+        var selected = review;
+        basis.setVisible(true);
+        basis.setManaged(true);
+        if (basis.getText().isBlank()) basis.setText("核对原输入和步骤…");
+        studio.plans.inspectCandidate(at.task(), at.candidate()).whenCompleteAsync((reply, error) -> {
+            if (closed || ticket != basisRead || selected != review || busy) return;
+            planReady = error == null && reply != null && reply.status() == Status.OK
+                    && selected.plan().equals(reply.value().plan().id())
+                    && selected.step().equals(reply.value().step().spec().id());
+            if (!planReady) {
+                basis.setText(reply == null || reply.problem() == null
+                        ? "无法核实计划，请返回原步骤重读" : reply.problem().message());
+            } else {
+                var context = reply.value();
+                var origins = new java.util.ArrayList<String>();
+                for (int i = 0; i < context.inputs().size(); i++) {
+                    var input = context.inputs().get(i);
+                    var prior = context.target().effective().get(i);
+                    var predecessor = context.step().spec().inputs().get(i).predecessor();
+                    var origin = predecessor != null ? "前置成果 " + shortId(predecessor)
+                            : prior.input().equals(input.input()) ? "沿用" : "更新";
+                    origins.add(input.position() + " · " + origin);
+                }
+                basis.setText(String.join("　", origins));
+            }
+            controls();
+        }, studio::runLater);
     }
 
     static String state(CandidateRecord row) {
@@ -184,10 +237,15 @@ final class CandidateTab extends StudioTab {
             var accept = Ui.button(check == null ? "采用候选" : "确认差异并采用", Icon.CHECK, this::adopt);
             accept.setId("candidate-adopt");
             accept.getStyleClass().add("primary");
-            accept.setDisable(review.blocked() != null);
+            accept.setDisable(review.blocked() != null || review.step() != null && !planReady);
             actions.getItems().addAll(accept, Ui.button("不采用", Icon.CLOSE, () ->
                     confirm("标记不采用", review.step() == null ? "保留原图与生成记录，此候选将不能再采用。" :
-                            "原图与生成记录将保留。这是本步骤唯一候选，标记后不能再采用，后续页面仍将等待。", this::reject)));
+                            "这是本步骤唯一候选。标记后保留原图和记录，后续页面继续等待。需要重绘时请从变更清单重新规划。", this::reject)));
+        } else if (review.plan() != null && review.row().state() == CandidateRecord.State.REJECTED) {
+            var replan = go("重新规划", Icon.PLAN, studio.at(View.IMPACT, null));
+            replan.setId("candidate-replan");
+            actions.getItems().add(replan);
+            message.setText("候选已拒绝，原计划未完成。请从变更清单选择目标，再创建新计划重绘。");
         }
         actions.getItems().addAll(reload, go("所属任务", Icon.CLOCK, studio.task(at.task(), null)));
     }
@@ -220,7 +278,7 @@ final class CandidateTab extends StudioTab {
             if (review.step() == null) submit.run();
             else {
                 busy(true);
-                studio.plans.ready(at.task()).whenCompleteAsync((reply, error) -> {
+                studio.plans.ready(at.task(), at.candidate()).whenCompleteAsync((reply, error) -> {
                     if (closed) return;
                     busy(false);
                     if (error != null || reply == null) message.setText("无法核实计划步骤，请核对原任务");

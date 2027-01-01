@@ -32,6 +32,10 @@ final class GenerationTab extends StudioTab {
     private boolean edited;
     private long revision;
     private boolean planSubmitted;
+    private boolean planChanged;
+    private int planRequest;
+    private Runnable releasePlan = () -> {};
+    private Runnable releaseSources = () -> {};
     private ServiceSetting setting;
     private PlanContext plan;
     private final Label model = wrap("");
@@ -47,8 +51,10 @@ final class GenerationTab extends StudioTab {
             message.setText("生成设置或探测结果已变化，请重新预览");
         });
         if (at.plan() != null) {
-            message.setText("核对计划及前置步骤…");
-            show(studio.plans.read(at), this::planned);
+            releasePlan = studio.listen(() -> readPlan(false));
+            releaseSources = studio.onSources(() -> readPlan(false));
+            planTools("核对中");
+            readPlan(true);
             return;
         }
         if (at.exact() == null) {
@@ -67,24 +73,108 @@ final class GenerationTab extends StudioTab {
         });
     }
 
+    private void planTools(String title) {
+        var refresh = Ui.button("重读计划", Icon.REFRESH, () -> readPlan(true));
+        refresh.setId("generation-reread");
+        planHeader(at.plan(), at.step(), title, refresh);
+    }
+
+    /** New invalidations can only revoke a preview. The user's prompt and options stay in place. */
+    private void readPlan(boolean requested) {
+        if (closed || busy || planSubmitted || !requested && plan == null) return;
+        int ticket = ++planRequest;
+        if (requested) {
+            invalidate();
+            message.setText("核对计划及前置步骤…");
+        }
+        studio.plans.read(at).whenCompleteAsync((reply, error) -> {
+            if (closed || busy || planSubmitted || ticket != planRequest) return;
+            if (error != null || reply == null || reply.status() != Status.OK) {
+                invalidate();
+                planChanged = true;
+                preview.setDisable(true);
+                message.setText(reply == null ? "无法核实原依据，请重读计划" : reply.problem().message());
+                planTools("请核对原依据");
+                return;
+            }
+            var current = reply.value();
+            if (!requested && current.equals(plan)) return;
+            invalidate();
+            if (shot != null && (!current.inputs().equals(plan.inputs())
+                    || !current.originalFrame().equals(frame))) {
+                planChanged = true;
+                preview.setDisable(true);
+                message.setText("原目标或输入已改变，请返回计划确认，原补充文字已保留");
+                return;
+            }
+            planChanged = false;
+            planned(current);
+        }, studio::runLater);
+    }
+
     private void planned(PlanContext context) {
         plan = context;
+        planTools("修订 " + plan.plan().revision() + " · " + state(plan.step().state()));
         if (!plan.canGenerate()) {
-            message.setText("步骤 " + plan.step().state() + " · "
-                    + Objects.requireNonNullElse(plan.step().message(), "请核对原任务与前置成果"));
+            planChanged = true;
+            preview.setDisable(true);
+            message.setText(Objects.requireNonNullElse(plan.step().message(), "请核对原任务与前置成果"));
             if (plan.task() != null) {
                 var bound = go("核对已绑定任务", Icon.CLOCK, studio.task(plan.task(), null));
                 bound.setId("plan-existing-task");
-                body.getChildren().add(bound);
+                resultBox.getChildren().setAll(bound);
+                if (shot == null) body.getChildren().setAll(resultBox);
             }
+            return;
+        }
+        if (shot != null) {
+            resultBox.getChildren().clear();
+            preview.setDisable(inputs.blocked());
+            message.setText("已重读计划，请重新预览并核对后确认");
             return;
         }
         frame = plan.originalFrame();
         frameTitle = caption(plan.target());
-        show(studio.assets.detail(studio.query(), plan.shot()), item -> {
-            if (item.info().ref().equals(plan.shot())) open(item, plan.inputs());
+        show(studio.assets.detail(studio.query(), context.shot()), () -> plan == context && !planChanged, item -> {
+            if (item.info().ref().equals(context.shot())) open(item, context.inputs());
             else message.setText("计划分镜版本不匹配");
         });
+    }
+
+    /** Show the origin at this exact use and position, even if another position uses the same asset. */
+    Label inputLabel(Link link, String title) {
+        var label = wrap(title);
+        if (plan == null) return label;
+        int index = plan.inputs().indexOf(link);
+        if (index < 0) return label;
+        var requirement = plan.step().spec().inputs().get(index);
+        var old = plan.target().effective().get(index).input();
+        if (old.equals(link.input())) {
+            label.setText("沿用 · " + title);
+            return label;
+        }
+        String prefix = requirement.predecessor() == null ? "更新" : "前置成果 " + shortId(requirement.predecessor());
+        label.setText(prefix + " · " + title);
+        studio.assets.detail(studio.query(), old).thenAcceptAsync(reply -> {
+            if (!closed && reply.status() == Status.OK && reply.value().info().ref().equals(old)) {
+                label.setText(prefix + " · 原 V" + reply.value().info().versionNumber() + " → " + title);
+            }
+        }, studio::runLater);
+        return label;
+    }
+
+    private void framePlan(GenerationSource source, Ref version) {
+        studio.transactions.read(at.session(), () -> {
+            var row = studio.repository.findCandidate(at.session(), source.candidate());
+            if (row == null || !row.taskId().equals(source.task())
+                    || !version.asset().equals(row.adoptedAssetId())
+                    || !version.version().equals(row.adoptedVersionId())) return null;
+            return studio.repository.findTask(at.session(), source.task());
+        }).thenAcceptAsync(task -> {
+            if (!closed && task != null && task.planId() != null) {
+                planHeader(task.planId(), task.planStepId(), "正式成果");
+            }
+        }, studio::runLater);
     }
 
     private void frame(Detail detail) {
@@ -99,6 +189,7 @@ final class GenerationTab extends StudioTab {
         var provenance = new FlowPane(8, 4);
         if (source != null) provenance.getChildren().add(go("来源分镜", Icon.SHOT, studio.at(View.HISTORY, source)));
         if (original != null) {
+            framePlan(original, frame);
             provenance.getChildren().addAll(
                     go("生成任务", Icon.CLOCK, studio.task(original.task(), null)),
                     go("原候选", Icon.REVIEW, studio.task(original.task(), original.candidate())));
@@ -166,16 +257,28 @@ final class GenerationTab extends StudioTab {
         source = originals.isEmpty() ? defaultSource(inputs) : originals.getFirst();
         entry = plan == null ? studio.at(View.GENERATE, detail.info().ref()) : at;
         body.getChildren().clear();
-        body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
-        if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
-                new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
+        if (plan != null) {
+            var original = new Picture(this, "原画格").from(frame);
+            original.compact();
+            var identity = new VBox(6, Ui.label("重绘目标", "section"), wrap(frameTitle), links(frame),
+                    Ui.label("来源分镜", "section"), inputLabel(source, caption(shot)), links(shot.info().ref()));
+            HBox.setHgrow(identity, Priority.ALWAYS);
+            body.getChildren().add(new HBox(16, original, identity));
+        } else {
+            body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
+            if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
+                    new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
+        }
         this.inputs = new GenerationInputs(this, plan != null);
         var context = new VBox(8, this.inputs);
         for (var input : inputs) {
             if (input.use() != Use.SOURCE) this.inputs.add(input, allowed(input));
         }
-        for (var input : shot.effective()) this.inputs.add(input, false);
-        if (plan != null) body.getChildren().add(wrap("计划输入已锁定 · 确认生成后才启动步骤"));
+        for (var input : shot.effective()) {
+            if (plan == null || input.use() == Use.PROP || input.use() == Use.REFERENCE_IMAGE) {
+                this.inputs.add(input, false);
+            }
+        }
         if (plan == null) for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
             var use = kind == Kind.CHARACTER ? Use.CHARACTER : Use.SCENE;
             var picker = new SourcePicker(studio, kind, "加入提示词", version -> this.inputs.pick(version.ref(), use));
@@ -184,7 +287,8 @@ final class GenerationTab extends StudioTab {
         }
         if (frame != null && plan == null)
             context.getChildren().addFirst(wrap("取消勾选或移除的内容不会用于本次生成，也不会写入新画格的引用。"));
-        var section = Ui.section("关联资产 · 仅发送勾选的设定文字", context);
+        var section = Ui.section(plan == null ? "关联资产 · 仅发送勾选的设定文字"
+                : "计划输入已锁定 · 仅发送勾选的设定文字", context);
         base.setId("generation-base");
         addition.setId("generation-addition");
         addition.setPromptText("补充构图、光线、画风或其他要求");
@@ -235,7 +339,7 @@ final class GenerationTab extends StudioTab {
         if (userEdit) edited = true;
         invalidate();
         compose();
-        preview.setDisable(planSubmitted || inputs.blocked());
+        preview.setDisable(planSubmitted || planChanged || inputs.blocked());
     }
 
     private void compose() {
@@ -267,7 +371,7 @@ final class GenerationTab extends StudioTab {
     }
 
     private void preview() {
-        if (inputs.blocked() || planSubmitted) return;
+        if (inputs.blocked() || planSubmitted || planChanged || busy) return;
         if (plan != null && !inputs.selected().equals(plan.selectedLinks())) {
             message.setText("无法完整读取计划指定输入，请在计划内核对");
             return;
@@ -317,6 +421,7 @@ final class GenerationTab extends StudioTab {
 
     private void generate(GenerationPreview value) {
         busy(true);
+        ++planRequest;
         frozen = null;
         send.setDisable(true);
         var job = value.taskId();
@@ -343,12 +448,14 @@ final class GenerationTab extends StudioTab {
                         : result.problem().message();
                 if (result != null && result.status() == Status.UNKNOWN) reason = "结果待核对 · " + reason;
                 message.setText(reason);
-                resultBox.getChildren().setAll(taskLink);
+                if (plan == null) resultBox.getChildren().setAll(taskLink);
+                else readPlan(false);
                 report(job, JobState.FAILED, reason);
             } else {
                 edited = false;
                 if (plan != null) {
                     planSubmitted = true;
+                    planHeader(at.plan(), at.step(), "任务 " + shortId(job.value()) + " · 已生成候选");
                     preview.setDisable(true);
                 }
                 previewBox.getChildren().clear();
@@ -383,6 +490,8 @@ final class GenerationTab extends StudioTab {
         if (shotPicker != null) shotPicker.close();
         pickers.forEach(SourcePicker::close);
         unsubscribe.run();
+        releasePlan.run();
+        releaseSources.run();
         super.close();
     }
 

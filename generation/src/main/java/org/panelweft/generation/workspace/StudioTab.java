@@ -93,6 +93,41 @@ abstract class StudioTab implements WorkspaceTab {
         return Ui.button(title, icon, () -> show(studio.host.open(target), ignored -> {}));
     }
 
+    static String shortId(UUID id) { return id.toString().substring(0, 8); }
+
+    /** The same task can be reached from its plan, the inbox or the ordinary history. */
+    void planHeader(UUID plan, UUID step, String detail, Button... tools) {
+        var identity = wrap("计划 " + shortId(plan) + "　步骤 " + shortId(step) + "　" + detail);
+        identity.setId("generation-plan-identity");
+        identity.setTooltip(new Tooltip("计划 " + plan + "\n步骤 " + step));
+        var back = go("返回计划", Icon.PLAN, new Location(View.PLAN, at.session(), null, null, null,
+                null, null, null, null, null, plan, step));
+        back.setId("generation-return-plan");
+        var bar = new HBox(8, identity, back);
+        bar.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        identity.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(identity, Priority.ALWAYS);
+        back.setMinWidth(Region.USE_PREF_SIZE);
+        for (var tool : tools) {
+            tool.setMinWidth(Region.USE_PREF_SIZE);
+            bar.getChildren().add(tool);
+        }
+        bar.setPadding(new Insets(8, 16, 0, 16));
+        bar.setDisable(busy);
+        root.setTop(bar);
+    }
+
+    static String state(StepState state) {
+        return switch (state) {
+            case WAITING -> "等待前置成果";
+            case READY -> "可执行";
+            case RUNNING -> "执行中";
+            case AWAITING_ACCEPTANCE -> "待确认";
+            case BLOCKED -> "受阻";
+            case DONE -> "已完成";
+        };
+    }
+
     <T> void show(CompletionStage<Result<T>> stage, Consumer<T> success) {
         show(stage, () -> true, success);
     }
@@ -110,6 +145,7 @@ abstract class StudioTab implements WorkspaceTab {
         busy = value;
         body.setDisable(value);
         actions.setDisable(value);
+        if (root.getTop() != null) root.getTop().setDisable(value);
     }
 
     void confirm(String title, String prompt, Runnable confirmed) {
@@ -125,10 +161,15 @@ abstract class StudioTab implements WorkspaceTab {
     @Override public Location location() { return at; }
     @Override public Node content() { return root; }
     @Override public void activate(Location target) {
+        // Host checked ownership before selecting an existing task. An omitted plan is a
+        // second entry to that same immutable task, never a way to retarget another task.
+        boolean taskAlias = at.task() != null && (at.plan() == null || target.plan() == null);
         if (!at.session().equals(target.session()) || target.view() != at.view()
                 || !Objects.equals(at.exact(), target.exact()) || !Objects.equals(at.task(), target.task())
-                || !Objects.equals(at.candidate(), target.candidate()) || !Objects.equals(at.step(), target.step())
-                || !Objects.equals(at.plan(), target.plan())) throw new IllegalArgumentException("工作区定位不匹配");
+                || !Objects.equals(at.candidate(), target.candidate())
+                || !taskAlias && (!Objects.equals(at.step(), target.step()) || !Objects.equals(at.plan(), target.plan()))) {
+            throw new IllegalArgumentException("工作区定位不匹配");
+        }
     }
     @Override public void deactivate() {}
     @Override public boolean dirty() { return false; }
