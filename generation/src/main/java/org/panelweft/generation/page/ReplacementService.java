@@ -27,6 +27,7 @@ import org.panelweft.api.DraftHead;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
+import org.panelweft.api.Evidence;
 import org.panelweft.api.Impact;
 import org.panelweft.api.Issue;
 import org.panelweft.api.IssueKind;
@@ -358,6 +359,12 @@ public final class ReplacementService {
     CompletionStage<Result<Receipt>> commit(Session session, PageDraftCoordinator drafts,
                                             ReplacementDraft preview, OperationId operationId, UUID step,
                                             PageCommandDelivery delivery) {
+        return commit(session, drafts, preview, operationId, step, delivery, null);
+    }
+
+    CompletionStage<Result<Receipt>> commit(Session session, PageDraftCoordinator drafts,
+                                            ReplacementDraft preview, OperationId operationId, UUID step,
+                                            PageCommandDelivery delivery, Evidence evidence) {
         if (session == null || drafts == null || preview == null || operationId == null) {
             return completed(PageResults.failed(Code.INVALID_ARGUMENT, "换图提交参数不完整"));
         }
@@ -376,7 +383,7 @@ public final class ReplacementService {
             return completed(PageResults.failed(Code.STATE_CONFLICT,
                     "换图稿已被更新的输入替代，请重新预览并确认"));
         }
-        Write write = new Write(session, operationId, null, preview.submitted(), step);
+        Write write = new Write(session, operationId, evidence, preview.submitted(), step);
         var submission = PageCommand.freeze(write, preview.swap(), true);
         var reserved = submission.reserve(session);
         if (reserved.status() != Status.OK) return completed(PageResults.copyFailure(reserved));
