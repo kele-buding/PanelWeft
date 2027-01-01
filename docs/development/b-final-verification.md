@@ -1,5 +1,69 @@
 # 模块 B 最终验证
 
+## PR #37 合并前复审
+
+修订基线为 `4aa635b`，已含 #36 的 `5a8bfd9`。#37 直接面向 `main@21dee36`。本文下半部分保留原交付的实窗截图、各阶段计数及验收分工。本节按本次修订后的实测结果记录，重复运行不累加。
+
+| 编号 | 修订前复现 | 本轮验证 |
+|---|---|---|
+| B36-01 · P1 | 普通重绘同版两位置仅出现一条，默认文字读失败后预览仍可用 | `RedrawInputSnapshotTest` 和 `GenerationSourceProbe` 逐条比对分镜、角色、场景的版本、用途、位置和备注。模拟生成后核对任务、候选及重新打开的正式 V2 原始和有效依赖。原图、道具和脚本不外发。 |
+| B36-02 · P2 | 失败行没有重试入口，按版本再次添加被拦 | 每条引用先占自己的位置，按行检查读取状态。实窗控制多处失败、停用、连续重试、移除重加、关闭及选择其他设定。提示词、尺寸、其他勾选保留，计划锁定不允许移除。 |
+| B36-03 · P2 | 已选 B，先返回的 A 仍会初始化重绘 | 用可控 future 交错 A/B 成功、失败与关闭、换项目。按会话、标签、序号、画格、分镜及编辑状态校验。旧成功和失败均不得更新界面。 |
+| B37-01 · P1 | 原版本新增 4 个联测全部失败，START 或 READY 落盘后切断 Core 调用会永久得到 PENDING | `GenerationPlanIntegrationTest` 在 Core 入口前切断、提交后丢回调、外层查询失败、已受理未决、同号异内容、计划修订变化、采用失败反馈中断及页面启动和就绪回执丢失处注入故障。核对原请求体、新会话、操作与回执数、步骤绑定、任务、尝试、发送意图、调用、候选和 RETAIN。 |
+| B37-02 · P1 | `PreparedPlanRecoveryTest` 原版本 8 项中 4 项失败。两条失效路径占位不退，另一工作区会错误释放正在复验的请求，回退写入被拒也能返回成功 | 子 JVM 在 STARTED 后无意图或已经 SENDING 时停止。有效计划明确继续，失效计划释放后独立生成。并发派发、取消等待、配置变化和条件更新被拒均复验。检查原意图和调用证据，不以超时判定未发送。 |
+| B37-03 · P2 | SQLite 注入页面建版失败再拒绝交付确认。出现“重试确认”时步骤仍为 AWAITING_ACCEPTANCE | `PlanPageRecoveryTest` 与 `PlanPageWorkbenchProbe` 检查失败先反馈、重开重查、原反馈只生效一次、同页同草稿的非计划换图、归属错误、计划改变、同名 CHECK 和成功回执。失败不增版，成功只改上格，下格及旧页不变。 |
+
+### 跨事务恢复依据
+
+[公共契约 §§2、10](../design/public-interface-contract-v1.0.md) 与 Core 的 `WriteCoordinator.accept`、`OperationRepository`、`StepTransitions` 共同限定恢复。回执外层错误与内层 UNKNOWN 分开处理。项目内相同动作、操作号、请求摘要由 Core 先判重，修改内容返回 OPERATION_MISMATCH。新 Session 不改变摘要。一次查空不能证明未执行。
+
+| 中断点 | 恢复动作和禁止项 |
+|---|---|
+| 本地确认后、Core 受理前 | 生成 START 从 `gen_attempt` 还原原号、计划、步骤、修订、任务和尝试。READY 指针与 V5 的请求依据同事务提交。失败反馈另带原 ADOPT 或 REPLACE_SLOTS 归属，只有 SAVED 将依据放入 `Feedback.saved`。回执外层 OK、内层未知且 pending 查成功无该键，才可在用户明确续作并复验通过后按原号原内容交给 Core 判重。旧请求不能改用最新修订。换图归属行本身不证明已提交，不凭它补写页面。 |
+| Core 已受理、回调未到 | pending 中有原键则只核对。外层查询失败、身份不明、未决或步骤不符均不换号。失败回执缺少成果对象，恢复时让 Core 用原内容匹配已落盘的终态。 |
+| 收到回执、本地未刷新 | 重查原 Receipt 的键和步骤对象，重读计划、绑定及实际输入。仅核实 RUNNING 和原尝试后才能进入 Provider。页面已到 RUNNING 或 AWAITING 时补核对已提交反馈，不重复推进。 |
+| 本地更新、未确认交付 | Core pending 保留原操作，候选从任务和候选号恢复，换图用原号及草稿序号关联页版、计划与步骤。未知归属不反馈。交付失败只重试确认。 |
+| 交付与计划反馈之间 | 换图和采用失败先取得匹配的正式失败，再核验对应 FAILED。禁止先确认交付再靠内存补报。若反馈已成功但确认失败，重开查原回执。BLOCKED 投影本身不能证明反馈已成功。 |
+| 已准备、尚未开始发送 | 项目执行锁覆盖计划预留、复验、外发与回退。原 Session 内用写事务重查当前任务、尝试、反馈号、NOT_SENT、调用、意图、候选和待处理响应。只有证据完整且没有派发者才把计划 PREPARED 退回 PLAN_STARTING，保留 STARTED。无意图的普通任务或尚未开始的发送意图由现有流程确认未发送并结束。 |
+| 收到响应、图片未落地 | 进程内保留未交付响应，失败时阻止切换。跨进程检查意图、调用、临时文件及已登记的原图地址。能恢复时只续取原图或核实模拟回执。真实响应只在内存时若进程被强杀，无法承诺找回字节，保留原任务及费用证据，禁止补发推理。 |
+| 图片已落地、候选未登记 | 核对候选临时文件、摘要、资源、准备令牌及 RETAIN 原号。由 `GenerationRestartTest` 覆盖准备前后、登记未受理和回执未交付时的重开。 |
+| 候选已登记、尚未就绪 | 核实原 AVAILABLE、访问能力、任务尝试和步骤后用 `ready` 恢复，沿用原 READY 依据。已有失败采用未交付时，另一标签不能提前解除受阻。 |
+| 正式采用后、计划未刷新 | Core 在联合事务内写正式版本、候选关联、回执并推进步骤。重读 ADOPT、版本和 DONE，SAVED 仅核实。下游换图另行预览确认。 |
+
+### 异步与任务复查
+
+`GenerationSourceProbe` 通过真实控件控制回调次序，不用固定延时模拟竞争。另覆盖快速修改模型设置和参数、两个候选标签、刷新期间改变任务选择、重试中关闭及失效会话。预览绑定编辑修订，行读取与分镜请求各有独立序号。任务刷新按任务号恢复当前选择。候选各自核对原来源和操作。
+
+READY 接受首次确认，RUNNING 只处理绑定任务，AWAITING_ACCEPTANCE 仍需用户确认正式采用，BLOCKED 先核验失败依据。失败保存后仍有可用原候选或页稿，才允许明确恢复到待采用。SENDING、远端未决、未写入响应以及取消等待均不能按未发送处理。`hasOpenAttempt` 的约束未放宽。
+
+### 复审后实测
+
+2027-01-01，macOS arm64，JDK 21，使用仓库 Wrapper 缓存的 Maven 3.9.11 离线构建。对照 `4aa635b` 的 1012 项，新增 26 项。以下各次均为失败 0、错误 0、跳过 0。
+
+| 命令或入口 | 结果 |
+|---|---|
+| `mvn -o -B -ntp -pl generation -am test` | generation 255，连同依赖 315 |
+| `mvn -o -B -ntp -pl app -am test` | app 360，连同依赖 1038 |
+| `mvn -o -B -ntp clean verify` | 1038，含公共契约和模块边界。依赖与上一轮相同，app 增加 26 |
+| 下方独立专项 | 12 类共 98 项。768 MiB 堆，导出 30 页 45 格，读取和关闭各 135 次，并发峰值 1，READ / EXPORT 最终占用均为 0。预检至发布 2712 ms，取句柄时堆采样最高 117 MiB |
+| 真实 JavaFX | `GenerationSourceProbe` 13 组、`GenerationWorkbenchProbe` 默认与 `--plan`、`PlanPageWorkbenchProbe`、`PageWorkbenchProbe` 均通过。classpath 运行有 unnamed module 警告。使用独立临时项目 |
+| 发布包 | module path 的 `--smoke` 通过，运行目录无测试库，core-api 的 jdeps 仅有 java.base |
+
+新增项来自 `RedrawInputSnapshotTest` 2 项、`GenerationPlanIntegrationTest` 9 项、`PreparedPlanRecoveryTest` 8 项、`PlanPageRecoveryTest` 6 项和 `GenerationMigrationTest` 新增的 V4 升级场景。迁移核对包含 V1、V4 和现行版，逐次校验历史行、原件、回执、备份与再打开。重复运行不计入增量。
+
+先完成 clean verify，再执行下列命令。其余四个实窗入口与打包检查见后文。线上模型、真实凭据和用户数据均未使用。
+
+```sh
+mvn -o -B -ntp -pl app -am test -Dtest=CandidateAdoptionIntegrationTest,GenerationPlanIntegrationTest,GenerationRuntimeTest,EndToEndPageChainTest,PageExportStressTest,PageIntegrationTest,PagePendingIntegrationTest,RedrawInputSnapshotTest,PreparedPlanRecoveryTest,PlanPageRecoveryTest,GenerationMigrationTest,GenerationRestartTest -Dsurefire.failIfNoSpecifiedTests=false -DargLine="-Xmx768m -Djava.awt.headless=true"
+java -cp "app/target/test-classes:app/target/classes:generation/target/classes:app/target/lib/*" org.panelweft.app.GenerationSourceProbe
+```
+
+[本次提交的双平台运行以 PR #37 的 Checks 为准](https://github.com/kele-buding/PanelWeft/pull/37/checks)。组长装配事项及旧项目恢复限制见[集成交接](b-final-integration-handoff.md)。
+
+## 原交付阶段记录
+
+以下保留截至 `4aa635b` 的测试计数、截图和历史故障，当前修订结果以上文为准。
+
 ## B-FINAL-01 · 模拟生成与采用
 
 基于 `origin/main@21dee36710b158e10a48195b1a428f5a1b66b9e4`。#20、#21、#22、#23、#24、#31、#33、#35 均已合并。开发前核对了各 PR 终稿、评审和实际接入点。测试使用临时 SQLite 项目和可丢弃的《潮汐邮局》，不读取真实用户项目或密钥。
@@ -94,7 +158,7 @@ java -cp "app/target/test-classes:app/target/classes:generation/target/classes:a
 
 [第二层早期提交 b2f50bc 的 Windows 运行](https://github.com/kele-buding/PanelWeft/actions/runs/53123436320/job/164503651202) 共 1012 项，失败 0、错误 1、跳过 0。30 页输出和释放断言通过。另一个不可写目录测试在非 POSIX 分支把项目必需的 `exports` 目录换成了文件，`ProjectDirectory.checkedDatabase` 在随后查占用时按约拒绝访问。现改为在真实授权的项目外目录注入替换，并对默认导出位置分别验证只读权限或文件名被目录占用。两次均检查 FORBIDDEN、数据保留及读写占用释放，不破坏项目结构。另为运行时联测的异步查询补上单次等待上限。
 
-[第二层 PR #37](https://github.com/kele-buding/PanelWeft/pull/37) 基于第一层，最新提交及双平台验证链接见[该 PR 的检查记录](https://github.com/kele-buding/PanelWeft/pull/37/checks)。以提交号匹配运行，后续主分支变化还需复验。
+[PR #37](https://github.com/kele-buding/PanelWeft/pull/37) 原基于 #36，复审时已切换到 main，最新提交及双平台验证链接见[该 PR 的检查记录](https://github.com/kele-buding/PanelWeft/pull/37/checks)。以提交号匹配运行，后续主分支变化还需复验。
 
 ## 原任务逐项验收
 

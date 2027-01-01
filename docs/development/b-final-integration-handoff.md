@@ -1,5 +1,17 @@
 # PanelWeft 模块 B 正式集成交接
 
+## 合并前修订与装配注意事项
+
+[PR #37](https://github.com/kele-buding/PanelWeft/pull/37) 面向 `main`，含 [#36](https://github.com/kele-buding/PanelWeft/pull/36) 的全部提交。按一个分支集成，保留 #36 供核对。与评审基线 `4aa635b` 相比，工作区、页面、设置及 `PlanWorkflow` 构造方式均可沿用。无需新增注入服务，`GenerationPort` 不变。这一轮没有修改正式应用的装配。
+
+- **数据升级**。继续让 `ProjectGeneration.migrations()` 提供完整序列。仅在 generation 追加 V5。表 `gen_plan_feedback` 绑定原 FEEDBACK 及修订、任务尝试和操作依据，表 `gen_plan_replacement` 绑定原换图号、页版、DraftMark、计划、步骤和修订。两者都不保存 Core 的交付状态或替代其收件箱。V1–V4 校验值保持不变。旧版 READY 只有原号时，先查回执，仅在当前参数能复算同一原号时才允许补交。旧换图没有归属记录时，计划页保留待核对，不根据页面或草稿猜测步骤。
+- **重绘**。工作区从原画格的生成来源恢复文字输入，角色、场景按稳定次序排列。用途和位置区分业务引用，备注随快照传递。Core 可区分不同用途的同名位置，首版生成表还要求任务内位置唯一，冲突时预览明确报错。道具、脚本及图片仍只作本地参考。普通重绘可显式取消选用或确认移除失败项，计划输入不可删除。
+- **原任务**。从任务详情使用“核对原任务”回收可证未发的计划占位。“继续原任务”才允许进入派发。确认未发的普通任务由 `local.reconcile` 收尾。已外发结果未知按原任务保留并核对。勿因用户取消等待或页面关闭清空占位。工作台不应直接调用 `dispatchPlan`。
+- **原反馈**。计划任务核对统一走 `PlanWorkflow.resume`、`ready`、`reconcileFailed`。宿主接入时将 `PlanTab.reconciled` 中对 B 已绑定任务的就绪、失败、取消分支转到上述入口，避免再创建一套 FEEDBACK 操作号。传入已核实的原任务和当前会话。原调用不明、未核实或依据过期时，提示保留原记录或重新规划。
+- **待交付**。正式工作台的 `PendingPanel` 应把 ADOPT 交给候选页，把 REPLACE_SLOTS 交给原页面流程核对。沿用带 `studio.plans()` 的 `PageTabProvider` 构造器。计划页只认匹配的换图操作，普通页不接管已绑定的失败或未知结果。计划已 DONE 时，可从普通页按原成功回执展示新版。失败时先核对计划反馈，再展示并确认交付。不要在入口统一提前 ACK。已存在的装配工作仍按下文执行。
+
+## 可运行入口
+
 **当前可运行入口**为 [GenerationWorkbenchProbe](../../app/src/test/java/org/panelweft/app/GenerationWorkbenchProbe.java)。它在测试进程创建临时《潮汐邮局》，使用真实 JavaFX 工作台、Core、SQLite 和资源服务。正式应用已装配生成迁移、候选参与端和部分离线恢复，尚未注册本轮生成工作区及完整页面工具。模型接口、凭据和下载在此探针中使用可控替身。不要把测试的 `StudioSandbox` 放入正式包。
 
 [验收任务书](development-acceptance-plan.md)各编号的状态、通过项目、未执行项及证据见[最终验证记录](b-final-verification.md)。按接入对象检索如下。
@@ -99,7 +111,7 @@ var local = new LocalGeneration(session, context.project().directory().resolve("
 
 - 保留 `runtime.onLeave(host::prepareLeave, host::refreshSession)`。标签按 `requestLeave` 处理忙碌、未保存输入和草稿，取消离开时保留内容。切换项目、关闭窗口及手动恢复都要阻止新任务并等待本地处理停稳。
 - **现有外层适配必须同步升级。** `ProjectGeneration.quiesce` 当前仅检查外层计数、暂停状态和待处理响应。工作区直接使用 `LocalGeneration`，需同时委托 `active.quiesce(session, detachConfirmed)`，成功才释放绑定。手动恢复的 `pauseIfIdle` 也要覆盖工作区直接启动的请求。`ProjectRuntime.quiesce` 目前跳过 `ProjectGeneration` 的确认分支，需接通 `FxWorkbench` 已注册的 `confirmDetach`。仅远端不明且用户知情时再传 `true`，本地处理未完或证据不全仍须拒绝。离开失败要在同一实例调用 `resume(session)` 解冻，不能沿用原先直接返回成功的分支。新会话另建实例。
-- `PlanTab.reconcile/reconciled` 负责根据原尝试的 `FAILED / CANCELLED / SUCCEEDED` 反馈或更新跟踪状态。任务详情在不明时引导用户回到关联计划核对。`ProjectGeneration.reconcile` 目前只核对登记，需将原任务和尝试委托 `local.reconcile(session, task, attempt)`，保留现有 Core 恢复事务。该调用不发推理和下载，返回 `OK` 仍可能是 `UNCERTAIN`。禁止将意图当成已确认调用，禁止以新任务号绕过未决记录。重新打开时按 `ProjectService.pending` 与 `AssetCommandService.receipt` 查原键，业务应用并展示后确认交付。页面用 `PageCommandDelivery` 核对原提交。
+- `PlanTab.reconcile/reconciled` 根据原尝试的 `FAILED / CANCELLED / SUCCEEDED` 转交上面的 B 反馈入口或更新跟踪状态。任务详情在不明时引导用户回到关联计划核对。`ProjectGeneration.reconcile` 目前只核对登记，需将原任务和尝试委托 `local.reconcile(session, task, attempt)`，保留现有 Core 恢复事务。该调用不发推理和下载，返回 `OK` 仍可能是 `UNCERTAIN`。禁止将意图当成已确认调用，禁止以新任务号绕过未决记录。重新打开时按 `ProjectService.pending` 与 `AssetCommandService.receipt` 查原键，业务应用并展示后确认交付。页面用 `PageCommandDelivery` 核对原提交。
 - 在 `FxWorkbench.refreshSession` 的项目订阅处或工作区装配层，按会话订阅 `TASK_CHANGED / CANDIDATE_CHANGED`，在 FX 线程调用 `studio.refresh()`。B 已有本地刷新回调，宿主仍需桥接跨模块事件。以 `STEP_CHANGED` 触发计划重读，以 `VERSION_CREATED / CURRENT_CHANGED / ASSET_STATE_CHANGED / LINKS_CHANGED / ISSUES_CHANGED / ORDER_CHANGED` 使相关上下文、影响或页序失效。保留用户编辑，确认前以服务重读为准。按 `PROJECT_OPENED / PROJECT_CLOSED` 和窗口生命周期重绑、释放订阅，丢弃旧会话回调。事件不能触发自动生成、采用或正式保存。
 
 ## 复测与交付边界
