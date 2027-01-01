@@ -3,8 +3,10 @@ package org.panelweft.generation;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.Objects;
@@ -58,6 +60,8 @@ public final class LocalGeneration implements GenerationPort {
     private final RemoteImageDownloadService downloads;
     private boolean paused;
     private boolean checking;
+    private Recovery recovery;
+    private EventBus events;
     private int running;
     private final TaskCoordinator tasks;
     private final ResponseLandingService landing;
@@ -121,6 +125,22 @@ public final class LocalGeneration implements GenerationPort {
     public void planGuard(Function<TaskId, CompletionStage<Result<Unit>>> guard) { sends.planGuard(guard); }
     public int calls() { return provider.calls(); }
 
+    /** Bound once, before the project publishes the instance. Core publishes candidate changes separately. */
+    public void taskEvents(EventBus events) {
+        if (this.events != null) throw new IllegalStateException("Task events already connected");
+        this.events = Objects.requireNonNull(events);
+    }
+
+    private <T> CompletionStage<Result<T>> changed(TaskId task, CompletionStage<Result<T>> work) {
+        if (events != null) work.thenAccept(reply -> {
+            if (reply.status() == Status.OK || reply.status() == Status.UNKNOWN) {
+                events.publish(new Event(UUID.randomUUID(), session, Topic.TASK_CHANGED, Instant.now(),
+                        null, null, null, task, null));
+            }
+        });
+        return work;
+    }
+
     public CompletionStage<Result<GenerationPreview>> preview(Location entry, GenerationDraft draft) {
         if (!session.equals(entry.session())) return unavailable(Code.SESSION_INVALID, "分镜不属于当前会话");
         if (!supportsReal() && !MOCK.endpoint().id().equals(draft.endpointId())) {
@@ -142,7 +162,7 @@ public final class LocalGeneration implements GenerationPort {
 
     public CompletionStage<Result<TaskView>> submit(GenerationPreview preview, OperationId confirmation) {
         if (!session.equals(preview.session())) return unavailable(Code.SESSION_INVALID, "预览不属于当前会话");
-        return execute(() -> tasks.submit(preview, confirmation));
+        return execute(() -> changed(preview.taskId(), tasks.submit(preview, confirmation)));
     }
 
     public CompletionStage<Result<TaskView>> status(TaskId task) {
@@ -154,7 +174,7 @@ public final class LocalGeneration implements GenerationPort {
     }
 
     public CompletionStage<Result<DispatchOutcome>> dispatch(TaskId task) {
-        return execute(() -> dispatchConfirmed(task));
+        return execute(() -> changed(task, dispatchConfirmed(task)));
     }
 
     private CompletionStage<Result<DispatchOutcome>> dispatchConfirmed(TaskId task) {
@@ -164,7 +184,7 @@ public final class LocalGeneration implements GenerationPort {
 
     /** PlanWorkflow has verified STARTED. The dispatch guard verifies it again before any transport. */
     public CompletionStage<Result<DispatchOutcome>> dispatchPlan(AttemptRecord attempt) {
-        return execute(() -> remember(tasks.dispatchPlan(session, attempt)));
+        return execute(() -> changed(attempt.taskId(), remember(tasks.dispatchPlan(session, attempt))));
     }
 
     private CompletionStage<Result<DispatchOutcome>> remember(CompletionStage<Result<DispatchOutcome>> sent) {
@@ -276,7 +296,7 @@ public final class LocalGeneration implements GenerationPort {
     /** An explicit confirmation is required. Cancelling a caller's wait cannot discard a response. */
     public CompletionStage<Result<CandidateView>> generate(GenerationPreview preview, OperationId confirmation) {
         if (!session.equals(preview.session())) return wrongSession();
-        return execute(() -> tasks.submit(preview, confirmation).thenCompose(result -> {
+        return execute(() -> changed(preview.taskId(), tasks.submit(preview, confirmation).thenCompose(result -> {
             if (result.status() != Status.OK) return LocalGeneration.<CandidateView>failure(result);
             var task = result.value();
             return switch (task.state()) {
@@ -289,7 +309,7 @@ public final class LocalGeneration implements GenerationPort {
                 case RUNNING, CANCELLING, UNCERTAIN -> unavailable(Code.PENDING, "请核对原任务，不会重新派发");
                 case FAILED, CANCELLED -> unavailable(Code.STATE_CONFLICT, "原任务已结束，不会重新派发");
             };
-        }));
+        })));
     }
 
     /**
@@ -298,38 +318,43 @@ public final class LocalGeneration implements GenerationPort {
      */
     @Override public CompletionStage<Result<TaskView>> reconcile(Session expected, TaskId task, int attempt) {
         if (!session.equals(expected)) return wrongSession();
-        return execute(() -> {
-            if (tasks.executing(session)) return unavailable(Code.RESOURCE_BUSY, "请等待正在执行的请求返回");
-            return evidence(task, attempt).thenCompose(read -> {
-                if (read.status() != Status.OK) return failure(read);
-                if (read.value().reservedPlan()) return tasks.releasePlan(session, read.value().attempt());
-                if (!read.value().interruptedSend() && !sends.hasPendingResult(session, task)) {
-                    return resumeDelivery(read.value());
+        return execute(() -> changed(task, reconcileAttempt(task, attempt)));
+    }
+
+    private CompletionStage<Result<TaskView>> reconcileAttempt(TaskId task, int attempt) {
+        if (tasks.executing(session)) return unavailable(Code.RESOURCE_BUSY, "请等待正在执行的请求返回");
+        return evidence(task, attempt).thenCompose(read -> {
+            if (read.status() != Status.OK) return failure(read);
+            if (read.value().reservedPlan()) return tasks.releasePlan(session, read.value().attempt());
+            if (!read.value().interruptedSend() && !sends.hasPendingResult(session, task)) {
+                return resumeDelivery(read.value());
+            }
+            return tasks.recover(session, task).thenCompose(result -> {
+                if (result.status() == Status.OK && result.value().remoteImages().isEmpty()) {
+                    pendingResponse.set(result.value());
                 }
-                return tasks.recover(session, task).thenCompose(result -> {
-                    if (result.status() == Status.OK && result.value().remoteImages().isEmpty()) {
-                        pendingResponse.set(result.value());
+                return evidence(task, attempt).thenCompose(after -> {
+                    if (after.status() != Status.OK) return failure(after);
+                    if (after.value().interruptedSend() || sends.hasPendingResult(session, task)) {
+                        return result.status() == Status.OK
+                                ? unavailable(Code.PENDING, "原响应仍待核对") : failure(result);
                     }
-                    return evidence(task, attempt).thenCompose(after -> {
-                        if (after.status() != Status.OK) return failure(after);
-                        if (after.value().interruptedSend() || sends.hasPendingResult(session, task)) {
-                            return result.status() == Status.OK
-                                    ? unavailable(Code.PENDING, "原响应仍待核对") : failure(result);
-                        }
-                        return resumeDelivery(after.value());
-                    });
+                    return resumeDelivery(after.value());
                 });
             });
         });
     }
 
     private CompletionStage<Result<TaskEvidence>> evidence(TaskId task, int attempt) {
-        return transactions.read(session, () -> TaskEvidence.read(repository, session, task, attempt));
+        return transactions.read(session, () -> TaskEvidence.forReconciliation(repository, session, task, attempt));
     }
 
     private CompletionStage<Result<TaskView>> resumeDelivery(TaskEvidence proof) {
         var task = proof.task().taskId();
         int attempt = proof.attempt().attemptNo();
+        if (proof.needsLegacyReceipt()) {
+            return afterRetain(task, workflow.verifyLegacyReceipt(session, proof.candidate()));
+        }
         if (proof.task().state() != TaskState.RUNNING
                 || proof.attempt().remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED) {
             return tasks.status(session, task);
@@ -360,10 +385,48 @@ public final class LocalGeneration implements GenerationPort {
                 ? tasks.status(session, task) : failure(result));
     }
 
+    /** Only local delivery is permitted while the host refreshes the writer and checks Core receipts. */
+    public synchronized Optional<Recovery> pauseIfIdle() {
+        if (checking || recovery != null || running != 0 || tasks.executing(session)) return Optional.empty();
+        recovery = new Recovery();
+        return Optional.of(recovery);
+    }
+
+    public final class Recovery implements AutoCloseable {
+        private Recovery() {}
+
+        public CompletionStage<Result<CandidateRecord>> recoverPreparation(TaskId task, int attempt) {
+            return execute(this, () -> recoverLocal(task, attempt));
+        }
+
+        public CompletionStage<Result<CandidateView>> retain(CandidateId id) {
+            return execute(this, () -> workflow.retain(session, id));
+        }
+
+        public CompletionStage<Result<CandidateView>> reconcileRetained(CandidateId id) {
+            return execute(this, () -> workflow.reconcileRetained(session, id));
+        }
+
+        @Override public void close() {
+            synchronized (LocalGeneration.this) {
+                if (recovery == this) recovery = null;
+            }
+        }
+    }
+
+    private static final String REMOTE_OUTCOME = "attempt.remoteOutcome";
+
+    /** A generic state conflict (e.g. live local work) is never a request for consent. */
+    public static boolean needsDetachConfirmation(Result<Unit> reply) {
+        return reply.status() == Status.FAILED && reply.problem().code() == Code.STATE_CONFLICT
+                && REMOTE_OUTCOME.equals(reply.problem().location());
+    }
+
     /** Keep admissions frozen even on refusal until the host explicitly resumes this session. */
     @Override public CompletionStage<Result<Unit>> quiesce(Session expected, boolean detachConfirmed) {
         if (!session.equals(expected)) return wrongSession();
         synchronized (this) {
+            if (recovery != null) return unavailable(Code.STATE_CONFLICT, "仍在恢复原操作");
             paused = true;
             if (checking || running != 0 || tasks.executing(session)) {
                 return unavailable(Code.STATE_CONFLICT, "仍在处理请求、原图或写入，请等待本地处理结束");
@@ -387,12 +450,16 @@ public final class LocalGeneration implements GenerationPort {
                             || (!proof.remoteImage() && !stored(proof.candidate()))) {
                         return LocalGeneration.<Unit>issue(Code.STATE_CONFLICT, "请先核实已接收图片的完整性");
                     }
+                } else if (task.state() == TaskState.UNCERTAIN) {
+                    // A durable interrupted simulation cannot leave a remote job or charge behind.
+                    uncertain |= task.endpoint().mode() == Mode.REAL;
                 } else {
-                    uncertain = true;
+                    return LocalGeneration.<Unit>issue(Code.STATE_CONFLICT, "请先核实原任务与本地处理结果");
                 }
             }
             if (uncertain && !detachConfirmed) {
-                return LocalGeneration.<Unit>issue(Code.STATE_CONFLICT, "原请求可能已执行并产生费用，原结果可能无法恢复。确认离开后不会自动重发");
+                return LocalGeneration.<Unit>issue(Code.STATE_CONFLICT,
+                        "原请求可能已执行并产生费用，原结果可能无法恢复。确认离开后不会自动重发", REMOTE_OUTCOME);
             }
             return new Result<>(Status.OK, Unit.DONE, null);
         })).exceptionally(TaskResults::storageFailure).whenComplete((result, error) -> {
@@ -404,7 +471,7 @@ public final class LocalGeneration implements GenerationPort {
     @Override public CompletionStage<Result<Unit>> resume(Session expected) {
         if (!session.equals(expected)) return wrongSession();
         synchronized (this) {
-            if (checking) return unavailable(Code.RESOURCE_BUSY, "正在核对项目交接");
+            if (checking || recovery != null) return unavailable(Code.RESOURCE_BUSY, "正在核对项目交接");
             checking = true;
         }
         return completedFuture(session).thenCompose(current -> transactions.read(current, () -> Unit.DONE))
@@ -420,8 +487,14 @@ public final class LocalGeneration implements GenerationPort {
 
     /** Count work until all local callbacks finish, independently of any caller cancelling its wait. */
     private <T> CompletionStage<Result<T>> execute(Supplier<CompletionStage<Result<T>>> action) {
+        return execute(null, action);
+    }
+
+    private <T> CompletionStage<Result<T>> execute(Recovery owner, Supplier<CompletionStage<Result<T>>> action) {
         synchronized (this) {
-            if (paused) return unavailable(Code.RESOURCE_BUSY, "项目交接中，已暂停生成工作");
+            if (recovery != owner || paused && owner == null) {
+                return unavailable(Code.RESOURCE_BUSY, "项目交接中，已暂停生成工作");
+            }
             running++;
         }
         return completedFuture(session).thenCompose(ignored -> action.get())
@@ -444,7 +517,11 @@ public final class LocalGeneration implements GenerationPort {
     }
 
     private static <T> Result<T> issue(Code code, String message) {
-        var problem = new Problem(code, message, null, UUID.randomUUID(),
+        return issue(code, message, null);
+    }
+
+    private static <T> Result<T> issue(Code code, String message, String location) {
+        var problem = new Problem(code, message, location, UUID.randomUUID(),
                 List.of(), List.of(), List.of(), List.of(), null);
         return new Result<>(code == Code.PENDING ? Status.UNKNOWN : Status.FAILED, null, problem);
     }

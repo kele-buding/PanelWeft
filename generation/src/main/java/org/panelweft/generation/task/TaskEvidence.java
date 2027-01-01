@@ -1,6 +1,7 @@
 package org.panelweft.generation.task;
 
 import org.panelweft.api.Code;
+import org.panelweft.api.Mode;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.TaskId;
@@ -18,6 +19,18 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
 
     public static Result<TaskEvidence> read(GenerationRepository repository, Session session,
                                             TaskId taskId, int attemptNo) {
+        return read(repository, session, taskId, attemptNo, false);
+    }
+
+    /** A completed V1 simulation may have a preview identifier instead of today's payload digest.
+     * Only read-only reconciliation can use that record, and must still check the original Core receipt. */
+    public static Result<TaskEvidence> forReconciliation(GenerationRepository repository, Session session,
+                                                         TaskId taskId, int attemptNo) {
+        return read(repository, session, taskId, attemptNo, true);
+    }
+
+    private static Result<TaskEvidence> read(GenerationRepository repository, Session session,
+                                              TaskId taskId, int attemptNo, boolean reconcile) {
         var task = repository.findTask(session, taskId);
         if (task == null || task.currentAttemptNo() != attemptNo) {
             return TaskResults.failed(Code.STATE_CONFLICT, "请核对当前项目中的原任务和尝试");
@@ -35,7 +48,6 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
         } else {
             var inputs = repository.findInputs(session, taskId);
             if (inputs.isEmpty() || !task.shot().equals(inputs.getFirst().input())
-                    || !intent.payloadDigest().equals(SendIntentCoordinator.payloadDigest(task, inputs))
                     || intent.mode() != task.endpoint().mode()
                     || !intent.endpointId().equals(task.endpoint().id())
                     || !intent.model().equals(task.endpoint().model())
@@ -48,6 +60,15 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
                     || !call.endpointId().equals(intent.endpointId()) || !call.model().equals(intent.model())
                     || call.remoteOutcome() != attempt.remoteOutcome()
                     || call.sentEvidence() != intent.sendEvidence())) return inconsistent();
+            if (!intent.payloadDigest().equals(SendIntentCoordinator.payloadDigest(task, inputs))) {
+                if (!reconcile || intent.payloadDigest().length() == 64 || task.state() != TaskState.SUCCEEDED
+                        || task.planId() != null || intent.mode() != Mode.MOCK || call == null
+                        || attempt.phase() != AttemptRecord.Phase.CLOSED
+                        || attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED
+                        || attempt.deliveryState() != AttemptRecord.DeliveryState.READY
+                        || candidate == null || candidate.retainedAt() == null || candidate.retainOperationId() == null
+                        || !repository.legacyPreparation(session, candidate.candidateId())) return inconsistent();
+            }
             if (intent.state() == SendIntentRecord.State.PREPARED
                     && (!unclaimed(task, attempt) || attempt.phase() != AttemptRecord.Phase.PREPARED
                     || intent.sendEvidence() != SendIntentRecord.SendEvidence.NOT_STARTED
@@ -63,6 +84,10 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
         }
         boolean remote = candidate != null && repository.findRemoteImage(session, candidate.candidateId()) != null;
         return TaskResults.ok(new TaskEvidence(task, attempt, intent, call, candidate, remote));
+    }
+
+    public boolean needsLegacyReceipt() {
+        return intent != null && intent.payloadDigest().length() != 64;
     }
 
     private static boolean unclaimed(TaskRecord task, AttemptRecord attempt) {

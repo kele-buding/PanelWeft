@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javafx.application.Platform;
@@ -18,8 +19,10 @@ import org.panelweft.api.*;
 import org.panelweft.core.AssetOperations;
 import org.panelweft.core.CandidateTransactions;
 import org.panelweft.core.PlanOperations;
+import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.spi.CandidateParticipant;
+import org.panelweft.generation.workspace.GenerationWorkspace;
 import org.panelweft.core.ResourceOperations;
 import org.panelweft.core.StructureOperations;
 import org.panelweft.core.DraftOperations;
@@ -59,6 +62,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     CompletionStage<Void> scan() { return scan; }
     private Function<Session, CompletionStage<Result<Unit>>> leave;
     private Runnable refresh;
+    private volatile BiConsumer<Session, OpKey> delivered = (session, key) -> {};
 
     ProjectRuntime() {
         this(userDirectory(), new ProjectGeneration());
@@ -164,6 +168,12 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     Optional<ProjectGeneration> localGeneration() {
         return generation().filter(ProjectGeneration.class::isInstance).map(ProjectGeneration.class::cast);
     }
+
+    Optional<GenerationWorkspace> workspace(FxWorkbench host) {
+        return localGeneration().flatMap(module -> module.workspace(projects(), host));
+    }
+
+    void onDelivered(BiConsumer<Session, OpKey> listener) { delivered = Objects.requireNonNull(listener); }
 
     void confirmDetach(Supplier<CompletionStage<Result<Boolean>>> confirm) { confirmDetach = confirm; }
     PlatformService platform() { return outputs; }
@@ -324,7 +334,13 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> acknowledge(Optional<Session> scope, OpKey key, Status seen) {
-        if (scope.isPresent()) return writes.acknowledge(scope.get(), key, seen);
+        if (scope.isPresent()) {
+            var reply = writes.acknowledge(scope.get(), key, seen);
+            reply.thenAccept(result -> {
+                if (result.status() == Status.OK) delivered.accept(scope.get(), key);
+            });
+            return reply;
+        }
         if (key.action() != Action.CREATE_PROJECT || seen == Status.UNKNOWN) {
             return completedFuture(fail(Code.STATE_CONFLICT));
         }
@@ -385,6 +401,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private void closeStorage(Session previous) {
         resources.detach(previous, () -> storage.close(previous.project().value()).toCompletableFuture().join());
         outputs.forget(previous);
+        if (generationPort instanceof ProjectGeneration module) module.detached(previous);
     }
 
     private ProjectInfo verifyAndRecover(Session session, Path path, List<Ref> suspects) {
@@ -409,7 +426,9 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             changing.set(false);
             return completedFuture(fail(Code.SESSION_INVALID));
         }
-        var local = localGeneration().orElse(null);
+        // A broken writer may also have failed the resume read after a refused close.
+        // Keep using that frozen instance and its response until storage has been refreshed.
+        var local = generationPort instanceof ProjectGeneration module && module.bound(expected) ? module : null;
         if (local != null && !local.pauseIfIdle()) {
             changing.set(false);
             return completedFuture(fail(Code.RESOURCE_BUSY));
@@ -426,10 +445,14 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         }).thenCompose(plan -> plan.status() == Status.OK ? plan.value().run()
                 : completedFuture(new Result<Unit>(plan.status(), null, plan.problem())))
                 .exceptionally(error -> fail(Code.PENDING))
-                .whenComplete((result, error) -> {
-                    if (local != null) local.unpause();
-                    changing.set(false);
-                }).toCompletableFuture().minimalCompletionStage();
+                .thenCompose(result -> {
+                    if (local != null) {
+                        local.unpause();
+                        if (!generationReady) return resumeGeneration(result);
+                    }
+                    return completedFuture(result);
+                }).whenComplete((result, error) -> changing.set(false))
+                .toCompletableFuture().minimalCompletionStage();
     }
 
     private <T> CompletionStage<Result<T>> whileIdle(Supplier<Result<T>> task) {
@@ -448,11 +471,9 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         if (previous == null || generationPort == null) return completedFuture(ok(Unit.DONE));
         generationReady = false;
         return generationPort.quiesce(previous, false).thenCompose(reply -> {
-            if (generationPort instanceof ProjectGeneration || reply.status() != Status.FAILED
-                    || reply.problem().code() != Code.STATE_CONFLICT
-                    || confirmDetach == null) return completedFuture(reply);
+            if (confirmDetach == null || !LocalGeneration.needsDetachConfirmation(reply)) return completedFuture(reply);
             // Consent only allows a remote unknown to remain open. B still has to prove local quiescence.
-            return completedFuture(previous).thenComposeAsync(s -> confirmDetach.get(), Platform::runLater)
+            return confirmDetach.get()
                     .thenCompose(answer -> answer.status() == Status.OK && answer.value()
                             ? generationPort.quiesce(previous, true) : completedFuture(reply));
         });
@@ -479,24 +500,23 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
             if (check.status() != Status.OK) {
                 return completedFuture(new Result<T>(check.status(), null, check.problem()));
             }
-            CompletionStage<Result<Unit>> permission = previous == null || leave == null
-                    ? completedFuture(ok(Unit.DONE))
-                    : completedFuture(previous).thenComposeAsync(leave, Platform::runLater);
-            return permission.thenCompose(result -> {
-                if (result.status() != Status.OK) return completedFuture(new Result<T>(result.status(), null, result.problem()));
-                return completedFuture(previous).thenCompose(this::quiesce)
-                        .thenCompose(stopped -> stopped.status() == Status.OK
-                                ? whileIdle(() -> change.apply(check.value()))
-                                : completedFuture(new Result<T>(stopped.status(), null, stopped.problem())))
-                        .exceptionally(Results::storageFailure)
-                        .thenCompose(this::resumeGeneration);
-            });
+            // Check local work and any remote risk before asking editors to discard drafts.
+            // Only generation admissions are frozen here. Leave-time Core saves are still permitted.
+            return completedFuture(previous).thenCompose(this::quiesce)
+                    .thenCompose(stopped -> stopped.status() != Status.OK || previous == null || leave == null
+                            ? completedFuture(stopped)
+                            : completedFuture(previous).thenComposeAsync(leave, Platform::runLater))
+                    .thenCompose(permission -> permission.status() == Status.OK
+                            ? whileIdle(() -> change.apply(check.value()))
+                            : completedFuture(new Result<T>(permission.status(), null, permission.problem())))
+                    .exceptionally(Results::storageFailure)
+                    .thenCompose(this::resumeGeneration);
         })
                 .exceptionally(Results::storageFailure)
                 .whenComplete((result, error) -> {
                     changing.set(false);
                     if (refresh != null && !closed.get()) Platform.runLater(refresh);
-                });
+                }).toCompletableFuture().minimalCompletionStage();
     }
 
     @Override public void close() {

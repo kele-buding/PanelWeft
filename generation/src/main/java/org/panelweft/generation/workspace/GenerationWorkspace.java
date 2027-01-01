@@ -11,7 +11,7 @@ import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
 
 /** Project-scoped contributions. Share the running module's session, transaction gateway and provider. */
-public final class GenerationWorkspace implements TabProvider {
+public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     final Session session;
     final LocalGeneration local;
     final Workbench host;
@@ -26,6 +26,8 @@ public final class GenerationWorkspace implements TabProvider {
     private final AssetCommandService commands;
     private final Set<Runnable> configurations = new LinkedHashSet<>();
     private ServiceSetting selected = LocalGeneration.MOCK;
+    private boolean closed;
+    private final Set<Runnable> sources = new LinkedHashSet<>();
     private final Set<Runnable> observers = new LinkedHashSet<>();
 
     public GenerationWorkspace(LocalGeneration local, GenerationRepository repository,
@@ -49,6 +51,11 @@ public final class GenerationWorkspace implements TabProvider {
     }
 
     public PlanWorkflow plans() { return plans; }
+
+    /** FX-side decisions and result delivery also span gaps between service calls. */
+    public boolean processing(WorkspaceTab tab) {
+        return tab instanceof StudioTab page && page.studio == this && page.busy;
+    }
 
     public ServiceSetting selected() { return selected; }
 
@@ -124,8 +131,9 @@ public final class GenerationWorkspace implements TabProvider {
         javafx.application.Platform.runLater(() -> projects.current().thenAccept(current -> {
             if (current.status() != Status.OK || current.value().map(Context::session).filter(session::equals).isEmpty())
                 return;
-            if (javafx.application.Platform.isFxApplicationThread()) update.run();
-            else javafx.application.Platform.runLater(update);
+            if (javafx.application.Platform.isFxApplicationThread()) {
+                if (!closed) update.run();
+            } else javafx.application.Platform.runLater(() -> { if (!closed) update.run(); });
         }));
     }
 
@@ -142,6 +150,20 @@ public final class GenerationWorkspace implements TabProvider {
     Runnable listen(Runnable refresh) {
         observers.add(refresh);
         return () -> observers.remove(refresh);
+    }
+
+    Runnable onSources(Runnable refresh) {
+        sources.add(refresh);
+        return () -> sources.remove(refresh);
+    }
+
+    public void refreshSources() { List.copyOf(sources).forEach(Runnable::run); }
+
+    @Override public void close() {
+        closed = true;
+        observers.clear();
+        sources.clear();
+        configurations.clear();
     }
 
     /** FX thread, for task/candidate event forwarding as well as local completions. */
