@@ -16,6 +16,8 @@ import javafx.scene.layout.StackPane;
 import javafx.stage.Stage;
 
 import org.panelweft.api.*;
+import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.task.GenerationDraft;
 import org.panelweft.generation.candidate.CandidateAdoption;
 import org.panelweft.generation.workspace.GenerationWorkspace;
 import org.panelweft.ui.*;
@@ -389,6 +391,15 @@ public final class GenerationSourceProbe {
         press("generation-preview");
         waitFor("explicit removal preview", () -> find("generation-final") != null);
         check(fx(() -> base().endsWith("镜中邮差\n\n镜面堤岸\n\n镜面堤岸")), "wrong optional position removed");
+        change(() -> root.lookupAll(".titled-pane").stream().filter(TitledPane.class::isInstance)
+                .map(TitledPane.class::cast).filter(pane -> "添加角色文字".equals(pane.getText()))
+                .findFirst().orElseThrow().setExpanded(true));
+        pick(hero, "加入提示词");
+        check(gate.count(hero) == 3 && fx(() -> find("generation-send").isDisabled()
+                && find("generation-final") == null), "restoring one of two positions kept a stale preview");
+        success(hero, 2);
+        check(fx(() -> choice("镜中人物").isSelected() && row("镜中人物").getUserData().equals(links.get(2))),
+                "restored row lost identity");
     }
 
     private void lockedPlan() throws Exception {
@@ -431,6 +442,82 @@ public final class GenerationSourceProbe {
         check(module.local.calls() == 1 && module.requests.get() == 0, "unexpected request");
     }
 
+    private void changedSettings() throws Exception {
+        positions();
+        change(() -> {
+            var control = (ComboBox<?>) find("generation-size");
+            control.getSelectionModel().select(1);
+            ((Button) find("generation-preview")).fire();
+            control.getSelectionModel().select(2);
+            var other = new Endpoint(randomUUID(), Mode.REAL, "https://dashscope.aliyuncs.com", "wan2.7-image");
+            workspace.settingsChanged(new ServiceSetting(other, true, 1));
+            workspace.settingsChanged(LocalGeneration.MOCK);
+            check(find("generation-send").isDisabled(), "settings preserved stale preview");
+            addition().setText("最后一次补充");
+        });
+        press("generation-preview");
+        waitFor("latest preview", () -> find("generation-final") instanceof TextArea current
+                && current.getText().endsWith("最后一次补充"));
+        check(fx(() -> !find("generation-send").isDisabled() && ((ComboBox<?>) find("generation-size"))
+                .getSelectionModel().getSelectedIndex() == 2), "stale settings callback");
+        check(module.requests.get() == 0 && module.local.calls() == 0, "preview made a call");
+    }
+
+    private Location candidate(String prompt) {
+        var entry = new Location(View.GENERATE, session, b.asset(), b, null, null, null, null, null, null, null, null);
+        var draft = new GenerationDraft(new TaskId(randomUUID()), List.of(), null, prompt,
+                new Parameters(1, null, null, null), LocalGeneration.MOCK.endpoint().id());
+        var preview = ok(module.local.preview(entry, draft));
+        var view = ok(module.local.generate(preview, new OperationId(randomUUID())));
+        return new Location(View.CANDIDATE, session, null, null, null, null, null, null,
+                view.source().task(), view.source().candidate(), null, null);
+    }
+
+    private void simultaneousCandidates() throws Exception {
+        var first = candidate("近景一");
+        var second = candidate("近景二");
+        open(first, b);
+        waitFor("first candidate", () -> gate.count(b) == 1);
+        var other = fx(() -> {
+            var created = workspace.create(second);
+            root.getChildren().add(created.content());
+            return created;
+        });
+        waitFor("second candidate", () -> gate.count(b) == 2);
+        success(b, 1);
+        waitFor("second editor", () -> other.content().lookup("#candidate-name") != null);
+        change(() -> ((TextField) other.content().lookup("#candidate-name")).setText("后选候选"));
+        success(b, 0);
+        waitFor("first editor", () -> tab.content().lookup("#candidate-name") != null);
+        change(() -> {
+            check(((TextField) other.content().lookup("#candidate-name")).getText().equals("后选候选"),
+                    "candidate editor overwritten");
+            check(tab.location().equals(first) && other.location().equals(second), "candidate identities swapped");
+            other.close();
+            root.getChildren().remove(other.content());
+        });
+    }
+
+    private ListView<?> tasks() { return (ListView<?>) find("task-rows"); }
+
+    private void taskRefresh() throws Exception {
+        open(new Location(View.TASK, session, null, null, null, null, null, null, null, null, null, null));
+        waitFor("task list", () -> tasks() != null && tasks().getItems().size() == 3);
+        gate.hold(b);
+        change(() -> {
+            tasks().getSelectionModel().select(0);
+            workspace.refresh();
+        });
+        waitFor("refresh held", () -> gate.count(b) == 1);
+        var selected = fx(() -> {
+            tasks().getSelectionModel().select(1);
+            return tasks().getSelectionModel().getSelectedItem();
+        });
+        success(b, 0);
+        waitFor("refresh finished", () -> tasks().getItems().get(1) != selected);
+        check(fx(() -> selected.equals(tasks().getSelectionModel().getSelectedItem())), "refresh changed selected task");
+    }
+
     private void switchProject() throws Exception {
         open(unlinked, a);
         pick(a);
@@ -464,7 +551,8 @@ public final class GenerationSourceProbe {
             try {
                 var failures = new ArrayList<String>();
                 for (String test : List.of("positions", "failures", "retry", "race", "latestWins", "retryAndPick",
-                        "disabledAndRemoved", "lockedPlan", "submitAndAdopt", "switchProject")) {
+                        "disabledAndRemoved", "lockedPlan", "changedSettings", "submitAndAdopt",
+                        "simultaneousCandidates", "taskRefresh", "switchProject")) {
                     try {
                         switch (test) {
                             case "positions" -> probe.positions();
@@ -475,6 +563,9 @@ public final class GenerationSourceProbe {
                             case "retryAndPick" -> probe.retryAndPick();
                             case "disabledAndRemoved" -> probe.disabledAndRemoved();
                             case "lockedPlan" -> probe.lockedPlan();
+                            case "changedSettings" -> probe.changedSettings();
+                            case "simultaneousCandidates" -> probe.simultaneousCandidates();
+                            case "taskRefresh" -> probe.taskRefresh();
                             case "submitAndAdopt" -> probe.submitAndAdopt();
                             case "switchProject" -> probe.switchProject();
                         }

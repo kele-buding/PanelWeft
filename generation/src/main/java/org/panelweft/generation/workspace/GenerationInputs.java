@@ -55,6 +55,12 @@ final class GenerationInputs extends VBox {
             owner.inputChanged(true);
             return;
         }
+        for (var row : matches) {
+            if (row.state == State.REMOVED) {
+                row.restore();
+                return;
+            }
+        }
         boolean retried = false;
         for (var row : matches) {
             if (row.retryable()) {
@@ -83,7 +89,7 @@ final class GenerationInputs extends VBox {
         boolean retryable() { return state == State.FAILED || state == State.UNAVAILABLE; }
 
         String position() {
-            return (link.position().startsWith("text-") ? "手动添加" : link.position())
+            return link.position()
                     + (link.note() == null || link.note().isBlank() ? "" : " · " + link.note());
         }
 
@@ -118,13 +124,25 @@ final class GenerationInputs extends VBox {
         }
 
         void remove() {
-            if (locked || !retryable() || !rows.remove(link, this)) return;
+            if (locked || !retryable()) return;
+            selected = false;
             state = State.REMOVED;
             ticket++;
             getChildren().clear();
             GenerationInputs.this.getChildren().remove(this);
             owner.inputChanged(true);
             owner.message.setText("已移除 " + position() + "。请核对其余输入后重新预览");
+        }
+
+        void restore() {
+            int index = (int) rows.values().stream().takeWhile(row -> row != this)
+                    .filter(row -> row.state != State.REMOVED).count();
+            GenerationInputs.this.getChildren().add(index, this);
+            state = null;
+            selected = true;
+            load();
+            owner.inputChanged(true);
+            owner.message.setText("正在恢复 " + position());
         }
 
         void display(Detail value) {

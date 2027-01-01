@@ -148,7 +148,7 @@ public final class PlanWorkflow {
                     if (!"START_REQUESTED".equals(attempt.feedbackState())) {
                         return steps.lookup(start, attempt.planStepId());
                     }
-                    return read(bound.entry(session)).thenCompose(current -> {
+                    return steps.recover(start, feedback, () -> read(bound.entry(session)).thenCompose(current -> {
                         if (current.status() != Status.OK) {
                             return current.problem().code() == Code.STATE_CONFLICT ? stale() : unresolved();
                         }
@@ -156,8 +156,8 @@ public final class PlanWorkflow {
                         boolean valid = context.plan().revision() == feedback.expectedRevision()
                                 && context.step().state() == READY && context.step().task() == null
                                 && attempt.taskId().equals(context.task()) && bound.matchesInputs(context);
-                        return steps.recover(start, feedback, valid);
-                    });
+                        return valid ? steps.send(start, feedback) : stale();
+                    }));
                 }).thenCompose(outcome -> {
                     if (outcome.status() == Status.UNKNOWN) return unresolved();
                     if (outcome.status() == Status.OK) return running(bound);

@@ -2,6 +2,7 @@ package org.panelweft.generation.plan;
 
 import java.util.*;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 import org.panelweft.api.*;
 import org.panelweft.generation.store.*;
 import org.panelweft.generation.task.TaskResults;
@@ -164,7 +165,8 @@ final class PlanSteps {
                     || !original.equals(request(context, original.body().expectedRevision(), fact, desired.basis()))) {
                 return unresolved();
             }
-            return recover(original.id(), original.body(), valid && original.equals(desired)).thenCompose(found ->
+            return recover(original.id(), original.body(), () -> valid && original.equals(desired)
+                    ? send(original.id(), original.body()) : stale()).thenCompose(found ->
                     nextAfterVerified(context, desired, previous, ready, found, valid));
         }).thenCompose(result -> result.status() == Status.OK ? read(context.entry()) : failure(result));
     }
@@ -191,34 +193,35 @@ final class PlanSteps {
         var write = new Write(session, id, null, null, feedback.step());
         return completedFuture(write).thenCompose(w -> plans.feedback(w, feedback))
                 .thenCompose(reply -> reply.status() == Status.UNKNOWN ? completedFuture(reply)
-                        : check(id, feedback.step(), reply, null, false))
+                        : check(id, feedback.step(), reply, null, null))
                 .exceptionally(error -> unknown());
     }
 
     CompletionStage<Result<Receipt>> lookup(OperationId id, UUID step) {
-        return check(id, step, null, null, false);
+        return check(id, step, null, null, null);
     }
 
-    CompletionStage<Result<Receipt>> recover(OperationId id, Feedback original, boolean stillValid) {
-        return check(id, original.step(), null, original, stillValid);
+    CompletionStage<Result<Receipt>> recover(OperationId id, Feedback original,
+                                              Supplier<CompletionStage<Result<Receipt>>> onMissing) {
+        return check(id, original.step(), null, original, onMissing);
     }
 
     /** Outer query failure and accepted-but-pending must never cause a write. An empty lookup is
      * not proof of rollback. Only Core's same-key, same-body arbitration can close the admission gap. */
     private CompletionStage<Result<Receipt>> check(OperationId id, UUID step, Result<Receipt> direct,
-                                                    Feedback original, boolean stillValid) {
+                                                    Feedback original,
+                                                    Supplier<CompletionStage<Result<Receipt>>> onMissing) {
         var key = new OpKey(session.project(), Action.FEEDBACK, id);
         return completedFuture(key).thenCompose(k -> commands.receipt(query(), k)).thenCompose(result -> {
             if (result.status() != Status.OK || !key.equals(result.value().key())) return unresolved();
             var outcome = result.value().outcome();
             if (outcome.status() == Status.UNKNOWN) {
-                if (original == null) return unresolved();
+                if (onMissing == null) return unresolved();
                 return projects.pending(Optional.of(session)).thenCompose(inbox -> {
                     if (inbox.status() != Status.OK || inbox.value().stream().anyMatch(p -> key.equals(p.key()))) {
                         return unresolved();
                     }
-                    if (!stillValid) return stale();
-                    return send(id, original);
+                    return onMissing.get();
                 });
             }
             if (direct != null && !direct.equals(outcome) || outcome.status() == Status.OK

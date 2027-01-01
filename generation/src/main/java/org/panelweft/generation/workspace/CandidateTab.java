@@ -73,6 +73,9 @@ final class CandidateTab extends StudioTab {
         body.getChildren().setAll(wrap(service(source.endpoint()) + "    " + date(row.createdAt())),
                 pictures, evidence, more("生成来源与实际提示词", new VBox(8,
                         wrap(output(source.sent()) + " · 无参考图片外发"), read(source.prompt(), 5),
+                        read(source.inputs().stream().map(link -> link.position()
+                                + (link.note() == null ? "" : " · " + link.note()))
+                                .collect(java.util.stream.Collectors.joining("\n")), 3),
                         read("任务 " + at.task().value() + "\n候选 " + at.candidate().value()
                                 + "\n尝试 " + source.attempt() + " · 修订 " + row.revision(), 3))));
         compare(review.comparisons());

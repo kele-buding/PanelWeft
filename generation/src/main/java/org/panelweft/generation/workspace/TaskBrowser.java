@@ -69,7 +69,7 @@ final class TaskBrowser extends VBox {
                     // Candidates have no formal Ref. Use a sequential resource lease for visible cells only.
                     thumbnails = thumbnails.thenComposeAsync(ignored -> {
                         if (closed || revision != current) return CompletableFuture.completedFuture(null);
-                        return Picture.read(studio, candidate.resourceId(), 288).thenAcceptAsync(image -> {
+                        return Picture.read(studio, candidate.resourceId(), 288).thenAccept(image -> studio.runLater(() -> {
                             if (closed || revision != current) return;
                             if (image == null) surface.getChildren().setAll(StudioTab.wrap("缩略图暂不可用"));
                             else {
@@ -77,7 +77,7 @@ final class TaskBrowser extends VBox {
                                 picture.getStyleClass().add("candidate-thumbnail");
                                 surface.getChildren().setAll(picture);
                             }
-                        }, Platform::runLater);
+                        }));
                     }, Platform::runLater).exceptionally(failure -> null);
                 }
                 text.getChildren().add(buttons);

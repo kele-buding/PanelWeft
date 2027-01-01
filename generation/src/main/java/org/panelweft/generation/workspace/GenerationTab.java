@@ -117,7 +117,7 @@ final class GenerationTab extends StudioTab {
         var target = frame;
         requestedShot = ref;
         message.setText("正在读取所选分镜…");
-        show(studio.assets.detail(studio.query(), ref),
+        show(CompletableFuture.completedFuture(ref).thenCompose(r -> studio.assets.detail(studio.query(), r)),
                 () -> request == redrawTicket && shot == null && !edited && target.equals(frame)
                         && ref.equals(requestedShot), detail -> {
                     if (!detail.info().ref().equals(ref)) message.setText("读取的分镜版本不匹配，请重新选择");
@@ -142,8 +142,7 @@ final class GenerationTab extends StudioTab {
         }
         if (shotPicker != null) shotPicker.close();
         shot = detail;
-        source = originals.isEmpty() ? new Link(shot.info().ref(), Use.SOURCE, "shot", null, null, null)
-                : originals.getFirst();
+        source = originals.isEmpty() ? defaultSource(inputs) : originals.getFirst();
         entry = plan == null ? studio.at(View.GENERATE, detail.info().ref()) : at;
         body.getChildren().clear();
         body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
@@ -184,6 +183,14 @@ final class GenerationTab extends StudioTab {
         actions.getItems().setAll(preview, send, go("任务记录", Icon.CLOCK, studio.task(null, null)));
         compose();
         message.setText("请预览完整请求后再确认。参考图仅供查看");
+    }
+
+    private Link defaultSource(List<Link> frameLinks) {
+        var positions = frameLinks.stream().map(Link::position).collect(Collectors.toSet());
+        shot.effective().forEach(link -> positions.add(link.position()));
+        String position = "shot";
+        for (int i = 2; positions.contains(position); i++) position = "shot-" + i;
+        return new Link(shot.info().ref(), Use.SOURCE, position, null, null, null);
     }
 
     private FlowPane options() {
