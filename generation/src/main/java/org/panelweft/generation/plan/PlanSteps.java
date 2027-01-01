@@ -154,7 +154,7 @@ final class PlanSteps {
         boolean valid = desired.body().expectedRevision() == context.plan().revision() && switch (fact) {
             case READY_TO_ACCEPT -> state == RUNNING || state == BLOCKED;
             case FAILED, CANCELLED -> state == AWAITING_ACCEPTANCE || state == RUNNING;
-            case STARTED -> state == READY;
+            case STARTED -> state == READY || state == BLOCKED && context.step().spec().work() == Work.REPLACE;
             case SAVED -> state == DONE;
             default -> false;
         };
@@ -184,8 +184,13 @@ final class PlanSteps {
     private CompletionStage<Result<Receipt>> nextAfterVerified(PlanContext context, PlanFeedback desired,
                                                                 PlanFeedback previous, AttemptRecord ready,
                                                                 Result<Receipt> result, boolean valid) {
-        if (result.status() == Status.OK && valid && desired.body().fact() == Fact.READY_TO_ACCEPT
-                && context.step().state() == BLOCKED && !desired.equals(previous)
+        var fact = desired.body().fact();
+        var state = context.step().state();
+        // A cancelled page restarts from STARTED. Each new cycle must first verify the old binding.
+        boolean retry = fact == Fact.READY_TO_ACCEPT && state == BLOCKED
+                || context.step().spec().work() == Work.REPLACE
+                && (fact == Fact.STARTED && state == BLOCKED || fact == Fact.READY_TO_ACCEPT && state == RUNNING);
+        if (result.status() == Status.OK && valid && retry && !desired.equals(previous)
                 && (previous != null || ready != null && !desired.id().equals(ready.readyFeedbackOperationId()))) {
             return bindAndSend(desired, previous, ready);
         }

@@ -136,6 +136,24 @@ public final class PlanOperations implements UpdatePlanService {
         return shot == null ? fail(Code.ILLEGAL_REFERENCE) : ok(shot);
     }
 
+    /** A BLOCKED view can be a temporary invalid-input projection. Do not allocate another
+     * READY feedback key for it. The actual write repeats these checks in PlanChange. */
+    public CompletionStage<Result<Unit>> generationReady(Query query, UUID plan, UUID id, TaskId task,
+                                                          int attempt, long revision) {
+        return writes.read(query, () -> {
+            var snapshot = PlanRepository.load(plan, null);
+            var step = snapshot == null ? null : snapshot.steps().get(id);
+            if (step == null || step.spec().work() != Work.GENERATE || task == null
+                    || !task.equals(step.task()) || step.attempt() != attempt) return fail(Code.STATE_CONFLICT);
+            if (revision != snapshot.revision() || snapshot.invalid().containsKey(id)) return fail(Code.STALE_QUERY);
+            if (step.state() == StepState.AWAITING_ACCEPTANCE) return ok(Unit.DONE);
+            var fact = new Feedback(plan, id, revision, Fact.READY_TO_ACCEPT, task, attempt, null, null);
+            var next = StepTransitions.feedback(snapshot, fact, false,
+                    snapshot.blocks().get(id) == Block.SELF && PlanChange.resumable(id));
+            return next.status() == Status.OK ? ok(Unit.DONE) : fail(Code.STATE_CONFLICT);
+        });
+    }
+
     /** Offer a user-confirmed local recovery only after checking the original journal and dependencies. */
     public CompletionStage<Result<Fact>> resumeReplacement(Query query, UUID plan, UUID id, long revision) {
         return writes.read(query, () -> {
@@ -147,6 +165,19 @@ public final class PlanOperations implements UpdatePlanService {
             }
             return ok(PlanChange.resumable(id) ? Fact.READY_TO_ACCEPT : Fact.STARTED);
         });
+    }
+
+    /**
+     * Workbench recovery only. The public plan revision covers all branches and a projected
+     * BLOCKED state can be transient. Verify the failed command and the step as recorded at
+     * confirmation, then return the last durable revision of just that step in this snapshot.
+     */
+    public CompletionStage<Result<Long>> replacementProgress(Query query, UUID plan, UUID step, long observed,
+                                                               Ref page, DraftMark submitted, OpKey key, long origin) {
+        if (key.action() != Action.REPLACE_SLOTS || !key.project().equals(query.session().project())
+                || origin < 0 || observed < origin) return completedFuture(fail(Code.INVALID_ARGUMENT));
+        return writes.read(query, () -> PlanRepository.replacementProgress(
+                plan, step, observed, page, submitted, key, origin));
     }
 
     /** Workbench metadata. Plan itself intentionally has no wall-clock field. */

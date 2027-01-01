@@ -86,6 +86,28 @@ final class PlanRepository {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    static Result<Long> replacementProgress(UUID plan, UUID step, long observed, Ref page,
+                                             DraftMark submitted, OpKey key, long origin) {
+        var rows = sql().query("""
+                SELECT latest.plan_rev FROM operation o
+                  JOIN plan_step s ON s.id=o.step_id AND s.work='REPLACE'
+                  JOIN update_plan p ON p.id=s.plan_id
+                  JOIN asset_version v ON v.id=s.base_id AND v.asset_id=o.asset_id
+                  JOIN step_record initial ON initial.step_id=s.id AND initial.plan_rev=(
+                    SELECT max(plan_rev) FROM step_record WHERE step_id=s.id AND plan_rev<=?)
+                  JOIN step_record latest ON latest.step_id=s.id AND latest.plan_rev=(
+                    SELECT max(plan_rev) FROM step_record WHERE step_id=s.id)
+                 WHERE o.project_id=? AND o.action='REPLACE_SLOTS' AND o.operation_id=? AND o.status='FAILED'
+                   AND o.draft_id=? AND o.edit_seq=? AND s.id=? AND p.id=? AND p.revision=?
+                   AND v.asset_id=? AND v.id=?
+                   AND initial.state='AWAITING_ACCEPTANCE' AND initial.fact='READY_TO_ACCEPT'
+                   AND latest.plan_rev<=p.revision AND latest.state=s.state AND latest.block_kind IS s.block_kind
+                """, r -> r.getLong(1), origin, key.project().value().toString(), key.id().value().toString(),
+                submitted.draft().value().toString(), submitted.sequence(), step.toString(), plan.toString(),
+                observed, page.asset().value().toString(), id(page));
+        return rows.size() == 1 ? ok(rows.getFirst()) : fail(Code.STATE_CONFLICT);
+    }
+
     static boolean bound(UUID step) {
         return !sql().query("SELECT 1 FROM plan_step WHERE id=? AND task_id IS NOT NULL",
                 r -> true, step.toString()).isEmpty();

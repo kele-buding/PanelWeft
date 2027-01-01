@@ -26,6 +26,9 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
             for (var provider : bundle.tabs()) tabs.add(withoutProjects(provider));
             var navigation = new ArrayList<>(evidence.navigation(library));
             runtime.workspace(host).ifPresent(studio -> {
+                studio.plans().useReadyCheck(runtime.plans()::generationReady);
+                studio.plans().pageWrites().useHistory(runtime.plans()::replacementProgress);
+                studio.plans().pageWrites().useResumeCheck(runtime.plans()::resumeReplacement);
                 navigation.replaceAll(entry -> "generation.tasks".equals(entry.key()) ? studio.navigation() : entry);
                 panels.add(studio.panel());
                 panels.add(panel("generation.layout", View.PAGE, scope -> new PagesPanel(runtime, host, scope)));
