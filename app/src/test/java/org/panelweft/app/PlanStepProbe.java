@@ -19,10 +19,12 @@ import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.stage.Stage;
 import org.panelweft.api.AssetId;
+import org.panelweft.api.Code;
 import org.panelweft.api.Fact;
 import org.panelweft.api.Feedback;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.OrderKind;
+import org.panelweft.api.Plan;
 import org.panelweft.api.Query;
 import org.panelweft.api.Ref;
 import org.panelweft.api.Requirement;
@@ -223,13 +225,45 @@ public final class PlanStepProbe {
         ok(fx(() -> project.host().open(EvidenceViews.plan(session, planId, stepId))));
         until(() -> active(project) instanceof PlanTab t && t.content().lookup("#plan-steps") instanceof TableView<?>);
         var tab = fx(() -> (PlanTab) active(project));
-        until(() -> stepsTable().getItems().stream().anyMatch(s -> stepId.equals(s.spec().id())));
+        selectProjectedStep(tab, ok(runtime.plans().get(query(), planId)), stepId);
+        return tab;
+    }
+
+    private static Step step(Plan plan, UUID id) {
+        return plan.ordered().stream().filter(s -> id.equals(s.spec().id())).findFirst().orElseThrow();
+    }
+
+    private void selectProjectedStep(PlanTab tab, Plan expected, UUID id) throws Exception {
+        // Independent writes can change both projected states without changing the plan revision.
+        var target = step(expected, id);
+        until(() -> active(project) == tab && stepsTable().getItems().equals(expected.ordered()));
         change(() -> {
             var table = stepsTable();
-            table.getItems().stream().filter(s -> stepId.equals(s.spec().id()))
-                    .findFirst().ifPresent(table.getSelectionModel()::select);
+            check(table.getItems().equals(expected.ordered()), "表格已偏离 Core 的步骤投影");
+            table.getSelectionModel().select(table.getItems().indexOf(target));
         });
-        return tab;
+        until(() -> active(project) == tab && stepsTable().getItems().equals(expected.ordered())
+                && target.equals(stepsTable().getSelectionModel().getSelectedItem()));
+    }
+
+    private void assertDownstreamGuard(PlanTab tab, Plan expected, StepSpec downstream) throws Exception {
+        selectProjectedStep(tab, expected, downstream.id());
+        if (step(expected, downstream.id()).state() == StepState.WAITING) {
+            until(() -> contentButton("等待前置") != null && contentButton("等待前置").isDisabled());
+        } else {
+            check(step(expected, downstream.id()).state() == StepState.BLOCKED, "失效前置的下游应受阻");
+            pressContentButton("核对后重试");
+            until(() -> active(project) == tab && tab.status.getText().startsWith("请刷新计划"));
+        }
+        check(fx(() -> contentButton("前往编辑") == null), "前置未满足不得提供前往编辑");
+        var base = downstream.base();
+        var route = fx(() -> project.host().open(new Location(View.EDIT, session, base.asset(), base, null, null,
+                null, null, null, null, expected.id(), downstream.id()))).toCompletableFuture().join();
+        check(route.status() != Status.OK && route.problem().code() == Code.STATE_CONFLICT,
+                "前置未满足的步骤应因状态冲突拒绝进入编辑");
+        check(fx(() -> active(project) == tab), "前置未满足不得打开编辑页");
+        check(expected.equals(ok(runtime.plans().get(query(), expected.id()))), "前置未完成不得推进计划或步骤");
+        check(ok(runtime.queries().summary(query(), base.asset())).current().equals(base), "下游正式版本不得改变");
     }
 
     private void pressContentButton(String text) throws Exception {
@@ -368,7 +402,14 @@ public final class PlanStepProbe {
         var step2b = new StepSpec(UUID.randomUUID(), far, Work.MANUAL, List.of(),
                 inputsWithPredecessor(far, role.asset(), step2a.id()));
         UUID plan2 = createPlan(step2a, step2b);
+        // 2a. The predecessor is executable, but its downstream must wait for a formal result.
         var plan2Tab = openPlanTab(plan2, step2a.id());
+        var valid = ok(runtime.plans().get(query(), plan2));
+        check(step(valid, step2a.id()).state() == StepState.READY
+                && step(valid, step2b.id()).state() == StepState.WAITING
+                && valid.ordered().stream().allMatch(s -> s.result() == null), "前置可执行时下游应等待");
+        assertDownstreamGuard(plan2Tab, valid, step2b);
+        selectProjectedStep(plan2Tab, valid, step2a.id());
         pressContentButton("前往编辑");
         until(() -> active(project) instanceof EditTab e && e.handoff() != null && e.ready()
                 && e.handoff().mode() == PlanMode.LOCATED && e != planEdit);
@@ -379,6 +420,11 @@ public final class PlanStepProbe {
         until(exitEdit::dirty);
         selectTab(plan2Tab);
         until(() -> active(project) == plan2Tab);
+        var running = ok(runtime.plans().get(query(), plan2));
+        check(step(running, step2a.id()).state() == StepState.RUNNING
+                && step(running, step2b.id()).state() == StepState.WAITING, "开始前置不会解除下游等待");
+        assertDownstreamGuard(plan2Tab, running, step2b);
+        System.out.println("PASS 2a 前置 READY → RUNNING，下游 WAITING、等待前置禁用且路由被拒");
         selectTab(exitEdit);
         until(() -> active(project) == exitEdit);
         check(fx(() -> "退出后独立保存内容".equals(descriptionNow()) && exitEdit.dirty()), "切页后未保存输入丢失");
@@ -390,38 +436,31 @@ public final class PlanStepProbe {
         check(fx(() -> paneButton("保存") != null && !paneButton("保存").isDisabled()),
                 "退出后独立面板保存应启用");
         check(saveMenuEnabled(), "退出后工作台保存应启用");
-        long revisionBeforeIndependent = ok(runtime.plans().get(query(), plan2)).revision();
+        // 2b. Saving the character independently invalidates the predecessor's original base.
+        check(running.equals(ok(runtime.plans().get(query(), plan2))), "退出计划编辑不得推进计划");
         workbenchSave();
         await("独立保存产生新当前版", () -> !ok(runtime.queries().summary(query(), role.asset()))
                 .current().equals(role));
         var independentSaved = ok(runtime.queries().summary(query(), role.asset())).current();
-        await("独立保存未推进步骤", () -> {
+        check(independentSaved.asset().equals(role.asset()) && !independentSaved.equals(role)
+                && !independentSaved.equals(savedRef), "独立保存应产生角色新版本");
+        await("前置失效后 Core 投影为 BLOCKED / BLOCKED", () -> {
             var plan = ok(runtime.plans().get(query(), plan2));
-            var stepA = plan.ordered().stream().filter(s -> s.spec().id().equals(step2a.id())).findFirst().orElseThrow();
-            return stepA.state() != StepState.DONE && stepA.result() == null;
+            return step(plan, step2a.id()).state() == StepState.BLOCKED
+                    && step(plan, step2b.id()).state() == StepState.BLOCKED;
         });
-        var afterIndependent = ok(runtime.plans().get(query(), plan2));
-        check(afterIndependent.revision() == revisionBeforeIndependent, "独立保存不得改变计划修订");
-        check(!independentSaved.equals(savedRef), "独立保存应产生新版本");
+        var blocked = ok(runtime.plans().get(query(), plan2));
+        check(blocked.revision() == running.revision() && blocked.ordered().stream()
+                .allMatch(s -> s.state() == StepState.BLOCKED && s.result() == null),
+                "独立保存不得推进计划修订或产生步骤结果");
+        check(step(blocked, step2a.id()).spec().base().equals(role)
+                && ("前置步骤受阻 " + step2a.id()).equals(step(blocked, step2b.id()).message()),
+                "应为原角色基准失效导致下游受阻");
         until(() -> !saveMenuEnabledNow());
         shot("exited");
-
-        // Unmet predecessor: PlanTab shows a disabled waiting action; the editor stays blocked.
         selectTab(plan2Tab);
-        until(() -> active(project) == plan2Tab);
-        until(() -> stepsTable().getItems().stream().anyMatch(s -> step2b.id().equals(s.spec().id())));
-        change(() -> stepsTable().getItems().stream().filter(s -> step2b.id().equals(s.spec().id()))
-                .findFirst().ifPresent(stepsTable().getSelectionModel()::select));
-        until(() -> contentButton("等待前置") != null && contentButton("等待前置").isDisabled());
-        check(fx(() -> contentButton("前往编辑") == null), "等待前置的步骤不应提供前往编辑/开始执行");
-        var blockedOpen = fx(() -> project.host().open(new Location(View.EDIT, session, far.asset(), far, null, null,
-                null, null, null, null, plan2, step2b.id()))).toCompletableFuture().join();
-        check(blockedOpen.status() != Status.OK, "前置未满足的步骤不能进入编辑");
-        check(fx(() -> active(project) == plan2Tab), "前置未满足不得打开编辑页");
-        check(ok(runtime.plans().get(query(), plan2)).ordered().stream()
-                .filter(s -> s.spec().id().equals(step2b.id())).findFirst().orElseThrow().result() == null,
-                "前置未完成不得推进步骤");
-        System.out.println("PASS 2 退出后独立保存 Write.step 为空、步进不变；切页保留输入；前置未完成不可执行/保存");
+        assertDownstreamGuard(plan2Tab, blocked, step2b);
+        System.out.println("PASS 2b 切页保留输入，退出后独立保存，BLOCKED / BLOCKED，核对后重试不能越过前置");
 
         // ---------- 3. Stale plan revision blocks old context; explicit reload recovers ----------
         Ref currentDelivery = ok(runtime.queries().summary(query(), delivery.asset())).current();
@@ -496,6 +535,6 @@ public final class PlanStepProbe {
 
         check(close(windows.desktop(), project), "清理后的项目窗口无法关闭");
         windows.stop();
-        System.out.println("PLAN PROBE PASS A25-01/A25-03 正式工作台真实控件验证");
+        System.out.println("PLAN PROBE PASS A25-01/A25-03/A33-07 正式工作台真实控件验证");
     }
 }
