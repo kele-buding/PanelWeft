@@ -31,7 +31,9 @@ import org.panelweft.editor.runtime.PreviewLoader;
 import org.panelweft.editor.service.ReferencePickerController;
 import org.panelweft.editor.service.ShotEditorController;
 import org.panelweft.ui.Icon;
+import org.panelweft.ui.Location;
 import org.panelweft.ui.Ui;
+import org.panelweft.ui.View;
 import org.panelweft.ui.Workbench;
 
 /** F05-UI4: whole shot order, per-row content/refs, read-only script filter and conflicts. */
@@ -43,6 +45,8 @@ public final class ShotEditorPane extends VBox {
     private final Label status = Ui.label("", "subtitle");
     private final Label conflict = Ui.label("", "warning");
     private final Label message = Ui.label("", "hint");
+    private final Button generate = Ui.button("生成画格", Icon.GENERATE, this::generate);
+    private final Label guidance = EditorLayout.wrap(Ui.label("", "hint"));
     private final Label filterLabel = Ui.label("未筛选", "muted");
     private final Label filterProblem = Ui.label("", "warning");
     private final ListView<ShotRow> rows = new ListView<>();
@@ -87,6 +91,7 @@ public final class ShotEditorPane extends VBox {
         clearScript = Ui.button("清除脚本关联", Icon.CLOSE,
                 () -> run(controller.setScriptRef(selectedLocal(), null)));
         save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
+        generate.setId("shot-generate");
         confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK, () -> run(controller.confirmDuplicate()));
         retryDetail = Ui.button("重试详情", Icon.REFRESH, () -> run(controller.loadShotDetail(selectedLocal())));
         reloadAfterConflict = Ui.button("重读并查看", Icon.REFRESH, () -> {
@@ -158,26 +163,45 @@ public final class ShotEditorPane extends VBox {
                         + (item.removalPending() ? " · 待移除" : ""));
             }
         });
-        var filterBar = Ui.toolbar(Ui.label("筛选脚本：", "section"), filterLabel, filterSelected, retryFilter,
+        var filterBar = EditorLayout.actions(Ui.label("筛选脚本：", "section"), filterLabel, filterSelected, retryFilter,
                 clearFilter);
-        var orderActions = Ui.toolbar(moveUp, moveDown, cancelReorder, addShot);
-        var left = new VBox(4, Ui.label("分镜顺序（选中保持；筛选后只读）", "section"), rows, orderActions);
-        var right = new VBox(4, Ui.row(8, Ui.label("名称*", "section"), nameField),
+        var orderActions = EditorLayout.actions(moveUp, moveDown, cancelReorder, addShot);
+        orderActions.setPrefWrapLength(240);
+        var left = new VBox(4, EditorLayout.wrap(Ui.label("分镜顺序（选中保持；筛选后只读）", "section")),
+                rows, orderActions);
+        var right = new VBox(4, EditorLayout.field("名称*", nameField),
                 Ui.label("画面描述", "section"), descriptionArea,
                 Ui.label("动作", "section"), actionArea,
                 Ui.label("对白", "section"), dialogueArea,
-                Ui.row(8, Ui.label("关联脚本版本", "section"), scriptLabel, clearScript, pickScript),
+                EditorLayout.actions(Ui.label("关联脚本版本", "section"), scriptLabel, clearScript, pickScript),
                 Ui.label("引用（具体版本）", "section"), references, toggleRemoval,
-                Ui.toolbar(addCharacterRef, addSceneRef, addPropRef, addMaterialRef), pickerHost);
+                EditorLayout.actions(addCharacterRef, addSceneRef, addPropRef, addMaterialRef), pickerHost);
         HBox.setHgrow(right, Priority.ALWAYS);
         var body = new HBox(12, left, right);
         HBox.setHgrow(left, Priority.SOMETIMES);
-        var actions = Ui.toolbar(save, confirmDuplicate, retryDetail, reloadAfterConflict, cancelCheck, verify, retryAck);
-        getChildren().addAll(title, status, filterBar, filterProblem, body, actions, conflict, message);
+        var actions = EditorLayout.actions(confirmDuplicate, retryDetail, reloadAfterConflict, cancelCheck, verify, retryAck);
+        getChildren().addAll(EditorLayout.actions(title, save, generate), EditorLayout.wrap(status), guidance, filterBar,
+                filterProblem, body, actions, conflict, message);
         refresh();
     }
 
     public ShotEditorController controller() { return controller; }
+
+    private void generate() {
+        var source = controller.generationSource();
+        if (source.status() != Status.OK) {
+            guidance.setText(source.problem().message());
+            return;
+        }
+        var ref = source.value();
+        var target = new Location(View.GENERATE, controller.session(), ref.asset(), ref,
+                null, null, null, null, null, null, null, null);
+        workbench.open(target).whenComplete((result, error) -> controller.onUi(() -> {
+            if (error != null || result == null || result.status() != Status.OK) {
+                guidance.setText("无法打开生成工作区，请核对分镜版本或稍后重试");
+            }
+        }));
+    }
 
     private void bind(TextInputControl field, BiFunction<DraftId, String, Result<Unit>> edit) {
         field.textProperty().addListener((property, previous, value) -> {
@@ -369,6 +393,9 @@ public final class ShotEditorPane extends VBox {
                         : "脚本 @ " + EditorText.shortId(selected.scriptRef().version().value()));
             }
             boolean ready = selected != null && selected.detailLoaded();
+            var source = controller.generationSource();
+            generate.setDisable(source.status() != Status.OK);
+            guidance.setText(source.status() == Status.OK ? "" : source.problem().message());
             boolean editableNow = editable && ready;
             for (TextInputControl field : new TextInputControl[]{nameField, descriptionArea, actionArea, dialogueArea}) {
                 field.setEditable(editableNow);

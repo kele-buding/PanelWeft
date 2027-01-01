@@ -51,6 +51,7 @@ import org.panelweft.editor.model.DraftRebase;
 import org.panelweft.editor.model.DraftReconcile;
 import org.panelweft.editor.model.LinkSlot;
 import org.panelweft.editor.model.PendingCheck;
+import org.panelweft.editor.model.PlanMode;
 import org.panelweft.editor.model.SaveAttempt;
 import org.panelweft.editor.model.SaveStatus;
 import org.panelweft.editor.model.ShotEditState;
@@ -216,6 +217,26 @@ public final class ShotEditorController implements SaveCoordinator.Target, Draft
         return live() && state.loaded() && !state.readOnly() && !state.filterActive() && dirty()
                 && !hasPendingUnknown() && pendingCheck() == null && !saving() && !conflict()
                 && !state.stale() && !discarding && saves.planAllowsSave();
+    }
+
+    /** A generation request must name the selected row's published version, never the order draft. */
+    public Result<Ref> generationSource() {
+        var row = state.selectedRow();
+        if (!live() || !state.loaded() || row == null || !row.detailLoaded()
+                || state.filterActive() && !state.visibleRows().contains(row)) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "请选择已加载的分镜");
+        }
+        var plan = saves.planStep();
+        if (plan != null && plan.planContext() && plan.mode() != PlanMode.EXITED) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "请在更新计划中核对当前步骤");
+        }
+        if (leaveBlocked() || pendingCheck() != null) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "请先核对分镜保存结果");
+        }
+        if (row.isNew() || row.dirty() || row.base() == null || !row.assetId().equals(row.base().asset())) {
+            return EditorResults.failed(Code.STATE_CONFLICT, "请先保存所选分镜，再生成画格");
+        }
+        return EditorResults.ok(row.base());
     }
 
     private boolean live() {

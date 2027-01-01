@@ -504,9 +504,29 @@ public final class LibraryTab implements WorkspaceTab {
             badges.getChildren().add(Ui.badge(EditorText.access(info.content()), "danger"));
         }
         detailBox.getChildren().addAll(title, badges);
-        if (info.ability().readable() && isEditableKind(detail.kind())) {
-            detailBox.getChildren().add(Ui.button(current ? "打开编辑" : "查看此版本", current ? Icon.EDIT : Icon.EYE,
-                    () -> openEditor(state.asset(), info.ref())));
+        if (info.ability().readable()) {
+            var actions = EditorLayout.actions();
+            if (isEditableKind(detail.kind())) {
+                actions.getChildren().add(Ui.button(current ? "打开编辑" : "查看此版本", current ? Icon.EDIT : Icon.EYE,
+                        () -> openEditor(state.asset(), info.ref())));
+            }
+            if (detail.kind() == Kind.SHOT && info.ability().selectable()) {
+                var generate = Ui.button("生成画格", Icon.GENERATE,
+                        () -> openAsset(View.GENERATE, state.asset(), info.ref()));
+                generate.setId("library-generate");
+                actions.getChildren().add(generate);
+            } else if (detail.kind() == Kind.FRAME) {
+                var frame = Ui.button("查看画格", Icon.IMAGE, () -> openAsset(View.FRAME, state.asset(), info.ref()));
+                frame.setId("library-frame");
+                actions.getChildren().add(frame);
+            } else if (detail.kind() == Kind.PAGE) {
+                boolean edit = current && info.ability().writable();
+                var page = Ui.button(edit ? "编辑页面" : "查看此页版", Icon.PAGE,
+                        () -> openAsset(View.PAGE, state.asset(), edit ? null : info.ref()));
+                page.setId("library-page");
+                actions.getChildren().add(page);
+            }
+            if (!actions.getChildren().isEmpty()) detailBox.getChildren().add(actions);
         }
         if (current && detail.kind() == Kind.FRAME && info.ability().writable()) {
             detailBox.getChildren().add(Ui.button("追加手修稿…", Icon.EDIT, this::openHandEdit));
@@ -571,13 +591,17 @@ public final class LibraryTab implements WorkspaceTab {
      * Historical viewing always keeps the exact Ref. A failed open keeps the current selection.
      */
     public void openEditor(AssetId asset, Ref exact) {
+        openAsset(View.EDIT, asset, exact);
+    }
+
+    private void openAsset(View view, AssetId asset, Ref exact) {
         if (closed || asset == null) return;
-        var target = new Location(View.EDIT, session, asset, exact, null, null,
+        var target = new Location(view, session, asset, exact, null, null,
                 null, null, null, null, null, null);
         workbench.open(target).whenComplete((result, error) -> ui.run(() -> {
             if (closed) return;
             if (error != null || result == null || result.status() != Status.OK) {
-                workbench.notifyUser("无法打开编辑页，已保留当前选择",
+                workbench.notifyUser("无法打开工作区，已保留当前选择",
                         result == null ? Optional.empty() : Optional.ofNullable(result.problem()));
             }
         }));

@@ -3,6 +3,7 @@ package org.panelweft.app;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Predicate;
 import org.panelweft.api.*;
 import org.panelweft.editor.ui.EditTab;
 import org.panelweft.ui.Location;
@@ -20,6 +21,10 @@ final class EditorRoutes {
     }
 
     static CompletionStage<Result<Target>> resolve(ProjectRuntime runtime, Location at) {
+        return resolve(runtime, at, ignored -> false);
+    }
+
+    static CompletionStage<Result<Target>> resolve(ProjectRuntime runtime, Location at, Predicate<View> registered) {
         if (at.view() != View.EDIT || at.draft() != null || at.plan() != null) {
             return FxWorkbench.success(new Target(at, false));
         }
@@ -29,13 +34,26 @@ final class EditorRoutes {
             if (reply.status() != Status.OK) return new Result<Target>(reply.status(), null, reply.problem());
             var asset = reply.value();
             if (!id.equals(asset.id())) return Feedback.<Target>failed(Code.ILLEGAL_REFERENCE);
-            return new Result<>(Status.OK, resolve(at, asset.kind(), asset.current()), null);
+            return new Result<>(Status.OK, resolve(at, asset.kind(), asset.current(), registered), null);
         });
     }
 
     static Target resolve(Location at, Kind kind, Ref current) {
+        return resolve(at, kind, current, ignored -> false);
+    }
+
+    /** Overview, trace and impact may only know a version. Never make an exact page link writable. */
+    static Target resolve(Location at, Kind kind, Ref current, Predicate<View> registered) {
         var ref = at.exact() == null ? current : at.exact();
         boolean history = !current.equals(ref);
+        if (kind == Kind.FRAME && registered.test(View.FRAME)) {
+            return new Target(new Location(View.FRAME, at.session(), ref.asset(), ref, null, null,
+                    null, at.linkPosition(), null, null, null, null), history);
+        }
+        if (kind == Kind.PAGE && registered.test(View.PAGE)) {
+            return new Target(new Location(View.PAGE, at.session(), ref.asset(), at.exact(), null, null,
+                    at.position(), null, null, null, null, null), history);
+        }
         // The library owns controlled previews and frame append. Other unsupported kinds use
         // the complete version snapshot. Historical media remain independently addressable.
         var view = editable(kind) ? View.EDIT

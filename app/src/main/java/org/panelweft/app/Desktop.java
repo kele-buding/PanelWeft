@@ -365,7 +365,9 @@ final class Desktop implements AutoCloseable {
                 bounds.show();
                 projects.put(info.id(), window);
                 focus(stage);
-                if (skipped > 0) host.notifyUser("有 " + skipped + " 个标签已失效或暂不可用，已跳过", Optional.empty());
+                if (!host.registered(org.panelweft.ui.View.GENERATE)) {
+                    host.notifyUser("生成服务未就绪，AI 生成和排版暂不可用。请核对项目后重新打开。", Optional.empty());
+                } else if (skipped > 0) host.notifyUser("有 " + skipped + " 个标签已失效或暂不可用，已跳过", Optional.empty());
                 return Results.ok(Unit.DONE);
             }, Platform::runLater).whenCompleteAsync((done, error) -> {
                 if (error != null) {

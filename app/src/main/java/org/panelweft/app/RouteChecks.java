@@ -20,12 +20,7 @@ final class RouteChecks {
         if (at.session() == null || !runtime.session().equals(Optional.of(at.session()))) {
             return completedFuture(Code.SESSION_INVALID);
         }
-        boolean generation = at.view() == View.GENERATE;
-        if ((at.view() == View.CANDIDATE) != (at.candidate() != null)
-                || generation && (at.exact() == null || at.task() != null || at.draft() != null
-                        || at.position() != null || at.linkPosition() != null || at.compareWith() != null)) {
-            return completedFuture(Code.INVALID_ARGUMENT);
-        }
+        if (!validFields(at)) return completedFuture(Code.INVALID_ARGUMENT);
         var query = new Query(at.session(), UUID.randomUUID());
         CompletionStage<Code> checks = completedFuture(null);
         if (at.task() != null && at.plan() == null) checks = checks.thenCompose(ignored -> {
@@ -42,14 +37,19 @@ final class RouteChecks {
                     if (draft.value().isEmpty()) return Code.STATE_CONFLICT;
                     var head = draft.value().get().head();
                     if (!head.id().equals(at.draft())
+                            || (at.view() == View.PAGE) != (head.kind() == Kind.PAGE)
                             || at.asset() != null && (head.base() == null || !head.base().asset().equals(at.asset()))
                             || at.exact() != null && !at.exact().equals(head.base())) return Code.STATE_CONFLICT;
                     return null;
                 })
                 : completedFuture(code));
         if (at.exact() == null && at.asset() != null) checks = checks.thenCompose(code -> code == null
-                ? runtime.queries().summary(query, at.asset()).thenApply(row -> row.status() == Status.OK
-                        ? null : row.problem().code()) : completedFuture(code));
+                ? runtime.queries().summary(query, at.asset()).thenApply(row -> {
+                    if (row.status() != Status.OK) return row.problem().code();
+                    if (!at.asset().equals(row.value().id()) || at.view() == View.PAGE && row.value().kind() != Kind.PAGE)
+                        return Code.ILLEGAL_REFERENCE;
+                    return null;
+                }) : completedFuture(code));
         if (at.exact() != null) {
             var refs = new HashSet<Ref>();
             refs.add(at.exact());
@@ -77,8 +77,36 @@ final class RouteChecks {
         }
         if (at.plan() != null) checks = checks.thenCompose(code -> code == null
                 ? planned(runtime, query, at, revision) : completedFuture(code));
+        if (at.candidate() != null) checks = checks.thenCompose(code -> code == null
+                ? candidate(runtime, at) : completedFuture(code));
         return checks.thenApply(code -> runtime.session().equals(Optional.of(at.session())) ? code : Code.SESSION_INVALID)
                 .exceptionally(error -> Code.PERSISTENCE_ERROR);
+    }
+
+    private static boolean validFields(Location at) {
+        if ((at.view() == View.CANDIDATE) != (at.candidate() != null)) return false;
+        if (at.task() != null && at.view() != View.TASK && at.view() != View.CANDIDATE) return false;
+        return switch (at.view()) {
+            case TASK, CANDIDATE -> at.asset() == null && at.exact() == null && at.draft() == null
+                    && at.position() == null && at.linkPosition() == null;
+            case GENERATE, FRAME -> at.exact() != null && at.compareWith() == null && at.draft() == null
+                    && at.position() == null && (at.view() == View.GENERATE ? at.linkPosition() == null : at.plan() == null);
+            case PAGE -> at.compareWith() == null && at.linkPosition() == null
+                    && (at.plan() == null || at.exact() != null && at.step() != null && at.draft() == null);
+            default -> true;
+        };
+    }
+
+    private static CompletionStage<Code> candidate(ProjectRuntime runtime, Location at) {
+        // GenerationPort has no candidate lookup. Other providers still check ownership on display.
+        var module = runtime.localGeneration();
+        if (module.isEmpty()) return completedFuture(null);
+        return module.get().execute(at.session(), local -> local.view(at.candidate())).thenApply(result -> {
+            if (result.status() != Status.OK) return result.problem().code();
+            var source = result.value().source();
+            return at.task().equals(source.task()) && at.candidate().equals(source.candidate())
+                    ? null : Code.STATE_CONFLICT;
+        });
     }
 
     private static CompletionStage<Code> planned(ProjectRuntime runtime, Query query, Location at, Long revision) {

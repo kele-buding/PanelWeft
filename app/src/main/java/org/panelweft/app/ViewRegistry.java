@@ -5,12 +5,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.panelweft.generation.page.PageTab;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.NavigationContribution;
 import org.panelweft.ui.SidePanelProvider;
 import org.panelweft.ui.TabProvider;
 import org.panelweft.ui.ToolPaneProvider;
 import org.panelweft.ui.View;
+import org.panelweft.ui.WorkspaceTab;
 
 /** Validates the complete contribution set before installing any of its routes. */
 final class ViewRegistry {
@@ -83,8 +85,23 @@ final class ViewRegistry {
                 target.candidate(), target.plan(), target.view() == View.PLAN ? null : target.step());
     }
 
+    static boolean sameTab(WorkspaceTab existing, Location target) {
+        if (existing instanceof PageTab page && target.view() == View.PAGE && target.plan() == null
+                && target.draft() == null && target.exact() == null) {
+            return target.session().equals(page.location().session()) && page.acceptsLiveLink(target.asset());
+        }
+        return sameTab(existing.location(), target);
+    }
+
     static boolean sameTab(Location current, Location target) {
         if (current.draft() != null && target.draft() != null && !current.draft().equals(target.draft())) return false;
+        // A restored off-current draft may publish its pinned base only once the form has loaded.
+        if (current.view() == View.PAGE && target.view() == View.PAGE && current.plan() == null && target.plan() == null
+                && current.draft() != null && current.draft().equals(target.draft())
+                && current.session().equals(target.session())) {
+            return (current.asset() == null || target.asset() == null || current.asset().equals(target.asset()))
+                    && (current.exact() == null || target.exact() == null || current.exact().equals(target.exact()));
+        }
         if (identity(current).equals(identity(target))) return true;
         return editing(current) && editing(target) && current.view() == target.view()
                 && current.session().equals(target.session()) && current.draft() != null
@@ -92,6 +109,7 @@ final class ViewRegistry {
     }
 
     private static boolean editing(Location target) {
-        return target.exact() == null && (target.view() == View.EDIT || target.view() == View.PAGE);
+        return target.exact() == null && (target.view() == View.EDIT
+                || target.view() == View.PAGE && target.plan() == null);
     }
 }

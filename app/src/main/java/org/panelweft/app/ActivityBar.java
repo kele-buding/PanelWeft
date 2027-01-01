@@ -26,7 +26,7 @@ final class ActivityBar extends VBox implements AutoCloseable {
     private final Map<String, Button> entries = new LinkedHashMap<>();
     private final ContextMenu menu = new ContextMenu();
 
-    ActivityBar(BooleanProperty compact, Runnable jobs, Runnable settings) {
+    ActivityBar(BooleanProperty compact, Runnable jobs, Runnable settings, Runnable toggleTheme) {
         this.compact = compact;
         getStyleClass().add("navigation");
         var scroll = new ScrollPane(main);
@@ -39,7 +39,9 @@ final class ActivityBar extends VBox implements AutoCloseable {
         background.setOnAction(e -> jobs.run());
         var preferences = item("settings", "设置", Icon.SETTINGS);
         preferences.setOnAction(e -> settings.run());
-        getChildren().setAll(scroll, new Separator(), background, preferences);
+        var theme = item("theme", "切换主题", Icon.MOON);
+        theme.setOnAction(e -> toggleTheme.run());
+        getChildren().setAll(scroll, new Separator(), background, preferences, theme);
         var mode = new MenuItem();
         mode.setOnAction(e -> toggleMode());
         menu.getItems().add(mode);
@@ -87,7 +89,7 @@ final class ActivityBar extends VBox implements AutoCloseable {
     }
 
     void begin() {
-        entries.keySet().removeIf(id -> !id.equals("settings") && !id.equals("jobs"));
+        entries.keySet().removeIf(id -> !id.equals("settings") && !id.equals("jobs") && !id.equals("theme"));
         main.getChildren().clear();
     }
 
