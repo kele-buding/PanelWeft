@@ -43,6 +43,39 @@ public final class PlanPageWrites {
                 && origin.step().equals(entry.step());
     }
 
+    private static boolean matches(PendingOperation item, Origin origin) {
+        return origin.key().equals(item.key()) && origin.mark().equals(item.submitted())
+                && origin.page().asset().equals(item.asset()) && origin.step().equals(item.subject());
+    }
+
+    private Location page(Origin origin) {
+        return new Location(View.PAGE, session, origin.page().asset(), origin.page(), null, null,
+                null, null, null, null, origin.plan(), origin.step());
+    }
+
+    /** Read-only inbox routing. A step id alone cannot identify the original plan, version or revision. */
+    public CompletionStage<Result<Location>> recoveryPage(PendingOperation item) {
+        if (item.key().action() != Action.REPLACE_SLOTS || !item.key().project().equals(session.project())
+                || item.asset() == null || item.submitted() == null) return reject("无法核实换图操作和原稿");
+        var ordinary = new Location(View.PAGE, session, item.asset(), null, null, null,
+                null, null, null, null, null, null);
+        return tx.read(session, () -> PlanReplacements.find(item.key())).thenCompose(tracked -> {
+            if (tracked.isEmpty()) return item.subject() == null ? completedFuture(ok(ordinary))
+                    : PlanSteps.<Location>reject("缺少原计划的换图依据，保留待核对");
+            var origin = tracked.get();
+            if (!matches(item, origin)) return reject("换图归属不符，保留待核对");
+            var entry = page(origin);
+            return steps.read(entry).thenCompose(current -> {
+                if (current.status() != Status.OK) return failure(current);
+                // Core closes handoff on DONE. The ordinary page can verify the success or
+                // explicitly confirm a historical failure, but must never advance this step.
+                if (current.value().step().state() != DONE) return completedFuture(ok(entry));
+                return item.status() == Status.OK || item.status() == Status.FAILED
+                        ? completedFuture(ok(ordinary)) : reject("原计划已完成，请核对原换图结果");
+            });
+        }).exceptionally(TaskResults::storageFailure);
+    }
+
     /** The row alone never proves Core accepted a write. Recovery never calls replaceSlots. */
     public CompletionStage<Result<Unit>> record(PlanContext current, Write write, Swap swap) {
         var entry = current.entry();
@@ -84,10 +117,10 @@ public final class PlanPageWrites {
                     if (!session.project().equals(item.key().project()) || item.submitted() == null) continue;
                     var tracked = PlanReplacements.find(item.key());
                     if (tracked.isEmpty()) {
-                        if (entry == null) return Optional.of(item);
+                        if (entry == null && item.subject() == null) return Optional.of(item);
                     } else {
                         var origin = tracked.get();
-                        if (!origin.mark().equals(item.submitted()) || !origin.page().asset().equals(page)) continue;
+                        if (!matches(item, origin)) continue;
                         // Core closes the plan route on DONE. A normal page tab may then deliver
                         // the saved version. Historical failures require a separate, explicit review.
                         if (matches(entry, origin) || entry == null && item.status() == Status.OK) {
@@ -134,11 +167,10 @@ public final class PlanPageWrites {
             if (item == null) return reject("请从原计划步骤核对换图");
             return tx.read(session, () -> PlanReplacements.find(item.key())).thenCompose(tracked -> {
                 var origin = tracked.orElse(null);
-                if (origin == null || !page.equals(origin.page().asset()) || !origin.mark().equals(item.submitted())) {
+                if (origin == null || !matches(item, origin)) {
                     return reject("无法核实换图归属，请核对原提交");
                 }
-                var entry = new Location(View.PAGE, session, page, origin.page(), null, null, null,
-                        null, null, null, origin.plan(), origin.step());
+                var entry = page(origin);
                 return checkEvidence(entry, item.key(), item.submitted(), null, false).thenCompose(result ->
                         result.status() == Status.OK && !result.value().historical()
                                 ? reject("请从原计划步骤核对换图") : completedFuture(result));
@@ -160,6 +192,7 @@ public final class PlanPageWrites {
             var pending = reply.value().stream().filter(p -> review.key().equals(p.key())).findFirst();
             if (pending.isPresent() && (pending.get().status() != Status.FAILED
                     || !review.mark().equals(pending.get().submitted())
+                    || !entry.step().equals(pending.get().subject())
                     || !entry.exact().asset().equals(pending.get().asset()))) {
                 return reject("原换图归属不符，请重新核对");
             }

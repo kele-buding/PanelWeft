@@ -15,12 +15,16 @@ final class CandidateTab extends StudioTab {
     private final VBox evidence = new VBox(6);
     private final Button reload = Ui.button("重新核对", Icon.REFRESH, this::load);
     private boolean edited;
+    private boolean active;
     private int read;
+    private int refresh;
+    private final Runnable unsubscribe;
     private Review review;
     private Delivery check;
 
     CandidateTab(GenerationWorkspace studio, Location at) {
         super(studio, at);
+        unsubscribe = studio.listen(this::refreshReview);
         name.setId("candidate-name");
         name.setPromptText("正式画格名称");
         note.setPromptText("变更说明（选填）");
@@ -41,12 +45,12 @@ final class CandidateTab extends StudioTab {
 
     private void load() {
         int version = ++read;
+        review = null;
         check = null;
         actions.getItems().setAll(reload);
         message.setText("核对候选修订、原图和来源…");
         show(studio.adoption.review(at.candidate()), () -> read == version, current -> {
-            if (!at.task().equals(current.row().taskId())
-                    || at.plan() != null && (!at.plan().equals(current.plan()) || !java.util.Objects.equals(at.step(), current.step()))) {
+            if (!matches(current)) {
                 message.setText("候选与指定任务或计划不匹配");
                 return;
             }
@@ -57,6 +61,46 @@ final class CandidateTab extends StudioTab {
                     studio.host.notifyUser("候选登记回执尚未核实，请到待核对操作查看", java.util.Optional.empty());
             }, studio::runLater);
         });
+    }
+
+    private boolean matches(Review current) {
+        return at.candidate().equals(current.row().candidateId()) && at.task().equals(current.row().taskId())
+                && (at.plan() == null || at.plan().equals(current.plan())
+                        && java.util.Objects.equals(at.step(), current.step()));
+    }
+
+    // Reopening from the inbox may target an already visible candidate whose ADOPT reply
+    // was lost. Only rebind a changed owner or state. Keep edits and any untouched CHECK.
+    private void refreshReview() {
+        if (closed || busy || !active || review == null) return;
+        int token = ++refresh;
+        var before = review;
+        show(studio.adoption.review(at.candidate()), () -> token == refresh && active && !busy && before == review,
+                current -> {
+                    if (!matches(current) || before.row().equals(current.row())
+                            && java.util.Objects.equals(before.pending(), current.pending())) return;
+                    check = null;
+                    review = current;
+                    render();
+                });
+    }
+
+    @Override public void activate(Location target) {
+        super.activate(target);
+        active = true;
+        refreshReview();
+    }
+
+    @Override public void deactivate() { active = false; }
+
+    @Override void busy(boolean value) {
+        if (value) refresh++;
+        super.busy(value);
+    }
+
+    @Override public void close() {
+        unsubscribe.run();
+        super.close();
     }
 
     private void render() {
@@ -236,7 +280,11 @@ final class CandidateTab extends StudioTab {
 
     private void pending() {
         busy(false);
-        actions.getItems().setAll(reload);
+        if (review.pending() != null) controls();
+        else {
+            actions.getItems().setAll(reload);
+            refreshReview();
+        }
         message.setText("结果或交付待核对，请重新核对原操作，勿再次生成");
     }
 

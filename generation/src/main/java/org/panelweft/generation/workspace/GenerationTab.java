@@ -96,6 +96,27 @@ final class GenerationTab extends StudioTab {
         var inputs = original == null ? detail.effective() : original.inputs();
         var source = original == null ? inputs.stream().filter(link -> link.use() == Use.SOURCE)
                 .map(Link::input).findFirst().orElse(null) : original.shot();
+        var provenance = new FlowPane(8, 4);
+        if (source != null) provenance.getChildren().add(go("来源分镜", Icon.SHOT, studio.at(View.HISTORY, source)));
+        if (original != null) {
+            provenance.getChildren().addAll(
+                    go("生成任务", Icon.CLOCK, studio.task(original.task(), null)),
+                    go("原候选", Icon.REVIEW, studio.task(original.task(), original.candidate())));
+            body.getChildren().add(wrap(service(original.endpoint()) + " · "
+                    + output(original.sent()) + " · " + date(original.confirmedAt())));
+        } else {
+            var note = detail.info().sourceNote();
+            var origin = switch (detail.info().origin()) {
+                case IMPORTED -> "外部导入";
+                case MANUAL -> "手动创建";
+                case GENERATED -> "生成记录不可用";
+            };
+            body.getChildren().add(wrap(origin + (note == null || note.isBlank() ? "" : " · " + note)));
+        }
+        var manage = go("在资产管理中查看", Icon.FOLDER, studio.at(View.LIBRARY, frame));
+        manage.setId("frame-library");
+        provenance.getChildren().add(manage);
+        body.getChildren().add(provenance);
         if (original != null) body.getChildren().add(more("原生成提示词", read(original.prompt(), 4)));
         if (source == null) {
             message.setText("没有关联分镜，请为重绘选择具体版本");
@@ -146,7 +167,8 @@ final class GenerationTab extends StudioTab {
         entry = plan == null ? studio.at(View.GENERATE, detail.info().ref()) : at;
         body.getChildren().clear();
         body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
-        if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle, new Picture(this, frameTitle).from(frame)));
+        if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
+                new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
         this.inputs = new GenerationInputs(this, plan != null);
         var context = new VBox(8, this.inputs);
         for (var input : inputs) {

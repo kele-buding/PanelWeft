@@ -40,6 +40,7 @@ import javafx.scene.shape.Rectangle;
 import javafx.util.Duration;
 import javafx.util.StringConverter;
 
+import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Code;
 import org.panelweft.api.Draft;
@@ -52,6 +53,7 @@ import org.panelweft.api.OperationId;
 import org.panelweft.api.PageEdit;
 import org.panelweft.api.PageLayout;
 import org.panelweft.api.PageOrder;
+import org.panelweft.api.PendingOperation;
 import org.panelweft.api.Position;
 import org.panelweft.api.Query;
 import org.panelweft.api.Ref;
@@ -64,6 +66,7 @@ import org.panelweft.api.Unit;
 import org.panelweft.generation.plan.PlanPageWrites;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
+import org.panelweft.ui.ReceiptDelivery;
 import org.panelweft.ui.TabAction;
 import org.panelweft.ui.Ui;
 import org.panelweft.ui.View;
@@ -79,6 +82,7 @@ public final class PageTab implements WorkspaceTab {
     private static final PageRenderProfile PROFILE =
             new PageRenderProfile(1200, 1700, 60, 20, 70, "#fafbfc", 32, 150);
     private static final double PREVIEW_SCALE = 0.42;
+    private static final String CHANGED_PAGE = "当前页版已变化，已保留原页稿，请先核对版本";
 
     private final PageEditService service;
     private final AssetQueryService queries;
@@ -117,9 +121,11 @@ public final class PageTab implements WorkspaceTab {
     private final List<Button> slotButtons = new ArrayList<>();
     private final PageEditHistory history = new PageEditHistory();
 
+    private final boolean openedNew;
     private Location location;
     private PageEditing editing;
     private long loadGeneration;
+    private long currentRead;
     private long previewGeneration;
     private boolean loading;
     private boolean savingDraft;
@@ -140,6 +146,7 @@ public final class PageTab implements WorkspaceTab {
         pause.setOnFinished(e -> autoStore());
         continuous.setOnFinished(e -> autoStore());
         this.location = target;
+        openedNew = target.asset() == null && target.exact() == null && target.draft() == null;
         this.service = service;
         this.queries = queries;
         this.previewLoader = new PagePreviewLoader(queries, resources);
@@ -592,6 +599,7 @@ public final class PageTab implements WorkspaceTab {
             if (!editing.readOnly() && canSelect(position)) {
                 Button pick = new Button(slot.frame() == null ? "选择画格…" : "重选…");
                 Button clear = new Button("清除");
+                pick.setId("page-pick-" + position.name().toLowerCase(java.util.Locale.ROOT));
                 pick.setOnAction(event -> chooseFrame(position));
                 clear.setOnAction(event -> selectFrame(position, null));
                 slotButtons.add(pick);
@@ -643,8 +651,8 @@ public final class PageTab implements WorkspaceTab {
         reviewOrderButton.setVisible(orderChanged);
         reviewOrderButton.setManaged(orderChanged);
         reviewOrderButton.setDisable(!commands);
-        reconcileButton.setVisible(pending != null);
-        reconcileButton.setManaged(pending != null);
+        reconcileButton.setVisible(pending != null && !saving);
+        reconcileButton.setManaged(pending != null && !saving);
         reconcileButton.setDisable(!ready || saving || savingDraft);
         if (changed != null) changed.run();
     }
@@ -738,7 +746,7 @@ public final class PageTab implements WorkspaceTab {
             return;
         }
         scheduleAutosave();
-        status.setText(pending == null ? "有未保存的正式修改" : "请先核对原保存，再暂存新修改");
+        status.setText(pending == null || saving ? "有未保存的正式修改" : "请先核对原保存，再暂存新修改");
         updateControls();
     }
 
@@ -860,12 +868,34 @@ public final class PageTab implements WorkspaceTab {
                 ? "单格等比预览" : "上下双格等比预览");
     }
 
-    private void storeDraft() {
-        if (!editable() || pending != null || savingDraft || saving) return;
+    /** The desktop can offer the same save/keep/discard choices as an asset editor.
+     * A mark is valid only while the page has no command, dialog or in-flight save. */
+    public DraftMark leaveMark() {
+        if (!editable() || !dirty() || pending != null || savingDraft || saving) return null;
+        return new DraftMark(editing.drafts().draftId(), editing.drafts().localSequence());
+    }
+
+    public boolean staged() {
+        var mark = leaveMark();
+        var head = mark == null ? null : editing.drafts().latestHead();
+        return head != null && mark.draft().equals(head.id()) && mark.sequence() == head.sequence();
+    }
+
+    public CompletionStage<Boolean> keepDraft(DraftMark mark) {
+        if (!mark.equals(leaveMark())) return CompletableFuture.completedFuture(false);
+        return staged() ? CompletableFuture.completedFuture(true) : storeDraft();
+    }
+
+    public void confirmDiscard(DraftMark mark) {
+        if (mark.equals(leaveMark())) confirmedDiscard = mark.sequence();
+    }
+
+    private CompletionStage<Boolean> storeDraft() {
+        if (!editable() || pending != null || savingDraft || saving) return CompletableFuture.completedFuture(false);
         stopAutosave();
         if (!editing.drafts().dirty()) {
             status.setText("没有需要暂存的修改");
-            return;
+            return CompletableFuture.completedFuture(false);
         }
         long generation = loadGeneration;
         PageEditing snapshot = editing;
@@ -875,7 +905,7 @@ public final class PageTab implements WorkspaceTab {
             edit = service.pageEdit(snapshot);
         } catch (RuntimeException invalid) {
             status.setText("不能暂存：页面基准不完整");
-            return;
+            return CompletableFuture.completedFuture(false);
         }
         savingDraft = true;
         updateControls();
@@ -891,8 +921,8 @@ public final class PageTab implements WorkspaceTab {
             stored = CompletableFuture.completedFuture(PageResults.failed(
                     Code.PERSISTENCE_ERROR, "草稿暂存失败"));
         }
-        stored.whenComplete((result, failure) -> onFx(() -> {
-            if (generation != loadGeneration || disposed) return;
+        return stored.handleAsync((result, failure) -> {
+            if (generation != loadGeneration || disposed) return false;
             savingDraft = false;
             if (editing.drafts().localSequence() > mark.sequence()) scheduleAutosave();
             if (failure != null || result == null || result.status() != Status.OK) {
@@ -902,7 +932,8 @@ public final class PageTab implements WorkspaceTab {
                         : editing.drafts().localSequence() > mark.sequence() ? "后续输入待暂存" : "已暂存，尚未正式保存");
             }
             updateControls();
-        }));
+            return failure == null && result != null && result.status() == Status.OK && staged();
+        }, Platform::runLater);
     }
 
     private boolean needsOrderReview() {
@@ -1039,6 +1070,7 @@ public final class PageTab implements WorkspaceTab {
     private void beginSave(PageSubmission attempt, boolean reconcile, CompletableFuture<Result<Unit>> answer) {
         long generation = loadGeneration;
         stopAutosave();
+        pending = attempt;
         saving = true;
         updateControls();
         status.setText(reconcile ? "正在核对原保存…" : "正在保存页稿…");
@@ -1053,13 +1085,9 @@ public final class PageTab implements WorkspaceTab {
                 return;
             }
             if (reply.status() != Status.OK) {
-                pending = null;
-                saving = false;
                 status.setText(needsOrderReview() ? "正式页序已变化，页稿尚未保存。可继续编辑，保存前请重新核对页序。"
                         : "未保存。" + problemText(reply, null));
-                if (editing.drafts().localSequence() > editing.drafts().savedSequence()) scheduleAutosave();
-                updateControls();
-                answer.complete(PageResults.copyFailure(reply));
+                confirmSave(attempt, reply, answer);
                 return;
             }
             var submitted = reply.value();
@@ -1072,8 +1100,6 @@ public final class PageTab implements WorkspaceTab {
                     unresolved(answer, attempt, "已保存，新版本尚未绑定。请核对原保存。" + problemText(bound, error));
                     return;
                 }
-                pending = null;
-                saving = false;
                 // The detail query itself may also have been in flight during a user edit.
                 var latest = editing;
                 editing = latest.drafts().localSequence() > submitted.submitted().sequence()
@@ -1084,10 +1110,40 @@ public final class PageTab implements WorkspaceTab {
                 updateSlots();
                 refreshPreview();
                 status.setText(dirty() ? "页稿已保存，后续修改尚未正式保存" : "页稿已保存");
-                updateControls();
-                autoStore();
-                answer.complete(PageResults.ok(Unit.DONE));
+                confirmSave(attempt, reply, answer);
             }, Platform::runLater);
+        }, Platform::runLater);
+    }
+
+    /** The inbox must not acknowledge a page that is still reconciling its submitted snapshot. */
+    public boolean ownsPending(PendingOperation operation) {
+        return !disposed && pending != null && pending.key().equals(operation.key());
+    }
+
+    private void confirmSave(PageSubmission attempt, Result<PageSaveOutcome> displayed,
+                             CompletableFuture<Result<Unit>> answer) {
+        CompletionStage<Boolean> confirmed;
+        try {
+            confirmed = tools == null || tools.projects() == null ? CompletableFuture.completedFuture(true)
+                    : ReceiptDelivery.confirmDisplayed(tools.projects(), tools.commands(),
+                            Optional.of(attempt.write().session()), attempt.key(), displayed);
+        } catch (RuntimeException error) {
+            confirmed = CompletableFuture.completedFuture(false);
+        }
+        confirmed.whenCompleteAsync((done, error) -> {
+            if (disposed || pending != attempt) {
+                answer.complete(PageResults.failed(Code.STATE_CONFLICT, "页稿已切换"));
+                return;
+            }
+            saving = false;
+            pending = null;
+            if (error != null || !Boolean.TRUE.equals(done)) {
+                status.setText(status.getText() + "。交付确认未完成，请在「核对操作」中核实原结果。");
+            }
+            updateControls();
+            if (displayed.status() == Status.OK) autoStore();
+            else if (editing.drafts().localSequence() > editing.drafts().savedSequence()) scheduleAutosave();
+            answer.complete(displayed.status() == Status.OK ? PageResults.ok(Unit.DONE) : PageResults.copyFailure(displayed));
         }, Platform::runLater);
     }
 
@@ -1191,6 +1247,13 @@ public final class PageTab implements WorkspaceTab {
         return editing.readOnly() ? name + " · V" + editing.original().info().versionNumber() + "（只读）" : name;
     }
 
+    /** Only a live page form may answer an asset link. Swap/order drafts have their own scope. */
+    public boolean acceptsLiveLink(AssetId asset) {
+        return !disposed && location.plan() == null && location.exact() == null && otherDraft == null
+                && (location.draft() == null || editing != null)
+                && (asset == null ? openedNew && location.asset() == null : asset.equals(location.asset()));
+    }
+
     @Override
     public Location location() {
         return location;
@@ -1209,23 +1272,45 @@ public final class PageTab implements WorkspaceTab {
             return;
         }
         if (editing == null || editing.readOnly() && !location.equals(target)) load(target);
-        else if (editing.readOnly()) refreshCurrentVersion();
+        else refreshCurrentVersion();
     }
 
-    private void refreshCurrentVersion() {
+    /** Re-read the pointer on activation or an external version change. Do not replay a draft
+     * or replace a form if the user has edited it or entered a command in the meantime. */
+    public void refreshCurrentVersion() {
         PageEditing shown = editing;
+        if (!canRefreshPointer()) return;
+        long ticket = ++currentRead;
         var q = new Query(shown.session(), UUID.randomUUID());
         PageBatches.safe(() -> queries.summary(q, shown.base().asset()), "当前版读取失败")
                 .thenAcceptAsync(result -> {
-                    if (editing != shown || disposed) return;
-                    if (result.status() == Status.OK && shown.base().asset().equals(result.value().id())
-                            && !shown.original().info().current().equals(result.value().current())) load(location);
+                    if (ticket != currentRead || editing != shown || !canRefreshPointer()) return;
+                    if (result.status() != Status.OK || !shown.base().asset().equals(result.value().id())) return;
+                    var summary = result.value();
+                    if (shown.readOnly()) {
+                        if (!shown.original().info().current().equals(summary.current())) load(location);
+                    } else if (dirty() || location.exact() != null) {
+                        version.setText("页稿 · V" + shown.original().info().versionNumber()
+                                + "    当前正式版 V" + summary.currentVersionNumber());
+                        if (!shown.base().equals(summary.current())) status.setText(CHANGED_PAGE);
+                        else if (CHANGED_PAGE.equals(status.getText())) status.setText("页稿基准已是当前版本");
+                    } else if (!shown.base().equals(summary.current())) {
+                        load(new Location(View.PAGE, shown.session(), summary.id(), null, null,
+                                null, null, null, null, null, null, null));
+                    }
                 }, Platform::runLater);
+    }
+
+    private boolean canRefreshPointer() {
+        return editing != null && editing.original() != null && !disposed && !loading && !discarded
+                && !discarding && !inDialog && !saving && !savingDraft && pending == null
+                && delivery == null && location.plan() == null;
     }
 
     @Override
     public void deactivate() {
         // Drafts remain B's responsibility; the tab stays alive and keeps its sequence.
+        ++currentRead;
     }
 
     @Override

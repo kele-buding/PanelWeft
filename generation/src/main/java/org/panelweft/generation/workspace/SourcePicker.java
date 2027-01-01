@@ -20,6 +20,8 @@ final class SourcePicker extends VBox {
     private int scan;
     private int detail;
     private boolean closed;
+    private final Runnable unsubscribe;
+    private Ref retained;
 
     SourcePicker(GenerationWorkspace studio, Kind kind, String label, Consumer<VersionInfo> chosen) {
         super(6);
@@ -30,6 +32,11 @@ final class SourcePicker extends VBox {
             if (!closed && current != null && asset.getValue() != null
                     && current.ref().asset().equals(asset.getValue().id())) chosen.accept(current);
         });
+        unsubscribe = studio.onSources(this::refresh);
+        setMinWidth(0);
+        search.setMinWidth(0);
+        asset.setMinWidth(0);
+        version.setMinWidth(0);
         search.setPromptText("按名称查找");
         search.setOnAction(event -> load());
         asset.setMaxWidth(Double.MAX_VALUE);
@@ -58,12 +65,21 @@ final class SourcePicker extends VBox {
 
     void close() {
         closed = true;
+        unsubscribe.run();
         ++scan;
         ++detail;
     }
 
-    private void load() {
+    void refresh() {
+        if (version.getValue() != null) retained = version.getValue().ref();
+        load(true);
+    }
+
+    private void load() { load(false); }
+
+    private void load(boolean refresh) {
         if (closed) return;
+        if (!refresh) retained = null;
         int stamp = ++scan;
         hint.setText("正在读取…");
         asset.setValue(null);
@@ -75,7 +91,11 @@ final class SourcePicker extends VBox {
                     if (result.status() != Status.OK) { hint.setText(result.problem().message()); return; }
                     asset.getItems().setAll(result.value());
                     hint.setText(result.value().isEmpty() ? "没有匹配的可用资产" : "");
-                    asset.getSelectionModel().selectFirst();
+                    if (retained == null) asset.getSelectionModel().selectFirst();
+                    else {
+                        var row = result.value().stream().filter(r -> r.id().equals(retained.asset())).findFirst();
+                        row.ifPresentOrElse(asset::setValue, () -> hint.setText("原选择已不可用，请重新选择"));
+                    }
                 }, studio::runLater);
     }
 
@@ -85,6 +105,8 @@ final class SourcePicker extends VBox {
         version.setValue(null);
         version.getItems().clear();
         if (selected == null) return;
+        var wanted = retained != null && selected.id().equals(retained.asset()) ? retained : selected.current();
+        retained = wanted;
         PageBatches.collect(studio.session,
                 window -> studio.assets.versions(window, selected.id(), Purpose.GENERATE), "版本读取失败")
                 .thenAcceptAsync(result -> {
@@ -92,7 +114,7 @@ final class SourcePicker extends VBox {
                     if (result.status() != Status.OK) { hint.setText(result.problem().message()); return; }
                     List<VersionInfo> rows = result.value();
                     version.getItems().setAll(rows);
-                    rows.stream().filter(v -> v.ref().equals(selected.current())).findFirst().ifPresent(version::setValue);
+                    rows.stream().filter(v -> v.ref().equals(wanted)).findFirst().ifPresent(version::setValue);
                     hint.setText(select.isDisabled() ? "请选择可用的具体版本" : "");
                 }, studio::runLater);
     }
