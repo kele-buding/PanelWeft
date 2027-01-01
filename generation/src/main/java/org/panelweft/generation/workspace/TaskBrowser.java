@@ -1,0 +1,117 @@
+package org.panelweft.generation.workspace;
+
+import java.util.*;
+import java.util.concurrent.*;
+import javafx.application.Platform;
+import javafx.scene.control.*;
+import javafx.scene.layout.*;
+import org.panelweft.api.*;
+import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.store.*;
+import org.panelweft.ui.*;
+
+final class TaskBrowser extends VBox {
+    private record Row(TaskRecord task, CandidateRecord candidate, String title) {}
+    private final GenerationWorkspace studio;
+    private final TextField filter = new TextField();
+    private final ListView<Row> list = new ListView<>();
+    private final Label status = StudioTab.wrap("");
+    private List<Row> all = List.of();
+    private int ticket;
+    private final Runnable unsubscribe;
+
+    TaskBrowser(GenerationWorkspace studio) {
+        super(8);
+        this.studio = studio;
+        filter.setPromptText("分镜、目标、状态或任务号");
+        filter.textProperty().addListener((o, old, text) -> apply());
+        list.setPlaceholder(StudioTab.wrap("暂无匹配的生成记录"));
+        list.setCellFactory(view -> new ListCell<>() {
+            @Override protected void updateItem(Row item, boolean empty) {
+                super.updateItem(item, empty);
+                setGraphic(null);
+                if (empty || item == null) return;
+                var task = item.task();
+                var candidate = item.candidate();
+                var title = StudioTab.wrap(item.title());
+                title.getStyleClass().add("section");
+                var text = new VBox(4, title, StudioTab.wrap(StudioTab.service(task.endpoint())),
+                        StudioTab.wrap(state(task.state()) + " · 候选 " + task.availableCount()
+                                + (candidate == null ? "" : " · " + CandidateTab.state(candidate))),
+                        StudioTab.wrap("创建 " + StudioTab.date(task.createdAt()) + "\n更新 " + StudioTab.date(task.updatedAt())));
+                var buttons = new FlowPane(6, 4, Ui.button("详情", Icon.FILE, () ->
+                        studio.host.open(studio.task(task.taskId(), null))));
+                if (candidate != null && candidate.resourceId() != null) {
+                    buttons.getChildren().add(Ui.button("候选", Icon.IMAGE, () ->
+                            studio.host.open(studio.task(task.taskId(), candidate.candidateId()))));
+                }
+                text.getChildren().add(buttons);
+                text.prefWidthProperty().bind(list.widthProperty().subtract(38));
+                setGraphic(text);
+            }
+        });
+        VBox.setVgrow(list, Priority.ALWAYS);
+        getChildren().addAll(filter, list, status);
+        unsubscribe = studio.listen(this::refresh);
+        refresh();
+    }
+
+    static String state(TaskState state) {
+        return switch (state) {
+            case QUEUED -> "已排队";
+            case RUNNING -> "处理中";
+            case CANCELLING -> "正在取消";
+            case CANCELLED -> "已取消";
+            case SUCCEEDED -> "已生成";
+            case FAILED -> "失败";
+            case UNCERTAIN -> "待核对";
+        };
+    }
+
+    void refresh() {
+        int stamp = ++ticket;
+        status.setText("正在读取…");
+        var repository = studio.repository;
+        var session = studio.session;
+        studio.transactions.read(session, () -> repository.listTasks(session).stream()
+                .map(task -> new Row(task, repository.findCandidate(session, task.taskId(),
+                        task.currentAttemptNo(), 1), "")).toList())
+                .thenCompose(this::captions).whenCompleteAsync((rows, error) -> {
+                    if (stamp != ticket) return;
+                    if (error != null) { status.setText("读取失败，保留原列表，请刷新"); return; }
+                    all = rows;
+                    apply();
+                }, Platform::runLater);
+    }
+
+    private CompletionStage<List<Row>> captions(List<Row> rows) {
+        var titles = new HashMap<Ref, String>();
+        CompletionStage<Void> loading = CompletableFuture.completedFuture(null);
+        var refs = new LinkedHashSet<Ref>();
+        for (var row : rows) {
+            refs.add(row.task().shot());
+            if (row.task().originalFrame() != null) refs.add(row.task().originalFrame());
+        }
+        for (var ref : refs) {
+            loading = loading.thenCompose(ignored -> studio.assets.detail(studio.query(), ref)
+                    .thenAccept(result -> titles.put(ref, result.value() == null ? "版本不可用" : StudioTab.caption(result.value()))));
+        }
+        return loading.thenApply(ignored -> rows.stream().map(row -> new Row(row.task(), row.candidate(),
+                titles.get(row.task().shot()) + (row.task().originalFrame() == null ? "" :
+                        " → " + titles.get(row.task().originalFrame())))).toList());
+    }
+
+    private void apply() {
+        var selected = list.getSelectionModel().getSelectedItem();
+        var fragment = filter.getText().strip().toLowerCase(Locale.ROOT);
+        list.getItems().setAll(all.stream().filter(row -> (row.title() + " " + state(row.task().state())
+                + " " + row.task().state() + " " + row.task().taskId().value() + " "
+                + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
+                .toLowerCase(Locale.ROOT).contains(fragment)).toList());
+        if (selected != null) list.getItems().stream().filter(row -> row.task().taskId().equals(selected.task().taskId()))
+                .findFirst().ifPresent(list.getSelectionModel()::select);
+        status.setText(list.getItems().size() + " 条记录");
+    }
+
+    void close() { ticket++; unsubscribe.run(); }
+}
