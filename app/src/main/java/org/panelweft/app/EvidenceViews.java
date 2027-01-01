@@ -27,6 +27,7 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
             var navigation = new ArrayList<>(evidence.navigation(library));
             runtime.workspace(host).ifPresent(studio -> {
                 studio.plans().useReadyCheck(runtime.plans()::generationReady);
+                studio.plans().useFeedbackCheck(runtime.plans()::checkFeedback);
                 studio.plans().pageWrites().useHistory(runtime.plans()::replacementProgress);
                 studio.plans().pageWrites().useResumeCheck(runtime.plans()::resumeReplacement);
                 navigation.replaceAll(entry -> "generation.tasks".equals(entry.key()) ? studio.navigation() : entry);

@@ -15,6 +15,7 @@ public final class PlanOperations implements UpdatePlanService {
     private final WriteCoordinator writes;
     private final SequencedSet<String> previews = new LinkedHashSet<>();
     private final RetryCheck retry;
+    private final java.util.function.BiPredicate<Write, Feedback> ready;
 
     /** Optional assembly hook for B's P1 local, read-only evidence check. No provider calls. */
     @FunctionalInterface
@@ -27,8 +28,15 @@ public final class PlanOperations implements UpdatePlanService {
     }
 
     public PlanOperations(WriteCoordinator writes, RetryCheck retry) {
+        this(writes, retry, (write, feedback) -> true);
+    }
+
+    /** Both callbacks run inside the final Core write transaction and may only read local evidence. */
+    public PlanOperations(WriteCoordinator writes, RetryCheck retry,
+                          java.util.function.BiPredicate<Write, Feedback> ready) {
         this.writes = Objects.requireNonNull(writes);
         this.retry = Objects.requireNonNull(retry);
+        this.ready = Objects.requireNonNull(ready);
     }
 
     /** Keep a bounded set of issued content fingerprints, never the user's mutable selection. */
@@ -62,7 +70,8 @@ public final class PlanOperations implements UpdatePlanService {
         return writes.execute(write, Action.FEEDBACK, null, fact, op -> {
             if (write.submitted() != null) return fail(Code.INVALID_ARGUMENT);
             if (fact.task() != null) {
-                if (fact.fact() == Fact.READY_TO_ACCEPT && !PlanRepository.available(fact)) {
+                if (fact.fact() == Fact.READY_TO_ACCEPT
+                        && (!PlanRepository.available(fact) || !ready.test(write, fact))) {
                     return fail(Code.STATE_CONFLICT);
                 }
                 if (fact.fact() == Fact.STARTED && PlanRepository.bound(fact.step())
@@ -150,6 +159,46 @@ public final class PlanOperations implements UpdatePlanService {
             var fact = new Feedback(plan, id, revision, Fact.READY_TO_ACCEPT, task, attempt, null, null);
             var next = StepTransitions.feedback(snapshot, fact, false,
                     snapshot.blocks().get(id) == Block.SELF && PlanChange.resumable(id));
+            return next.status() == Status.OK ? ok(Unit.DONE) : fail(Code.STATE_CONFLICT);
+        });
+    }
+
+    /**
+     * Read-only evidence for an explicit recovery. An absent operation permits only original-key
+     * arbitration. A replacement requires a second check against a durable, matching FAILED row.
+     */
+    public CompletionStage<Result<Unit>> checkFeedback(Query query, OperationId operation, Feedback original,
+                                                        long observed, Status expected) {
+        return writes.read(query, () -> {
+            var key = new OpKey(query.session().project(), Action.FEEDBACK, operation);
+            var prior = OperationRepository.find(key);
+            if (expected == Status.UNKNOWN) {
+                if (prior != null) return fail(Code.PENDING);
+            } else {
+                if (prior == null || prior.status() != expected) return fail(Code.PENDING);
+                String basis = WriteCoordinator.textBasis(Action.FEEDBACK, null, original, null, original.step());
+                if (!prior.digest().equals(OperationRepository.digest(basis, null))) return fail(Code.OPERATION_MISMATCH);
+                if (expected == Status.OK) return ok(Unit.DONE);
+                if (expected != Status.FAILED) return fail(Code.STATE_CONFLICT);
+            }
+            var plan = PlanRepository.load(original.plan(), null);
+            if (plan == null || plan.revision() != observed || original.expectedRevision() > observed) {
+                return fail(Code.STALE_QUERY);
+            }
+            var id = original.step();
+            var step = plan.steps().get(id);
+            if (step == null || plan.invalid().containsKey(id) || step.spec().work() == Work.MANUAL
+                    || !Objects.equals(original.task(), step.task()) || !Objects.equals(original.attempt(), step.attempt())
+                    || original.fact() == Fact.STARTED && step.spec().work() != Work.REPLACE
+                    || original.fact() == Fact.SAVED || original.fact() == Fact.PROGRESS) return fail(Code.STATE_CONFLICT);
+            var unchanged = PlanRepository.unchangedSince(plan, step, original.expectedRevision());
+            if (unchanged.status() != Status.OK) return unchanged;
+            var current = new Feedback(plan.id(), id, observed, original.fact(), step.task(), step.attempt(), null, null);
+            if (step.task() != null && current.fact() == Fact.READY_TO_ACCEPT && !PlanRepository.available(current)) {
+                return fail(Code.STATE_CONFLICT);
+            }
+            var next = StepTransitions.feedback(plan, current, false,
+                    plan.blocks().get(id) == Block.SELF && PlanChange.resumable(id));
             return next.status() == Status.OK ? ok(Unit.DONE) : fail(Code.STATE_CONFLICT);
         });
     }

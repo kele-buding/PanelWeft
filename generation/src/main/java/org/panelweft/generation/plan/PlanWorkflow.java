@@ -30,6 +30,14 @@ public final class PlanWorkflow {
         CompletionStage<Result<Unit>> verify(Query query, UUID plan, UUID step, TaskId task, int attempt, long revision);
     }
 
+    @FunctionalInterface
+    public interface FeedbackCheck {
+        CompletionStage<Result<Unit>> verify(Query query, OperationId operation, Feedback original,
+                                             long observed, Status expected);
+    }
+
+    public void useFeedbackCheck(FeedbackCheck check) { steps.useFeedbackCheck(check); }
+
     private ReadyCheck readiness;
 
     /** Production wiring for Core's read-only distinction between journal and projected blockers. */
@@ -168,7 +176,9 @@ public final class PlanWorkflow {
                             return current.problem().code() == Code.STATE_CONFLICT ? stale() : unresolved();
                         }
                         var context = current.value();
-                        boolean valid = context.plan().revision() == feedback.expectedRevision()
+                        // A later revision must reject the old, unsent preview through its original
+                        // STARTED key so it can release the reservation. Never rebind or dispatch it.
+                        boolean valid = context.plan().revision() >= feedback.expectedRevision()
                                 && context.step().state() == READY && context.step().task() == null
                                 && attempt.taskId().equals(context.task()) && bound.matchesInputs(context);
                         return valid ? steps.send(start, feedback) : stale();
@@ -227,7 +237,7 @@ public final class PlanWorkflow {
                     }
                     return load(id).thenCompose(bound -> {
                         if (bound != null && bound.failedWithoutResult()) {
-                            return terminal(bound, null).thenApply(ignored -> result);
+                            return terminal(bound, null, false).thenApply(ignored -> result);
                         }
                         return completedFuture(result);
                     });
@@ -266,13 +276,22 @@ public final class PlanWorkflow {
 
     /** When launched from a candidate, verify that exact candidate before recovering any feedback. */
     public CompletionStage<Result<PlanContext>> ready(TaskId task, CandidateId candidate) {
+        return ready(task, candidate, false);
+    }
+
+    /** Only a user's task check or adoption confirmation may authorize a different READY key. */
+    public CompletionStage<Result<PlanContext>> restoreReady(TaskId task, CandidateId candidate) {
+        return ready(task, candidate, true);
+    }
+
+    private CompletionStage<Result<PlanContext>> ready(TaskId task, CandidateId candidate, boolean restore) {
         return load(task).thenCompose(bound -> acceptance(bound, candidate).thenCompose(reply -> {
             if (reply.status() != Status.OK) return failure(reply);
             var context = reply.value();
             if (context.step().state() == AWAITING_ACCEPTANCE && bound.attempt().readyFeedbackOperationId() == null) {
                 return completedFuture(reply);
             }
-            return steps.ready(context, bound.attempt(), bound.candidate().candidateId()).thenCompose(result -> {
+            return steps.ready(context, bound.attempt(), bound.candidate(), restore).thenCompose(result -> {
                 if (result.status() != Status.OK) return failure(result);
                 return result.value().step().state() == AWAITING_ACCEPTANCE && bound.matches(result.value())
                         ? completedFuture(result) : reject("尚未确认步骤待采用，请核对原候选");
@@ -288,7 +307,7 @@ public final class PlanWorkflow {
                 return PlanSteps.<PlanContext>reject("原候选状态不符，不能报告采用失败");
             }
             return steps.confirmedFailure(task, bound.candidate().candidateId(), operation).thenCompose(confirmed ->
-                    confirmed ? terminal(bound, operation) : reject("未查实原采用失败，请先核对该操作"));
+                    confirmed ? terminal(bound, operation, true) : reject("未查实原采用失败，请先核对该操作"));
         }).exceptionally(TaskResults::storageFailure);
     }
 
@@ -298,17 +317,17 @@ public final class PlanWorkflow {
             if (bound == null || !bound.failedWithoutResult()) {
                 return PlanSteps.<PlanContext>reject("尚未查实任务失败或取消，请核对原任务");
             }
-            return terminal(bound, null);
+            return terminal(bound, null, true);
         }).exceptionally(TaskResults::storageFailure);
     }
 
-    private CompletionStage<Result<PlanContext>> terminal(Bound bound, OpKey basis) {
+    private CompletionStage<Result<PlanContext>> terminal(Bound bound, OpKey basis, boolean restore) {
         return read(bound.entry(session)).thenCompose(reply -> {
             if (reply.status() != Status.OK) return failure(reply);
             var current = reply.value();
             if (!bound.matches(current)) return reject("当前计划绑定与原任务或尝试不符");
             var fact = bound.task().state() == TaskState.CANCELLED ? Fact.CANCELLED : Fact.FAILED;
-            return steps.report(current, fact, basis);
+            return steps.report(current, fact, basis, restore);
         });
     }
 

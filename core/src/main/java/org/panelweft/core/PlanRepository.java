@@ -108,6 +108,29 @@ final class PlanRepository {
         return rows.size() == 1 ? ok(rows.getFirst()) : fail(Code.STATE_CONFLICT);
     }
 
+    /** A plan revision is shared by every branch. Only the target's own durable records
+     * count here, including a PROGRESS message that left the visible state RUNNING. */
+    static Result<Unit> unchangedSince(Snapshot plan, Step step, long origin) {
+        var id = step.spec().id();
+        var rows = sql().query("""
+                SELECT plan_rev,fact,state,block_kind,task_id,attempt FROM step_record
+                 WHERE step_id=? ORDER BY plan_rev DESC LIMIT 1
+                """, r -> {
+            if (r.getLong("plan_rev") > origin) {
+                return Results.<Unit>fail("PROGRESS".equals(r.getString("fact"))
+                        ? Code.STALE_QUERY : Code.STATE_CONFLICT);
+            }
+            if (!step.state().name().equals(r.getString("state"))
+                    || !Objects.equals(string(plan.blocks().get(id)), r.getString("block_kind"))
+                    || !Objects.equals(task(step), r.getString("task_id"))
+                    || !Objects.equals(step.attempt(), r.getObject("attempt"))) {
+                return Results.<Unit>fail(Code.STATE_CONFLICT);
+            }
+            return ok(Unit.DONE);
+        }, id.toString());
+        return rows.size() == 1 ? rows.getFirst() : fail(Code.STATE_CONFLICT);
+    }
+
     static boolean bound(UUID step) {
         return !sql().query("SELECT 1 FROM plan_step WHERE id=? AND task_id IS NOT NULL",
                 r -> true, step.toString()).isEmpty();

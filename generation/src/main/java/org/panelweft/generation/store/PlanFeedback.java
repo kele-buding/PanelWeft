@@ -1,6 +1,9 @@
 package org.panelweft.generation.store;
 
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.UUID;
 import org.panelweft.api.*;
 
 import static org.panelweft.persistence.SqliteProjectStorage.sql;
@@ -36,20 +39,55 @@ public record PlanFeedback(OperationId id, Feedback body, OpKey basis) {
         }
     }
 
+    /** Keep the original V5 key derivation byte-for-byte compatible. */
+    public static PlanFeedback first(Feedback body, OpKey basis) {
+        return new PlanFeedback(key("generation/" + body.plan() + "/" + body.step() + "/"
+                + body.expectedRevision() + "/" + body.fact() + "/" + (basis == null ? "" : basis.id().value())),
+                body, basis);
+    }
+
+    private static OperationId key(String seed) {
+        return new OperationId(UUID.nameUUIDFromBytes(seed.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** A confirmed rollback need not increment Core's revision. Each retry has one possible
+     * successor key, so competing workspaces agree without overwriting any V5 binding. */
+    public PlanFeedback retryReady() {
+        if (body.fact() != Fact.READY_TO_ACCEPT || body.task() == null || basis != null) {
+            throw new IllegalStateException("Not a candidate READY");
+        }
+        return new PlanFeedback(key("generation/ready-retry/" + id.value()), body, null);
+    }
+
     public PlanFeedback latest(Session session) {
         if (basis != null && !basis.project().equals(session.project())) throw new IllegalArgumentException();
         var rows = sql().query("""
                 SELECT operation_id,expected_revision FROM gen_plan_feedback
                  WHERE project_id=? AND plan_id=? AND step_id=? AND fact=?
                    AND task_id IS ? AND attempt_no IS ? AND basis_action IS ? AND basis_id IS ?
-                 ORDER BY expected_revision DESC LIMIT 1
+                 ORDER BY expected_revision DESC
                 """, row -> new PlanFeedback(new OperationId(java.util.UUID.fromString(row.getString(1))),
                 new Feedback(body.plan(), body.step(), row.getLong(2), body.fact(), body.task(),
                         body.attempt(), body.saved(), null), basis),
                 session.project().value().toString(), body.plan().toString(), body.step().toString(),
                 body.fact().name(), body.task() == null ? null : body.task().value().toString(), body.attempt(),
                 basis == null ? null : basis.action().name(), basis == null ? null : basis.id().value().toString());
-        return rows.isEmpty() ? null : rows.getFirst();
+        if (rows.isEmpty()) return null;
+        var latest = rows.getFirst();
+        if (body.fact() != Fact.READY_TO_ACCEPT || body.task() == null) return latest;
+        // No insertion-order or timestamp assumption. Prove the entire chain for this revision,
+        // then the caller compares its tail with the durable attempt pointer.
+        var keys = new HashSet<OperationId>();
+        for (var row : rows) {
+            if (row.body().expectedRevision() != latest.body().expectedRevision()) break;
+            keys.add(row.id());
+        }
+        var tail = first(latest.body(), basis);
+        while (keys.remove(tail.id())) {
+            if (keys.isEmpty()) return tail;
+            tail = tail.retryReady();
+        }
+        throw new IllegalStateException("Inconsistent candidate READY bindings");
     }
 
     /** Compare the previously checked binding in the same transaction as the READY pointer. */
