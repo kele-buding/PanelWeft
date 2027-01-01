@@ -92,6 +92,10 @@ public final class PageTab implements WorkspaceTab {
     private final TextField nameField = new TextField();
     private final ComboBox<Layout> layoutBox = new ComboBox<>();
     private final VBox slotBox = new VBox(8);
+    private final ScrollPane slots = new ScrollPane(slotBox);
+    private final Label slotHeading = new Label("画格");
+    private final Map<Position, VBox> slotRows = new EnumMap<>(Position.class);
+    private final Map<Position, Rectangle> slotOutlines = new EnumMap<>(Position.class);
     private final VBox statusBox = new VBox(4);
     private final Label status = new Label();
     private final Label previewStatus = new Label();
@@ -230,7 +234,9 @@ public final class PageTab implements WorkspaceTab {
 
         root.setTop(new VBox(6, version, bar, actions));
         root.setCenter(center);
-        var slots = new ScrollPane(slotBox);
+        slots.setId("page-slots");
+        slotHeading.setId("page-slot-heading");
+        slotHeading.setWrapText(true);
         slots.setFitToWidth(true);
         slots.setPrefWidth(178);
         slots.setMinWidth(140);
@@ -486,6 +492,8 @@ public final class PageTab implements WorkspaceTab {
         status.setText("正在读取页稿…");
         previewStatus.setText("");
         pagePane.getChildren().clear();
+        slotOutlines.clear();
+        slotRows.clear();
         slotButtons.clear();
         slotBox.getChildren().clear();
         updateControls();
@@ -575,7 +583,8 @@ public final class PageTab implements WorkspaceTab {
     }
 
     private void updateSlots() {
-        slotBox.getChildren().setAll(new Label("画格"));
+        slotBox.getChildren().setAll(slotHeading);
+        slotRows.clear();
         slotButtons.clear();
         if (editing == null) return;
         for (Slot slot : editing.layout().slots()) {
@@ -596,6 +605,8 @@ public final class PageTab implements WorkspaceTab {
             }
             chosen.setMinWidth(0);
             var row = new VBox(4, heading, chosen);
+            row.setId("page-slot-" + position.name().toLowerCase(java.util.Locale.ROOT));
+            slotRows.put(position, row);
             if (!editing.readOnly() && canSelect(position)) {
                 Button pick = new Button(slot.frame() == null ? "选择画格…" : "重选…");
                 Button clear = new Button("清除");
@@ -608,7 +619,26 @@ public final class PageTab implements WorkspaceTab {
             }
             slotBox.getChildren().add(row);
         }
+        locateSlot();
         updateControls();
+    }
+
+    /** A location only changes the visual selection. Never rebind a draft to move focus. */
+    private void locateSlot() {
+        Position target = location.position();
+        slotRows.forEach((position, row) -> row.setStyle(position == target
+                ? "-fx-background-color: -pw-selected; -fx-border-color: -pw-accent; -fx-border-width: 0 0 0 3; -fx-padding: 4 4 4 8;"
+                : ""));
+        slotOutlines.forEach((position, outline) -> outline.setVisible(position == target));
+        slotHeading.setText(target == null ? "画格" : slotRows.containsKey(target)
+                ? "定位到" + slotName(target) : "此页没有" + slotName(target));
+        if (target != null && slotRows.containsKey(target)) {
+            Platform.runLater(() -> {
+                if (!disposed && location.position() == target && slotRows.containsKey(target)) {
+                    slots.setVvalue(target == Position.BOTTOM ? slots.getVmax() : slots.getVmin());
+                }
+            });
+        }
     }
 
     private boolean canSelect(Position position) {
@@ -822,6 +852,7 @@ public final class PageTab implements WorkspaceTab {
 
     private void renderPreview(PagePreviewLoader.LoadedPage page, Map<Position, Image> images) {
         pagePane.getChildren().clear();
+        slotOutlines.clear();
         pagePane.setPrefSize(PROFILE.width() * PREVIEW_SCALE,
                 PROFILE.height() * PREVIEW_SCALE);
         Rectangle background = new Rectangle(PROFILE.width() * PREVIEW_SCALE,
@@ -854,6 +885,14 @@ public final class PageTab implements WorkspaceTab {
                 label.setStyle("-fx-text-fill: #64748b;");
                 pagePane.getChildren().addAll(placeholder, label);
             }
+            var outline = new Rectangle(box.x() * PREVIEW_SCALE, box.y() * PREVIEW_SCALE,
+                    box.width() * PREVIEW_SCALE, box.height() * PREVIEW_SCALE);
+            outline.setStyle("-fx-fill: transparent; -fx-stroke: -pw-accent; -fx-stroke-width: 5;");
+            outline.setMouseTransparent(true);
+            outline.setVisible(location.position() == preview.position());
+            outline.setId("page-outline-" + preview.position().name().toLowerCase(java.util.Locale.ROOT));
+            slotOutlines.put(preview.position(), outline);
+            pagePane.getChildren().add(outline);
         }
         double bandTop = (PROFILE.height() - PROFILE.margin()
                 - PROFILE.pageNumberBand()) * PREVIEW_SCALE;
@@ -1249,10 +1288,12 @@ public final class PageTab implements WorkspaceTab {
 
     /** Only a live page form may answer an asset link. Swap/order drafts have their own scope. */
     public boolean acceptsLiveLink(AssetId asset) {
-        return !disposed && location.plan() == null && location.exact() == null && otherDraft == null
+        return !disposed && !discarded && !discarding && location.plan() == null && location.exact() == null && otherDraft == null
                 && (location.draft() == null || editing != null)
                 && (asset == null ? openedNew && location.asset() == null : asset.equals(location.asset()));
     }
+
+    public boolean discarded() { return discarded; }
 
     @Override
     public Location location() {
@@ -1266,12 +1307,19 @@ public final class PageTab implements WorkspaceTab {
 
     @Override
     public void activate(Location target) {
-        if (disposed || loading || delivery != null) return;
+        if (disposed || discarded || discarding) return;
+        if (target.position() != null) {
+            location = new Location(location.view(), location.session(), location.asset(), location.exact(),
+                    location.compareWith(), location.draft(), target.position(), location.linkPosition(),
+                    location.task(), location.candidate(), location.plan(), location.step());
+            if (editing != null) locateSlot();
+        }
+        if (loading || delivery != null) return;
         if (otherDraft != null) {
             if (target.draft() == null && !inDialog) load(target);
             return;
         }
-        if (editing == null || editing.readOnly() && !location.equals(target)) load(target);
+        if (editing == null || editing.readOnly() && !java.util.Objects.equals(location.exact(), target.exact())) load(target);
         else refreshCurrentVersion();
     }
 

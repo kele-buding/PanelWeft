@@ -302,6 +302,13 @@ final class ImpactTab extends EvidenceTab {
             inspect.setOnAction(e -> {
                 var menu = new ContextMenu();
                 for (var edge : edges) {
+                    var slot = pageSlot(edge);
+                    if (slot != null) {
+                        var locate = new MenuItem("定位" + EvidenceViews.position(slot.position().name())
+                                + " · " + name(slot.exact()), Icon.PAGE.node());
+                        locate.setOnAction(event -> openSlot(slot));
+                        menu.getItems().add(locate);
+                    }
                     var step = new MenuItem(EvidenceViews.position(edge.link().position()) + "  /  " + name(edge.link().input()),
                             icon(edge.link().input()).node());
                     step.setOnAction(event -> open(View.TRACE, edge.link().input()));
@@ -312,7 +319,9 @@ final class ImpactTab extends EvidenceTab {
             row.getChildren().addAll(inspect, text("间接引用", "muted"), assetLink(edges.getLast().link().input()));
         } else {
             for (var edge : edges) {
-                var position = text(EvidenceViews.position(edge.link().position()), "edge-position");
+                var slot = pageSlot(edge);
+                var position = slot == null ? text(EvidenceViews.position(edge.link().position()), "edge-position")
+                        : slotLink(slot);
                 row.getChildren().addAll(position, text("引用", "muted"), assetLink(edge.link().input()));
             }
         }

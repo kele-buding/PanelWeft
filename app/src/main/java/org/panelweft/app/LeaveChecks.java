@@ -31,6 +31,7 @@ final class LeaveChecks {
     private final Map<PageTab, DraftMark> keepPages = new IdentityHashMap<>();
     private final Map<EditTab, Long> keep = new IdentityHashMap<>();
     private final Map<EditTab, Long> discard = new IdentityHashMap<>();
+    private final Map<EditTab, Long> retired = new IdentityHashMap<>();
 
     LeaveChecks(Executor ui, BooleanSupplier valid, Function<WorkspaceTab, CompletionStage<Result<Boolean>>> confirm) {
         this(ui, valid, confirm, page -> CompletableFuture.completedFuture(EditorChoice.CANCEL));
@@ -60,6 +61,14 @@ final class LeaveChecks {
             if (keep.containsKey(editor)) return keep.get(editor) == editor.sequence();
         }
         return !page.dirty();
+    }
+
+    // A decision alone is reversible. A successful discard retired the draft even if
+    // a later editor or final pending-operation check prevented the window from closing.
+    boolean discarded(WorkspaceTab page) {
+        if (page instanceof PageTab layout) return layout.discarded();
+        return page instanceof EditTab editor && retired.containsKey(editor)
+                && retired.get(editor) == editor.sequence() && !editor.dirty();
     }
 
     private CompletionStage<Boolean> choose(PageTab page, DraftMark mark) {
@@ -149,8 +158,11 @@ final class LeaveChecks {
             ready = ready.thenComposeAsync(ok -> {
                 if (!ok || !valid.getAsBoolean()) return CompletableFuture.completedFuture(false);
                 if (choices.get(page) != Leave.DISCARD || keep.containsKey(page)) return CompletableFuture.completedFuture(true);
-                return page.discardConfirmed().thenApplyAsync(result ->
-                        valid.getAsBoolean() && result.status() == Status.OK && !page.dirty(), ui);
+                return page.discardConfirmed().thenApplyAsync(result -> {
+                    if (result.status() != Status.OK || page.dirty()) return false;
+                    if (page instanceof EditTab editor) retired.put(editor, editor.sequence());
+                    return valid.getAsBoolean();
+                }, ui);
             }, ui);
         }
         // Session shutdown precedes disposal of the FX nodes. Retire untouched sequence-zero

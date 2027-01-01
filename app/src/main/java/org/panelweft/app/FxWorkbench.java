@@ -423,7 +423,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 if (changes.contains(Topic.TASK_CHANGED) || changes.contains(Topic.CANDIDATE_CHANGED)
                         || changes.contains(Topic.STEP_CHANGED)) studio.refresh();
                 if (changes.contains(Topic.CURRENT_CHANGED) || changes.contains(Topic.VERSION_CREATED)
-                        || changes.contains(Topic.ASSET_STATE_CHANGED)) studio.refreshSources();
+                        || changes.contains(Topic.ASSET_STATE_CHANGED) || changes.contains(Topic.LINKS_CHANGED)
+                        || changes.contains(Topic.ISSUES_CHANGED)) studio.refreshSources();
             }
             // History, overview, plans, impact and the trees already have scoped listeners.
             var page = selected();
@@ -689,7 +690,12 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 .exceptionally(error -> Feedback.failed(Code.PERSISTENCE_ERROR))
                 .thenComposeAsync(resolved -> {
                     if (ticket != route || closed || !current.getAsBoolean()) return failure(Code.STALE_QUERY, "已切换到另一请求");
-                    if (resolved.status() != Status.OK) return failure(resolved.problem().code(), "无法定位该版本");
+                    if (resolved.status() != Status.OK) {
+                        boolean missingSlot = target.position() != null
+                                && resolved.problem().code() == Code.ILLEGAL_REFERENCE;
+                        return failure(resolved.problem().code(), missingSlot
+                                ? "指定页面没有该格位，请核对页面版本" : "无法定位该版本");
+                    }
                     var request = resolved.value();
                     return open(request.location(), graph, null, request.historical());
                 }, Platform::runLater);
@@ -744,9 +750,6 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 return failure(Code.INVALID_ARGUMENT, "概览只能定位到当前项目");
             }
         }
-        if (studio != null && target.view() == View.GENERATE && target.plan() != null) {
-            return failure(Code.STATE_CONFLICT, "计划生成尚未开放，请从计划核对已绑定任务");
-        }
         var provider = registry.provider(target.view());
         if (provider == null) return failure(Code.STATE_CONFLICT, "该视图尚未接入");
         for (var tab : tabs.getTabs()) {
@@ -770,6 +773,15 @@ final class FxWorkbench implements Workbench, AutoCloseable {
                 }
                 return success(Unit.DONE);
             }
+            if (target.view() == View.EDIT && target.draft() != null && existing instanceof EditTab editor
+                    && editor.planBlocked() && target.draft().equals(editor.draftId())) {
+                return failure(Code.STATE_CONFLICT, "此草稿由已打开的计划步骤持有，请返回该编辑页继续");
+            }
+        }
+        // The draft header proves its base version, not which step created it. Only a
+        // matching live editor above can retain an already established plan binding.
+        if (target.view() == View.EDIT && target.plan() != null && target.draft() != null) {
+            return failure(Code.STATE_CONFLICT, "无法确认草稿所属的计划步骤，请从原计划重新进入或单独恢复草稿");
         }
         WorkspaceTab created = null;
         try {
@@ -949,10 +961,11 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         if (leaving || tab == null || !tab.isClosable() || executing.contains(tab)) return;
         tab.setClosable(false);
         updateCommands();
-        ready(List.of(tab)).thenAccept(allowed -> {
+        var checks = checks(List.of(tab));
+        checks.prepare(List.of(page(tab))).thenAccept(allowed -> {
             if (!live(tab)) return;
             tab.setClosable(true);
-            if (allowed) remove(tab);
+            if (allowed || checks.discarded(page(tab))) remove(tab);
             else status.setText("请先核对当前页的编辑与保存结果");
             updateCommands();
         });
@@ -997,8 +1010,11 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             if (!allowed) return CompletableFuture.completedFuture(false);
             return runtime.projects().pending(Optional.of(expected)).thenApply(LeaveChecks::settled);
         }).handleAsync((allowed, error) -> {
-            if (error != null || !allowed || !session.get().equals(Optional.of(expected)) || closed
-                    || selected.stream().anyMatch(tab -> !live(tab) || !checks.ready(page(tab))) || !tasks.pauseIfIdle()) {
+            boolean blocked = error != null || !allowed || !session.get().equals(Optional.of(expected)) || closed
+                    || selected.stream().anyMatch(tab -> !live(tab) || !checks.ready(page(tab))) || !tasks.pauseIfIdle();
+            // Discards already committed must also take effect on a subsequent leave/storage failure.
+            selected.stream().filter(tab -> live(tab) && checks.discarded(page(tab))).forEach(this::remove);
+            if (blocked) {
                 leaving = false;
                 updateCommands();
                 return Feedback.<Unit>failed(Code.STATE_CONFLICT);

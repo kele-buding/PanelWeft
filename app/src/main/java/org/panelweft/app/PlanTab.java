@@ -13,6 +13,7 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.generation.api.TaskView;
+import org.panelweft.generation.plan.PlanWorkflow;
 import org.panelweft.ui.*;
 
 /** PLAN owns only focus and an unconfirmed draft. Persisted steps always come from UpdatePlanService. */
@@ -20,6 +21,9 @@ final class PlanTab extends EvidenceTab {
     private final UUID id;
     private final EvidenceRead read = reader();
     private final EvidenceRead detail = reader();
+    private final EvidenceRead basis = reader();
+    private final javafx.animation.PauseTransition reload =
+            new javafx.animation.PauseTransition(javafx.util.Duration.millis(100));
     private final EvidenceRead captions = reader();
     private final Button more = flat("加载更多", Icon.DOWN, () -> list(false));
     private final EvidencePages<Plan> pages = new EvidencePages<>(this, more::setDisable);
@@ -36,6 +40,7 @@ final class PlanTab extends EvidenceTab {
     private Plan plan;
     private UUID focus;
     private boolean visible;
+    private boolean reconciling;
     private long leaving;
     private long routing;
 
@@ -44,10 +49,13 @@ final class PlanTab extends EvidenceTab {
     PlanTab(ProjectRuntime runtime, FxWorkbench host, Location target) {
         super(runtime, host, target);
         id = target.plan();
-        notices = runtime.events().subscribe(Optional.of(session), Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED,
-                Topic.CURRENT_CHANGED, Topic.VERSION_CREATED, Topic.ASSET_STATE_CHANGED,
-                Topic.LINKS_CHANGED, Topic.ISSUES_CHANGED, Topic.ORDER_CHANGED), event -> Platform.runLater(() -> {
+        reload.setOnFinished(e -> {
             if (visible && alive() && !deliveryBusy()) refresh();
+        });
+        notices = runtime.events().subscribe(Optional.of(session), Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED,
+                Topic.CANDIDATE_CHANGED, Topic.CURRENT_CHANGED, Topic.VERSION_CREATED, Topic.ASSET_STATE_CHANGED,
+                Topic.LINKS_CHANGED, Topic.ISSUES_CHANGED, Topic.ORDER_CHANGED), event -> Platform.runLater(() -> {
+            if (visible && alive() && !deliveryBusy()) reload.playFromStart();
         }));
         heading.setMinWidth(0);
         for (var table : List.of(plans, steps)) {
@@ -179,8 +187,10 @@ final class PlanTab extends EvidenceTab {
         split.setDividerPositions(.48);
         root.setCenter(split);
         var back = flat("全部计划", Icon.LEFT, () -> open(View.PLAN, null));
-        compact(560, back);
-        root.setTop(Ui.toolbar(back, heading, Ui.spacer(), Ui.icon(Icon.REFRESH, "重新核对", this::refresh)));
+        var impacts = flat("影响清单", Icon.STACK, () -> open(View.IMPACT, null));
+        impacts.setId("plan-impacts");
+        compact(630, back, impacts);
+        root.setTop(Ui.toolbar(back, heading, Ui.spacer(), impacts, Ui.icon(Icon.REFRESH, "重新核对", this::refresh)));
     }
 
     private String outcome(Step item) {
@@ -194,15 +204,25 @@ final class PlanTab extends EvidenceTab {
             }
             return item.message();
         }
-        if (item.state() == StepState.AWAITING_ACCEPTANCE) return "请核对后正式采用";
+        if (item.state() == StepState.AWAITING_ACCEPTANCE) return switch (item.spec().work()) {
+            case GENERATE -> "打开任务，核对原候选";
+            case REPLACE -> "核对格位后保存新版本";
+            case MANUAL -> "核对编辑内容后保存";
+        };
         return item.spec().inputs().stream().map(Requirement::predecessor).filter(Objects::nonNull).distinct()
                 .map(index::get).map(s -> name(s.result() == null ? s.spec().base() : s.result()))
                 .collect(Collectors.joining("、"));
     }
 
     @Override void refresh() {
+        reload.stop();
+        if (reconciling) return; // The explicit check rereads the plan after the original feedback settles.
         if (editor() != null) { editor().recheckPreview(); return; }
         if (id == null) { list(true); return; }
+        captions.invalidate();
+        // The previous controls are still visible on reactivation. A click on them would race
+        // the incoming revision and could otherwise be silently cancelled by inspect().
+        inspector.setDisable(true);
         status.setText("正在核对计划…");
         read.start(q -> runtime.plans().get(q, id), item -> {
             Set<Ref> refs = new LinkedHashSet<>();
@@ -216,14 +236,20 @@ final class PlanTab extends EvidenceTab {
                 plan = item;
                 index.clear();
                 for (var step : plan.ordered()) index.put(step.spec().id(), step);
-                heading.setText("已完成 " + progress(plan) + "    ·    " + summary(plan));
+                heading.setText("计划 " + id.toString().substring(0, 8) + "    ·    已完成 " + progress(plan)
+                        + (PlansPanel.completed(plan) ? "" : "    ·    " + summary(plan)));
+                heading.setTooltip(new Tooltip("计划 " + id + "  ·  " + summary(plan)));
                 host.title(this, "计划 · " + name(item.ordered().getFirst().spec().base()));
                 var chosen = focus == null ? null : index.get(focus);
                 if (chosen == null) chosen = plan.ordered().stream().filter(s -> s.state() == StepState.READY)
                         .findFirst().orElse(plan.ordered().getFirst());
-                steps.getItems().setAll(plan.ordered());
-                steps.getSelectionModel().select(chosen);
-                steps.scrollTo(chosen);
+                boolean same = chosen.equals(steps.getSelectionModel().getSelectedItem());
+                if (!steps.getItems().equals(plan.ordered())) steps.getItems().setAll(plan.ordered());
+                else steps.refresh();
+                if (chosen.equals(steps.getSelectionModel().getSelectedItem())) inspect(chosen);
+                else steps.getSelectionModel().select(chosen);
+                if (!same) steps.scrollTo(chosen);
+                inspector.setDisable(false);
                 status.setText("计划修订 " + plan.revision() + "    ·    已完成的步骤不会再次执行");
             }, this::failed);
         }, this::failed);
@@ -236,6 +262,7 @@ final class PlanTab extends EvidenceTab {
     private void inspect(Step step) {
         routing++;
         detail.invalidate();
+        basis.invalidate();
         thumbnail.clear();
         inspector.getChildren().clear();
         if (step == null) return;
@@ -246,46 +273,67 @@ final class PlanTab extends EvidenceTab {
         var change = flat("影响记录", Icon.CLOCK, () -> open(View.IMPACT, step.spec().base()));
         var action = Ui.button(next(step), Icon.ARROW, () -> handoff(step));
         action.getStyleClass().add("primary");
-        action.setDisable(step.state() == StepState.WAITING || deferredGeneration(step));
+        action.setId("plan-action");
+        action.setDisable(step.state() == StepState.WAITING);
         compact(690, history, graph, change);
         inspector.getChildren().add(line(asset(target), Ui.spacer(), history, graph, change, action));
+        if (step.result() != null && host.registered(View.PAGE) && labels.get(target) != null
+                && labels.get(target).kind() == Kind.PAGE) {
+            var edit = flat("打开当前页面并导出", Icon.PAGE, () -> host.open(new Location(View.PAGE, session,
+                    target.asset(), null, null, null, null, null, null, null, null, null)));
+            edit.setId("plan-page-export");
+            inspector.getChildren().add(edit);
+        }
         if (step.message() != null) {
             var reason = text(outcome(step), step.state() == StepState.BLOCKED ? "issue-danger" : "muted");
             reason.setWrapText(true);
             inspector.getChildren().add(reason);
         }
         var refs = new VBox(6);
-        for (var req : step.spec().inputs()) {
-            var ref = resolve(req);
-            if (req.predecessor() == null) refs.getChildren().add(line(text("沿用", "muted"), assetLink(ref)));
-            else {
-                var parent = index.get(req.predecessor());
-                var jump = flat(name(parent.spec().base()), Icon.UP, () -> steps.getSelectionModel().select(parent));
-                refs.getChildren().add(line(text("前置", "muted"), jump, text(state(parent.state())),
-                        ref == null ? text("等待正式版本", "muted") : assetLink(ref)));
+        // Use the original positions to distinguish a retained version from a deliberate update.
+        var seen = plan;
+        basis.start(q -> runtime.queries().detail(q, step.spec().base()), base -> {
+            if (!visible || plan != seen || !step.spec().id().equals(focus)) return;
+            if (base.effective().size() != step.spec().inputs().size()) {
+                refs.getChildren().add(text("原稿引用已变化，请核对影响清单", "issue-danger"));
+                return;
             }
-        }
+            for (int i = 0; i < step.spec().inputs().size(); i++) {
+                var req = step.spec().inputs().get(i);
+                var link = base.effective().get(i);
+                var ref = resolve(req);
+                var position = EvidenceViews.position(link.position()) + " · ";
+                if (req.predecessor() == null) {
+                    String intent = link.input().equals(ref) ? "沿用" : "改用";
+                    refs.getChildren().add(line(text(position + intent, "muted"), assetLink(ref)));
+                } else {
+                    var parent = index.get(req.predecessor());
+                    var jump = flat(name(parent.spec().base()), Icon.UP, () -> {
+                        steps.getSelectionModel().select(parent);
+                        steps.scrollTo(parent);
+                    });
+                    refs.getChildren().add(line(text(position + "前置", "muted"), jump, text(state(parent.state())),
+                            ref == null ? text("等待正式版本", "muted") : assetLink(ref)));
+                }
+            }
+        }, code -> refs.getChildren().setAll(text(Feedback.describe(code), "issue-danger")));
         var kind = labels.get(target);
         if (kind != null && (kind.kind() == Kind.FRAME || kind.kind() == Kind.PAGE || kind.kind() == Kind.IMAGE)) {
             thumbnail.show(session, target);
             thumbnail.setMaxSize(176, 108);
             inspector.getChildren().add(line(thumbnail, refs));
         } else inspector.getChildren().add(refs);
-        if (step.task() != null && step.state() != StepState.DONE) {
-            var verify = flat("核对原任务", Icon.REFRESH, () -> reconcile(step));
-            inspector.getChildren().add(line(text("第 " + step.attempt() + " 次尝试", "muted"), verify));
+        if (step.task() != null) {
+            var task = flat("任务详情", Icon.CLOCK, () -> route(View.TASK, step, null));
+            var row = line(text("任务 " + step.task().value().toString().substring(0, 6)
+                    + " · 第 " + step.attempt() + " 次尝试", "muted"), task);
+            if (step.state() != StepState.DONE) row.getChildren().add(
+                    flat("核对原任务", Icon.REFRESH, () -> reconcile(step)));
+            inspector.getChildren().add(row);
         }
     }
 
-    // Installing the ordinary generation provider must not enable new plan dispatches.
-    // A bound task still has its original inspection and recovery routes.
-    private boolean deferredGeneration(Step step) {
-        return host.generationPlans() != null && step.spec().work() == Work.GENERATE
-                && step.task() == null && step.state() == StepState.READY;
-    }
-
     private String next(Step step) {
-        if (deferredGeneration(step)) return "计划生成暂未开放";
         if (step.state() == StepState.DONE) return "查看正式结果";
         if (step.state() == StepState.WAITING) return "等待前置";
         if (step.task() == null && step.state() == StepState.BLOCKED && step.spec().work() == Work.GENERATE) {
@@ -304,12 +352,14 @@ final class PlanTab extends EvidenceTab {
     }
 
     private void handoff(Step step) {
-        if (deliveryBusy() || deferredGeneration(step)) return;
+        if (deliveryBusy() || reconciling || !visible || !alive() || step.state() == StepState.WAITING
+                || !step.equals(index.get(focus))) return;
         if (step.result() != null) { open(View.HISTORY, step.result()); return; }
         if (step.spec().work() == Work.REPLACE) {
             // Only the page owner persists V5 origin evidence before an existing swap step.
             if (host.generationPlans() != null) route(View.PAGE, step, step.spec().base());
-            else replace(step);
+            else if (runtime.hasGenerationPort()) status.setText("请恢复项目工作区后再核对原换图。");
+            else replace(step); // Standalone Core host without a generation participant.
             return;
         }
         if (step.task() != null) { route(View.TASK, step, null); return; }
@@ -327,7 +377,7 @@ final class PlanTab extends EvidenceTab {
 
     private void route(View view, Step step, Ref ref) {
         if (!host.registered(view)) {
-            status.setText((view == View.EDIT ? "编辑器" : "生成与候选工作区") + "尚未接入。计划已保留，未发起任务。");
+            status.setText("工作区当前不可用，请检查项目服务后重新打开，原步骤已保留。");
             return;
         }
         var seen = plan;
@@ -419,60 +469,61 @@ final class PlanTab extends EvidenceTab {
 
     private void reconcile(Step step) {
         var service = runtime.generation().orElse(null);
-        if (service == null) { status.setText("生成服务尚未接入，保留原任务，请勿重复生成。"); return; }
-        var seen = plan;
-        detail.start(q -> runtime.plans().handoff(q, id, step.spec().id(), seen.revision(), Work.GENERATE,
-                step.task(), step.attempt()), shot -> {
-            if (!visible || plan != seen || !step.spec().id().equals(focus)) return;
-            detail.start(q -> service.reconcile(session, step.task(), step.attempt()),
-                    task -> reconciled(seen, step, shot, task), this::failed);
-        }, this::failed);
-    }
-
-    private void reconciled(Plan seen, Step step, Ref shot, TaskView task) {
-        if (plan != seen || !step.spec().id().equals(focus) || !step.task().equals(task.task())
-                || !shot.equals(task.shot()) || step.attempt() != task.attempt()) {
-            failed(Code.STATE_CONFLICT);
+        var workflow = host.generationPlans();
+        if (service == null || workflow == null) {
+            status.setText("生成服务当前不可用，保留原任务，请勿重复生成。");
             return;
         }
-        var workflow = host.generationPlans();
-        if (workflow != null) {
-            var recovery = switch (task.state()) {
-                case SUCCEEDED -> task.available() > 0 ? workflow.ready(task.task()) : null;
-                case FAILED, CANCELLED -> workflow.reconcileFailed(task.task());
-                default -> null;
-            };
-            if (recovery != null) {
-                // B owns the durable original FEEDBACK identity. A lost reply is not a new fact.
-                recovery.whenCompleteAsync((answer, error) -> {
-                    if (!visible || !alive() || plan != seen || !step.spec().id().equals(focus)) return;
-                    if (error != null || answer == null) failed(Code.PERSISTENCE_ERROR);
-                    else if (answer.status() != Status.OK) status.setText(answer.problem().message());
-                    else refresh();
-                }, Platform::runLater);
-                return;
-            }
-        }
-        switch (task.state()) {
-            case SUCCEEDED -> {
-                if (step.state() == StepState.AWAITING_ACCEPTANCE) status.setText("候选已就绪，请在原任务中核实后采纳。");
-                else if (task.available() > 0) feedback(step, Fact.READY_TO_ACCEPT, "候选已就绪，请核对后采纳");
-                else status.setText("任务已返回，仍需核实候选原件。");
-            }
-            case FAILED -> feedback(step, Fact.FAILED, "原任务已确认失败");
-            case CANCELLED -> feedback(step, Fact.CANCELLED, "原任务已取消");
-            case UNCERTAIN, RUNNING, QUEUED, CANCELLING -> {
-                var call = task.state() == org.panelweft.generation.api.TaskState.UNCERTAIN
-                        ? runtime.plans().uncertain(session, id, focus, task.task(), task.attempt(), seen.revision())
-                        : runtime.plans().resumeTracking(session, id, focus, task.task(), task.attempt(), seen.revision());
-                call.thenAcceptAsync(answer -> {
-                    if (visible && alive() && plan == seen && step.spec().id().equals(focus)) {
-                        if (answer.status() == Status.OK) refresh();
-                        else failed(answer.problem().code());
+        if (reconciling || !step.equals(index.get(focus))) return;
+        var seen = plan;
+        var key = step.spec().id();
+        reconciling = true;
+        inspector.setDisable(true);
+        status.setText("正在核对原任务与计划反馈…");
+        // TASK_CHANGED may arrive before reconcile completes. Keep this user-initiated check
+        // independent from replaceable view reads, and never use the newly selected row's key.
+        runtime.plans().handoff(query(), id, key, seen.revision(), Work.GENERATE, step.task(), step.attempt())
+                .thenCompose(shot -> {
+                    if (shot.status() != Status.OK) return FxWorkbench.<Unit>failure(
+                            shot.problem().code(), Feedback.describe(shot.problem().code()));
+                    return service.reconcile(session, step.task(), step.attempt()).thenCompose(reply ->
+                            reply.status() == Status.OK ? reconciled(workflow, seen, step, shot.value(), reply.value())
+                                    : FxWorkbench.failure(reply.problem().code(), Feedback.describe(reply.problem().code())));
+                }).whenCompleteAsync((answer, error) -> {
+                    reconciling = false;
+                    if (!alive()) return;
+                    inspector.setDisable(false);
+                    if (!visible) return;
+                    if (error == null && answer != null && answer.status() != Status.OK && key.equals(focus)) {
+                        host.notifyUser(answer.problem().message(), Optional.empty());
+                    } else if (error != null || answer == null) {
+                        host.notifyUser("原任务暂未核实，请保留原记录并稍后重试", Optional.empty());
                     }
+                    refresh();
                 }, Platform::runLater);
-            }
+    }
+
+    private CompletionStage<Result<Unit>> reconciled(PlanWorkflow workflow, Plan seen, Step step,
+                                                         Ref shot, TaskView task) {
+        if (!step.task().equals(task.task()) || !shot.equals(task.shot()) || step.attempt() != task.attempt()) {
+            return FxWorkbench.failure(Code.STATE_CONFLICT, "任务、分镜或尝试与计划不符");
         }
+        var key = step.spec().id();
+        // Generation owns durable feedback identities, including the original revision and body.
+        return switch (task.state()) {
+            case SUCCEEDED -> task.available() == 0
+                    ? FxWorkbench.failure(Code.STATE_CONFLICT, "没有可采用的候选，请查看原任务或从影响清单重新规划。")
+                    : workflow.ready(task.task()).thenApply(PlanTab::outcomeOnly);
+            case FAILED, CANCELLED -> workflow.reconcileFailed(task.task()).thenApply(PlanTab::outcomeOnly);
+            case UNCERTAIN -> runtime.plans().uncertain(session, id, key, task.task(), task.attempt(), seen.revision());
+            case RUNNING, CANCELLING -> runtime.plans().resumeTracking(
+                    session, id, key, task.task(), task.attempt(), seen.revision());
+            case QUEUED -> FxWorkbench.failure(Code.PENDING, "任务尚未发送，请在原任务详情核对后决定是否继续。");
+        };
+    }
+
+    private static Result<Unit> outcomeOnly(Result<?> result) {
+        return new Result<>(result.status(), result.status() == Status.OK ? Unit.DONE : null, result.problem());
     }
 
     private void feedback(Step step, Fact fact, String reason) {
@@ -535,7 +586,7 @@ final class PlanTab extends EvidenceTab {
             default -> Feedback.describe(code);
         });
     }
-    @Override public boolean dirty() { return super.dirty() || editor() != null; }
+    @Override public boolean dirty() { return reconciling || super.dirty() || editor() != null; }
     @Override public CompletionStage<Result<Leave>> requestLeave() {
         if (deliveryBusy() || editor() == null) return super.requestLeave();
         leaving = editor().revision();
@@ -550,17 +601,22 @@ final class PlanTab extends EvidenceTab {
     }
     @Override public void activate(Location target) {
         visible = true;
+        reload.stop();
         if (target.step() != null) focus = target.step();
         super.activate(target);
     }
     @Override public void deactivate() {
         routing++;
         visible = false;
+        reload.stop();
+        basis.invalidate();
         detail.invalidate();
         thumbnail.clear();
     }
     @Override public void close() {
         notices.close();
+        reload.stop();
+        basis.invalidate();
         pages.clear();
         read.invalidate();
         detail.invalidate();

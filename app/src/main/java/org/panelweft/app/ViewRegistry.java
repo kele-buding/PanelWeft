@@ -75,6 +75,12 @@ final class ViewRegistry {
     static Location identity(Location target) {
         var asset = target.exact() == null ? target.asset() : target.exact().asset();
         if (target.view() == View.LIBRARY) return EvidenceViews.at(View.LIBRARY, target.session(), null);
+        // RouteChecks has already verified any supplied plan and attempt. The task owns that
+        // binding, so entering the same review from the task browser must keep unsaved fields.
+        if (target.task() != null && (target.view() == View.TASK || target.view() == View.CANDIDATE)) {
+            return new Location(target.view(), target.session(), null, null, null, null, null, null,
+                    target.task(), target.candidate(), null, null);
+        }
         if (editing(target)) {
             // Binding a new draft moves its editor onto the asset key. Steps are focus context only.
             return new Location(target.view(), target.session(), asset, null, null,
@@ -86,6 +92,7 @@ final class ViewRegistry {
     }
 
     static boolean sameTab(WorkspaceTab existing, Location target) {
+        if (existing instanceof PageTab page && page.discarded()) return false;
         if (existing instanceof PageTab page && target.view() == View.PAGE && target.plan() == null
                 && target.draft() == null && target.exact() == null) {
             return target.session().equals(page.location().session()) && page.acceptsLiveLink(target.asset());
@@ -102,6 +109,8 @@ final class ViewRegistry {
             return (current.asset() == null || target.asset() == null || current.asset().equals(target.asset()))
                     && (current.exact() == null || target.exact() == null || current.exact().equals(target.exact()));
         }
+        if (current.task() != null && current.plan() != null && target.plan() != null
+                && (!current.plan().equals(target.plan()) || !java.util.Objects.equals(current.step(), target.step()))) return false;
         if (identity(current).equals(identity(target))) return true;
         return editing(current) && editing(target) && current.view() == target.view()
                 && current.session().equals(target.session()) && current.draft() != null

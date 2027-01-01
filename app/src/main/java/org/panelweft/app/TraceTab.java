@@ -54,8 +54,7 @@ final class TraceTab extends EvidenceTab {
         heading.setMinWidth(0);
         var graph = flat("查看依赖图", Icon.GRAPH, () -> host.graph(exact, null));
         var impact = flat("影响记录", Icon.REVIEW, () -> open(View.IMPACT, exact));
-        var edit = flat("打开资产", Icon.FILE, () ->
-                open(detail != null && detail.kind() == Kind.PAGE ? View.PAGE : View.EDIT, exact));
+        var edit = flat("打开资产", Icon.FILE, () -> openAsset(exact, detail == null ? null : detail.kind()));
         var history = flat("版本历史", Icon.HISTORY, () -> open(View.HISTORY, exact));
         edit.setId("trace-asset");
         state.setId("trace-asset-state");
@@ -185,8 +184,10 @@ final class TraceTab extends EvidenceTab {
                 }
                 var actual = edge.link().input();
                 var position = EvidenceViews.position(edge.link().position());
-                var meta = text(usage(edge.link().use()) + " · " + position, "muted");
+                var slot = pageSlot(edge);
+                var meta = text(usage(edge.link().use()) + (slot == null ? " · " + position : ""), "muted");
                 var details = line(meta);
+                if (slot != null) details.getChildren().add(slotLink(slot));
                 if (!actual.equals(edge.currentInput())) {
                     details.getChildren().add(text(edge.currentNumber() == null ? "当前版缺失" :
                             "当前 V" + edge.currentNumber(), "issue-change"));
@@ -286,7 +287,21 @@ final class TraceTab extends EvidenceTab {
         if (row == null) return;
         var ref = endpoint(row);
         var caption = labels.get(ref);
-        if (caption != null) open(caption.kind() == Kind.PAGE ? View.PAGE : View.EDIT, ref);
+        if (caption != null) openAsset(ref, caption.kind());
+    }
+
+    private void openAsset(Ref ref, Kind kind) {
+        var row = paths.getSelectionModel().getSelectedItem();
+        if (kind == Kind.PAGE && row != null) {
+            for (var edge : row.path()) {
+                var slot = pageSlot(edge);
+                if (slot != null && ref.equals(slot.exact())) {
+                    openSlot(slot);
+                    return;
+                }
+            }
+        }
+        open(kind == Kind.PAGE ? View.PAGE : View.EDIT, ref);
     }
 
     private void locate() {

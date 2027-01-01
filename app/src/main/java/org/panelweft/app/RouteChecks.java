@@ -88,7 +88,7 @@ final class RouteChecks {
         if (at.task() != null && at.view() != View.TASK && at.view() != View.CANDIDATE) return false;
         return switch (at.view()) {
             case TASK, CANDIDATE -> at.asset() == null && at.exact() == null && at.draft() == null
-                    && at.position() == null && at.linkPosition() == null;
+                    && at.position() == null && at.linkPosition() == null && at.compareWith() == null;
             case GENERATE, FRAME -> at.exact() != null && at.compareWith() == null && at.draft() == null
                     && at.position() == null && (at.view() == View.GENERATE ? at.linkPosition() == null : at.plan() == null);
             case PAGE -> at.compareWith() == null && at.linkPosition() == null

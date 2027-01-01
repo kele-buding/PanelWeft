@@ -164,6 +164,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     DependencyService dependencies() { return assets; }
     PlanOperations plans() { return plans; }
     CandidateService candidates() { return candidates; }
+    boolean hasGenerationPort() { return generationPort != null; }
     Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
     Optional<ProjectGeneration> localGeneration() {
         return generation().filter(ProjectGeneration.class::isInstance).map(ProjectGeneration.class::cast);

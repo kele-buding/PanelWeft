@@ -26,7 +26,8 @@ final class PlansPanel extends RecordPanel {
     private PlanTab owner;
 
     PlansPanel(ProjectRuntime runtime, FxWorkbench host, Session session) {
-        super(runtime, host, session, "计划", Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED, Topic.ISSUES_CHANGED,
+        super(runtime, host, session, "计划", Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED,
+                Topic.CANDIDATE_CHANGED, Topic.ORDER_CHANGED, Topic.ISSUES_CHANGED,
                 Topic.VERSION_CREATED, Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED, Topic.LINKS_CHANGED));
         pages = new EvidencePages<>(session, runtime::session, Platform::runLater, runtime.display()::captions,
                 more::setDisable);
