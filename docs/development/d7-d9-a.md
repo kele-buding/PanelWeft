@@ -1,6 +1,6 @@
 # D7～D9 模块 A 实现、故障验证与真实 Core 联测记录
 
-2026-12-30 · 杨允喆（yyz666-cpu）· 分支 `feature/module-aaa`（基于 `feature/module-aa` 的 `b5063c8`）· 范围：角色 A 的 D7（A-S3-07、A-S3-08）、D8（A-S4-01、A-S4-02、A-S4-09）、D9（A-S4-10、A-S4-03、A-S4-04）。未修改其他角色生产代码，未提交，等待审核后手动提交。
+2026-12-30 · 杨允喆（yyz666-cpu）· 分支 `feature/module-aaa`（基于 `feature/module-aa` 的 `b5063c8`）· 范围：角色 A 的 D7（A-S3-07、A-S3-08）、D8（A-S4-01、A-S4-02、A-S4-09）、D9（A-S4-10、A-S4-03、A-S4-04）。未修改其他角色生产代码。交付版本已纳入 [PR #33](https://github.com/kele-buding/PanelWeft/pull/33)。
 
 ## 1. 任务与交付对应
 
@@ -63,7 +63,7 @@ java -cp "app\target\test-classes;app\target\classes;app\target\lib\*" `
 
 ## 5. 提交状态
 
-按用户要求已在本地 `feature/module-aaa` 提交：`10aa546`（D7～D9）与本节的 D1～D6 复查修复提交；已合并 `feature/module-aa` 的最新 `394caf8`（合并提交 `e365000`）。**未推送远端**。
+D7～D9 实现见 `10aa546`，`e365000` 合入 #25 的 `394caf8`，D1～D6 复查修订见 `2585a15`。这些提交均已纳入 `feature/module-aaaa`，模块 A 统一在 #33 复核。
 
 ## 6. 合并 `feature/module-aa` 与 D1～D6 代码复查
 
