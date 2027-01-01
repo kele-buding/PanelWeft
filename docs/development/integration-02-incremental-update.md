@@ -25,10 +25,33 @@
 | BLOCKED | 区分依据暂时失效与已有持久失败。核对原回执、原任务或前置。失效不能借重试换成新输入。 |
 | DONE | 联合事务提交正式版本后显示成果。允许查看历史、依赖图、影响清单，不能再次执行同一步骤。 |
 
-- **原任务**　明确核对先检查分镜、任务和尝试。原尝试可证未发送时由用户选择「继续原任务」走 `resume`。已有发送意图但结果未知时保留 UNCERTAIN。已知返回地址的下载恢复只取原图。失败或取消走 `reconcileFailed`。核对已登记候选走 `ready`，只读审核不会推进状态。重复确认由步骤预约、启动保护和事务约束共同处理。
+- **原任务**　明确核对先检查分镜、任务和尝试。原尝试可证未发送时由用户选择「继续原任务」走 `resume`。已有发送意图但结果未知时保留 UNCERTAIN。已知返回地址的下载恢复只取原图。失败或取消走 `reconcileFailed`。用户核对已登记候选走 `restoreReady`，只读审核不会推进状态。重复确认由步骤预约、启动保护和事务约束共同处理。
 - **反馈**　使用 B 的 `PlanFeedback`、`PlanSteps` 和 V5 原始绑定核对操作号、请求体及回执。未收到响应时先查原号。不能证明请求一致、仍在处理或已失效时保留待核对。Core 的只读 `generationReady` 阻止因临时失效产生额外 READY 操作。取消等待不能证明请求未发出。
 - **候选**　审核检查当前任务、候选、步骤、原画格和输入版本，差异须重新核实。采用沿用 `CandidateAdoption`、原图登记及 Core 联合事务。甲 V2 属于同一资产，保存实际输入和生成来源。回执未交付时从原候选核对。取消确认保留候选，明确拒绝唯一候选后保留原记录，另一次重绘须从有效影响重新规划并明确确认。
 - **换图**　沿用 B37-03、04 的原操作号、DraftMark、页版、计划、步骤、原失败回执和反馈检查，读回结果后才能确认交付。已成功的换图按原回执展示，不再另存。取消后重新开始和持久失败后续存由 Core `resumeReplacement` 判定，临时受阻不会误发就绪反馈。
+
+### 复审 I02-01 · 已生成候选的显式恢复
+
+在 `94addc3` 复现了这一中断。V5 已存下 READY_TO_ACCEPT 的操作号和当时修订，Core 还没有接收反馈，另一个独立步骤推进了计划总修订。原步骤保持 RUNNING，任务已成功，候选为 AVAILABLE。旧版核对及采用都读回旧绑定并报 STALE_QUERY。已发送的任务不能靠「继续原任务」再次派发。
+
+`PlanWorkflow.ready` 仍不能静默使用新修订。计划核对、任务核对、确认采用才可调用 `restoreReady`。它先核对原任务与尝试、确切候选、画格及基版、分镜、实际输入和前置正式结果。生成请求、已发调用、任务、尝试和候选保持原身份，只有已证实失败的**反馈**才允许换号。
+
+| 核对结果 | 处理 |
+| --- | --- |
+| 原回执成功 | 核对项目、步骤和原请求摘要，交付原回执，重读计划，不再提交同一就绪事实。 |
+| 查询失败、仍在 pending 或证据不足 | 保留待核对，不发新操作。查无记录且无 pending 时，只能以原号和完全相同的请求体交给 Core 仲裁。跨修订仲裁前还须查明目标步骤未变。 |
+| 原回执明确失败，仅独立步骤推进 | `PlanOperations.checkFeedback` 核对原操作摘要、失败终态和最新修订。`PlanRepository.unchangedSince` 对照该步骤的 `step_record`。通过原状态机检查后，按当前修订另建反馈，保留旧号、旧请求及失败回执。 |
+| 本步骤有 PROGRESS、状态或绑定变化，候选已采用或拒绝，依据失效 | 不能恢复旧候选来推进步骤。返回原任务或计划核对，必要时重新规划。 |
+
+B 在同一事务重读任务证据、比较最近 V5 绑定、更新尝试指针并插入新绑定。若事务明确回滚且总修订没变，候选就绪重试使用由前一操作号唯一确定的后继号。并发核对共享同一后继，中断重开继续按已绑定的号核对。正式装配在 Core 提交时通过 B 的 `PlanAttempts.confirmReady` 做最后一次只读检查，防止绑定后另一窗口已拒绝候选，旧的图片留存记录却仍存在。
+
+生成 STARTED 只用原预览原号仲裁，已过期时释放未发预约，必须重新预览确认。明确核对 FAILED、CANCELLED、采用失败和页面 STARTED、READY 时，同样核实原始反馈与步骤历史。保留 B37 的失败交付、派发、页面草稿和换图检查。没有改动冻结接口、历史迁移或 CI。
+
+### 复审 I02-02 · 拒绝后的原计划与新计划
+
+`PlanReview` 通过 B 的 `PlanCandidate` 异步按页批量核实原画格、计划步骤、当前任务尝试和唯一候选。概览只补读其展示的计划。拒绝成功后刷新本项目视图，重新激活生成或候选标签也能回看同一条记录。列表、概览和详情区分待执行、等待前置、候选待同步、等待采用、拒绝后需重新规划与已完成。
+
+拒绝不产生正式版本，不清除影响，也不把原计划标为 DONE。原步骤提供「查看拒绝记录」和「重新规划」，后者定位到原画格影响。须由用户确认范围、新计划及生成。新计划有独立任务，旧任务和候选可追溯。未提供撤销拒绝、归档或替代计划关系。
 
 ### 独立步骤多次推进时如何判断原失败
 
@@ -46,18 +69,20 @@
 
 ## 自动化记录
 
-macOS Apple Silicon，JDK 21，本机 Maven，离线运行。下表各行有重叠，不能相加。所有通过的 Maven 行均为零失败、零错误、零跳过。
+上轮基准 `94addc3` 的 13 类专项为 114 项，根构建为 1,082 项。此次保留禁止静默换修订的 `readyInterruptedBeforeNewCoreRevisionCannotSilentlyAdoptThatRevision` 及原断言，新增 25 项。覆盖独立步骤推进一次和多次、回执丢失、原键异体、确定失败、在途、查询失败、本步骤 PROGRESS 与终态、绑定不符、输入失效、拒绝和已采用、双标签并发、再次中断重开。另复现并修复了新绑定写入后、Core 提交前候选被拒绝的竞态。尝试或任务不符用只读替身模拟，传输失败和取消在内存注入，不使用真实凭据。
+
+以下为本轮结果。macOS Apple Silicon，JDK 21，本机 Maven，离线运行。下表各行有重叠，不能相加。所有通过的 Maven 行均为零失败、零错误、零跳过。
 
 | 检查 | 结果 |
 | --- | --- |
-| 13 类专项，涵盖路由、计划、原键恢复、页面交付、模块边界与冻结契约 | 114 通过 |
+| 13 类专项，涵盖路由、计划、原键恢复、页面交付、模块边界与冻结契约 | 139 通过 |
 | `mvn -o -B -ntp -pl generation -am test` | 315 通过 |
-| `mvn -o -B -ntp -pl app -am test` | 1,082 通过 |
-| `mvn -o -B -ntp clean verify` | 1,082 通过，含 app 403、generation 255、asset-editor 287、Core 77 |
+| `mvn -o -B -ntp -pl app -am test` | 1,107 通过 |
+| `mvn -o -B -ntp clean verify` | 1,107 通过，含 app 428、generation 255、asset-editor 287、Core 77 |
 | `FrozenContractTest`、`ModuleBoundaryTest`、`git diff --check` | 通过 |
 | 正式包 `--smoke` | 启动、概览、资产库、路由、SQLite 和释放通过 |
 
-B37 回归含 `GenerationPlanIntegrationTest` 27 项、`PreparedPlanRecoveryTest` 8 项、`PlanPageRecoveryTest` 29 项、`PageCommandDeliveryTest` 2 项。专项初跑发现两项续存测试失败，核对字节码发现增量构建未包含新续存调用。清理后重新编译并重跑通过，原断言保留。
+B37 及相关回归含 `GenerationPlanIntegrationTest` 50 项、`IncrementalBasisTest` 4 项、`PreparedPlanRecoveryTest` 10 项、`PlanPageRecoveryTest` 29 项、`PageCommandDeliveryTest` 2 项。上轮专项初跑发现两项续存测试失败，核对字节码发现增量构建未包含新续存调用。清理后重新编译并重跑通过，原断言保留。
 
 ```sh
 mvn -o -B -ntp -pl app -am clean test -Dsurefire.failIfNoSpecifiedTests=false \
@@ -69,6 +94,16 @@ mvn -o -B -ntp -pl app -am clean test -Dsurefire.failIfNoSpecifiedTests=false \
 ## 实窗和联合验证
 
 在 macOS 桌面运行正式 JAR 和 JavaFX，自动化点击真实控件。主流程从欢迎窗口创建示例，使用应用编辑、提交、复核、发布。跨重启和第二窗口通过桌面控制器开关项目，读接口校验身份和结果。专项探针另用临时项目准备前置、注入丢回调等异常。故障测试与主流程的证据分列如下。
+
+### 本轮复审的四次实窗
+
+- `PlanReadyWorkbenchProbe` 默认、`--task`、`--candidate` 三次分别从计划、任务和候选确认恢复。仅在准备临时项目前置时截断甲的第一次 READY 提交。丁独立生成并采用后重开，确认[计划 1/3](integration-02/revision/01-interrupted.png)、[原候选存在](integration-02/revision/02-retained.png)。只读切换和取消没有写入。核对到[等待采用](integration-02/revision/03-restored.png)后乙仍等待，正式采用才允许换图，最终[完成 3/3](integration-02/revision/04-complete.png)。
+- 核查 SQLite 和正式查询结果。每次共两任务、两尝试、两次本地调用、两候选，甲只调用一次。甲有旧、新两条就绪绑定，原操作 FAILED，新操作 OK，步骤只有一次 READY 迁移。共两次采用、一次换图。乙 V2 引用甲和丁的新成果，乙 V1 仍引用原画格。另一个服务测试只换上格并保留下格，核对版本总数、新旧依赖与原始生成来源。
+- `Integration02Desktop --rejected` 从欢迎页建联合计划，拒绝唯一候选后重开。[原计划详情](integration-02/revision/rejected-plan.png)、[概览及列表](integration-02/revision/rejected-overview.png)、原任务、原拒绝记录均可回查。从[定位的影响](integration-02/revision/rejected-replan.png)仅选甲另建计划并完成。两次明确生成、一次正式采用、零换图。原计划无成果，乙没有解锁，影响未因拒绝自动消失。
+
+### 原验收矩阵
+
+下表沿用上轮场景编号，与本轮两条复审问题编号分开。原 11 次实窗也重新执行。
 
 | 编号 | 验证路径与观察 | 证据 |
 | --- | --- | --- |
@@ -111,6 +146,10 @@ run_panelweft_window() {
   java -Dpanelweft.reduceMotion=true --module-path app/target/lib --add-modules javafx.controls,org.slf4j \
     -cp "$CP" "org.panelweft.app.$class_name" "$OUT/$folder" "$@"
 }
+run_panelweft_window PlanReadyWorkbenchProbe ready
+run_panelweft_window PlanReadyWorkbenchProbe ready-task --task
+run_panelweft_window PlanReadyWorkbenchProbe ready-candidate --candidate
+run_panelweft_window Integration02Desktop rejected --rejected
 run_panelweft_window Integration02Desktop joint
 run_panelweft_window Integration02Desktop single --single
 run_panelweft_window Integration02EditorDesktop editors
@@ -126,7 +165,7 @@ run_panelweft_window PlanProbe paths --review
 
 ## 剩余边界
 
-- 验证范围内未发现阻塞离线主流程的 P0 或 P1。**P2 操作限制**包括拒绝唯一候选后原步骤仍未完成，需显式另建计划。草稿头不保存计划身份，无法仅凭基线推断其步骤。概览可独立恢复，继续计划应从原步骤进入，手修画格需重新选图。
+- 验证范围内未发现阻塞离线主流程的 P0 或 P1。拒绝唯一候选后按业务规则保留未完成的原步骤，需显式另建计划。草稿头不保存计划身份，无法仅凭基线推断其步骤。概览可独立恢复，继续计划应从原步骤进入，手修画格需重新选图。
 - **需人工核对**　缺少原键、V5 归属或可验证回执的历史记录继续留在待核对列表。结果不确定时不推断失败、不自动重发。此次未出现重复模型调用、版本、反馈或原图登记，无法据此承诺外部服务的恰好一次执行。
 - **NOT RUN**　真实推理、真实凭据、真实远端下载、物理断电及 Windows、Linux 原生交互桌面。进程中断、临时 SQLite、模拟传输和 CI 构建各自只覆盖对应边界。
 - **Integration-03**　可进入真实服务适配与受控验证。先完善设置持久化、凭据隔离与清除、模型能力及额度提示、用户确认费用，再验证超时、取消、已发送但结果不明、原地址下载恢复和日志脱敏。需单独获准后才能实际付费调用。跨平台发行包与项目移交仍需独立验收。
