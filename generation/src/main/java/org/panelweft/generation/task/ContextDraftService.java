@@ -261,10 +261,11 @@ public final class ContextDraftService {
             if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
             }
-            if (link.position().isBlank() || link.position().equals(sourcePosition)
-                    || !positions.add(link.position())
-                    || link.sourceNovel() != null || link.chapterIndex() != null) {
-                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成输入位置或来源非法");
+            if (link.position().isBlank() || link.sourceNovel() != null || link.chapterIndex() != null) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "文字输入需要明确位置，不支持章节出处");
+            }
+            if (link.position().equals(sourcePosition) || !positions.add(link.position())) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成记录要求分镜、角色和场景的位置互不重复，请核对重名位置");
             }
             ordered.add(link);
         }

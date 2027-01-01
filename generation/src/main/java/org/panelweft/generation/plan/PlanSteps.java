@@ -134,6 +134,19 @@ final class PlanSteps {
         });
     }
 
+    /** If Core already advanced while the UI was away, finish delivery without another transition.
+     * Older projects and steps started outside this workspace may have no B binding. */
+    CompletionStage<Result<PlanContext>> verifyPage(PlanContext current) {
+        var fact = current.step().state() == RUNNING ? Fact.STARTED : Fact.READY_TO_ACCEPT;
+        var probe = request(current, current.plan().revision(), fact, null);
+        return tx.read(session, () -> probe.latest(session)).thenCompose(original -> {
+            if (original == null) return completedFuture(ok(current));
+            if (!original.equals(request(current, original.body().expectedRevision(), fact, null))) return unresolved();
+            return lookup(original.id(), original.body().step()).thenCompose(result ->
+                    result.status() == Status.OK ? completedFuture(ok(current)) : failure(result));
+        });
+    }
+
     CompletionStage<Result<PlanContext>> restorePageFailure(PlanContext current, long revision, OpKey swap) {
         return report(current, request(current, revision, Fact.FAILED, swap), null);
     }

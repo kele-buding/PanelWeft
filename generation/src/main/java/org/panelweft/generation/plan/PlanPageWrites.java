@@ -53,7 +53,9 @@ public final class PlanPageWrites {
                 || !current.changes().equals(swap.selected())) return reject("换图原稿、计划或格位已变化，请重新核对");
         var key = new OpKey(session.project(), Action.REPLACE_SLOTS, write.id());
         var origin = new Origin(key, write.submitted(), swap.page(), entry.plan(), entry.step(), current.plan().revision());
-        return clearToStart(entry).thenCompose(clear -> clear.status() != Status.OK ? completedFuture(clear)
+        return steps.verifyPage(current).thenCompose(verified -> verified.status() == Status.OK
+                ? clearToStart(entry) : PlanSteps.<Unit>failure(verified))
+                .thenCompose(clear -> clear.status() != Status.OK ? completedFuture(clear)
                 : tx.write(session, () -> PlanReplacements.insert(origin), inserted -> inserted)
                         .thenCompose(inserted -> inserted ? completedFuture(ok(Unit.DONE))
                                 : reject("未能记录换图依据，请重新核对")))

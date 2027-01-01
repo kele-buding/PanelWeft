@@ -354,6 +354,35 @@ class GenerationPlanIntegrationTest {
         states(RUNNING, WAITING);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void pageFeedbackCrashesOnEitherSideOfCoreAcceptanceKeepOriginalKeys(boolean accepted) {
+        adopt(generate());
+        int initial = count("operation WHERE action='FEEDBACK'");
+        if (accepted) intercept(Fact.STARTED, false);
+        else observe(Fact.STARTED, runtime.commands(), runtime);
+        assertEquals(Status.UNKNOWN, await(plans.startPage(page())).status());
+        reopen();
+        observe(null, runtime.commands(), runtime);
+        var running = ok(plans.startPage(page()));
+        assertEquals(RUNNING, running.step().state());
+        assertEquals(initial + 1, count("operation WHERE action='FEEDBACK' AND delivered=1"));
+        if (!accepted) sameRequest(requests.getFirst(), requests.getLast());
+
+        if (accepted) intercept(Fact.READY_TO_ACCEPT, false);
+        else observe(Fact.READY_TO_ACCEPT, runtime.commands(), runtime);
+        assertEquals(Status.UNKNOWN, await(plans.pageReady(running)).status());
+        reopen();
+        observe(null, runtime.commands(), runtime);
+        var recovered = ok(plans.pageReady(ok(plans.startPage(page()))));
+        assertEquals(AWAITING_ACCEPTANCE, recovered.step().state());
+        assertEquals(initial + 2, count("operation WHERE action='FEEDBACK' AND delivered=1"));
+        if (!accepted) sameRequest(requests.get(2), requests.getLast());
+        assertEquals(accepted ? 0 : 4, requests.size());
+        assertEquals(1, count("gen_call"));
+        assertEquals(0, count("operation WHERE action='REPLACE_SLOTS'"));
+    }
+
     @Test void sameKeyWithDifferentStepNeverAcknowledgesOrDispatches() {
         var task = cutBeforeCore(Fact.STARTED);
         var write = requests.getFirst().write();

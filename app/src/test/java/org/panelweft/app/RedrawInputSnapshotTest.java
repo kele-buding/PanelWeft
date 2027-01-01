@@ -109,6 +109,7 @@ class RedrawInputSnapshotTest {
 
     @Test void rejectsDuplicatePositionsWrongShotAndUnsupportedSourceWithoutDispatch() {
         var collision = new Link(source.input(), Use.SOURCE, selected.getFirst().position(), null, null, null);
+        assertTrue(await(module.local.preview(entry, draft(collision, selected))).problem().message().contains("位置互不重复"));
         var wrongShot = new Link(frame, Use.SOURCE, source.position(), null, null, null);
         var chapter = new Link(source.input(), Use.SOURCE, source.position(), null, frame, 0);
         var repeated = selected.getFirst();

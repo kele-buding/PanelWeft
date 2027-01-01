@@ -83,7 +83,10 @@ public final class PlanPageWorkbenchProbe {
         done.orTimeout(12, TimeUnit.SECONDS).get();
     }
 
-    private Button action() { return (Button) node(stage, "#plan-page-action"); }
+    private boolean enabled(String label) {
+        return stage.getScene().lookup("#plan-page-action") instanceof Button button
+                && !button.isDisabled() && button.getText().equals(label);
+    }
     private String message() { return ((Label) node(stage, "#plan-page-status")).getText(); }
 
     private void answer(ButtonType type) throws Exception {
@@ -96,10 +99,10 @@ public final class PlanPageWorkbenchProbe {
 
     private void exercise(Location page, UpdateStory story, Path out, Path project) throws Exception {
         ok(fx(() -> host.open(page)));
-        await(() -> !action().isDisabled() && action().getText().equals("开始换图"));
+        await(() -> enabled("开始换图"));
         check(story.read().ordered().getLast().state() == StepState.READY, "Opening started a page operation");
         click(stage, "#plan-page-action");
-        await(() -> !action().isDisabled() && action().getText().equals("保存新版本"));
+        await(() -> enabled("保存新版本"));
         check(story.read().ordered().getLast().state() == StepState.AWAITING_ACCEPTANCE, "Unexpected page state");
         for (var theme : Theme.values()) {
             change(() -> host.themes().set(theme));
@@ -125,7 +128,7 @@ public final class PlanPageWorkbenchProbe {
                     """);
             click(stage, "#plan-page-action");
             answer(ButtonType.YES);
-            await(() -> !action().isDisabled() && action().getText().equals("重试确认"));
+            await(() -> enabled("重试确认"));
             check(story.read().ordered().getLast().state() == StepState.BLOCKED,
                     "Page ACK attempted before reporting the failed write to Core");
             statement.execute("DROP TRIGGER stop_page");
@@ -136,14 +139,13 @@ public final class PlanPageWorkbenchProbe {
         change(() -> old.getOnCloseRequest().handle(new javafx.event.Event(Tab.TAB_CLOSE_REQUEST_EVENT)));
         await(() -> !host.tabs().getTabs().contains(old));
         ok(fx(() -> host.open(page)));
-        await(() -> stage.getScene().lookup("#plan-page-action") instanceof Button button
-                && !button.isDisabled() && button.getText().equals("核对原换图"));
+        await(() -> enabled("核对原换图"));
         click(stage, "#plan-page-action");
         await(() -> !node(stage, "#plan-page-refresh").isDisabled());
         click(stage, "#plan-page-refresh");
-        await(() -> !action().isDisabled() && action().getText().equals("核对后续存"));
+        await(() -> enabled("核对后续存"));
         click(stage, "#plan-page-action");
-        await(() -> !action().isDisabled() && action().getText().equals("保存新版本"));
+        await(() -> enabled("保存新版本"));
         click(stage, "#plan-page-action");
         answer(ButtonType.YES);
         await(() -> message().contains("已保存页面") && !((WorkspaceTab) host.tabs().getSelectionModel()

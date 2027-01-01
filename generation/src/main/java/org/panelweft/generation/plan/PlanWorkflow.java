@@ -289,7 +289,7 @@ public final class PlanWorkflow {
             return switch (context.step().state()) {
                 case READY -> steps.report(context, Fact.STARTED, null);
                 case BLOCKED -> steps.report(context, Fact.READY_TO_ACCEPT, null);
-                case RUNNING, AWAITING_ACCEPTANCE -> completedFuture(reply);
+                case RUNNING, AWAITING_ACCEPTANCE -> steps.verifyPage(context);
                 default -> reject(reason(context.step()));
             };
         });
@@ -299,7 +299,7 @@ public final class PlanWorkflow {
         if (context.step().spec().work() != Work.REPLACE) return reject("请选择换图步骤");
         return switch (context.step().state()) {
             case RUNNING -> steps.report(context, Fact.READY_TO_ACCEPT, null);
-            case AWAITING_ACCEPTANCE -> completedFuture(ok(context));
+            case AWAITING_ACCEPTANCE -> steps.verifyPage(context);
             default -> reject(reason(context.step()));
         };
     }
