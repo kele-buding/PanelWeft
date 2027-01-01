@@ -61,6 +61,7 @@ import org.panelweft.api.Slot;
 import org.panelweft.api.Status;
 import org.panelweft.api.Swap;
 import org.panelweft.api.Unit;
+import org.panelweft.generation.plan.PlanPageWrites;
 import org.panelweft.ui.Leave;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.TabAction;
@@ -100,6 +101,7 @@ public final class PageTab implements WorkspaceTab {
     private final Button order = new Button("页序…");
     private final Button export = new Button("导出 PNG…");
     private final Button reviewCommandButton = new Button("核对原提交");
+    private final PlanPageWrites planWrites;
     private PageCommandDelivery delivery;
     private boolean checkingCommand;
     private Draft otherDraft;
@@ -130,7 +132,8 @@ public final class PageTab implements WorkspaceTab {
 
     PageTab(Location target, PageEditService service, AssetQueryService queries,
             ResourceService resources, Workbench workbench, PageTools tools,
-            long pauseMillis, long continuousMillis) {
+            long pauseMillis, long continuousMillis, PlanPageWrites planWrites) {
+        this.planWrites = planWrites;
         this.tools = tools;
         pause = new PauseTransition(Duration.millis(pauseMillis));
         continuous = new PauseTransition(Duration.millis(continuousMillis));
@@ -264,7 +267,7 @@ public final class PageTab implements WorkspaceTab {
         }
         Ref base = swap ? (otherDraft == null ? editing.base() : otherDraft.head().base()) : null;
         var asset = swap ? base.asset() : null;
-        var receiver = new PageCommandDelivery(location.session(), tools);
+        var receiver = new PageCommandDelivery(location.session(), tools, planWrites, null);
         delivery = receiver;
         stopAutosave();
         status.setText("正在检查项目待核对操作…");
@@ -272,6 +275,10 @@ public final class PageTab implements WorkspaceTab {
         receiver.discover(asset).thenAcceptAsync(found -> {
             if (!owns(receiver)) return;
             if (found.status() != Status.OK) {
+                if (swap && planWrites != null && found.problem().code() == Code.STATE_CONFLICT) {
+                    reviewPlanHistory(receiver, base, found.problem().message());
+                    return;
+                }
                 status.setText(found.problem().message());
             } else if (found.value().isPresent()) {
                 status.setText(receiver.restore(found.value().get())
@@ -305,6 +312,37 @@ public final class PageTab implements WorkspaceTab {
             }
             if (!receiver.pending()) releaseCommand();
             else updateControls();
+        }, Platform::runLater);
+    }
+
+    /** Core closes plan handoff on DONE. Never bind this history to the ordinary editor's draft. */
+    private void reviewPlanHistory(PageCommandDelivery receiver, Ref base, String fallback) {
+        checkingCommand = true;
+        planWrites.reviewHistory(base.asset()).whenCompleteAsync((result, error) -> {
+            if (!owns(receiver)) return;
+            if (error != null || result == null || result.status() != Status.OK) {
+                status.setText(fallback);
+                releaseCommand();
+                return;
+            }
+            var history = result.value();
+            inDialog = true;
+            workbench.confirm("确认失败结果", PlanPageTab.failureDescription(history)).whenCompleteAsync((answer, ex) -> {
+                inDialog = false;
+                if (!owns(receiver)) return;
+                if (ex != null || answer == null || answer.status() != Status.OK || !answer.value()) {
+                    status.setText("原换图仍待确认，可再次点击逐格换图核对。");
+                    releaseCommand();
+                    return;
+                }
+                planWrites.confirmHistory(history).whenCompleteAsync((ack, failure) -> {
+                    if (!owns(receiver)) return;
+                    status.setText(failure == null && ack != null && ack.status() == Status.OK
+                            ? "原换图失败结果已确认，未修改当前计划。可继续逐格换图。"
+                            : "交付确认失败，请再次点击逐格换图重试确认。");
+                    releaseCommand();
+                }, Platform::runLater);
+            }, Platform::runLater);
         }, Platform::runLater);
     }
 

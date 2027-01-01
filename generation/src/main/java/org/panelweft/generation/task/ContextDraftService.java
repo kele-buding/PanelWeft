@@ -63,16 +63,25 @@ public final class ContextDraftService {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.INVALID_ARGUMENT,
                     "生成入口必须提供已保存分镜的精确版本"));
         }
-        if (entry.plan() != null || entry.step() != null) {
+        var plan = draft.plan();
+        if (plan == null ? entry.plan() != null : !entry.equals(plan.entry()) || !plan.canGenerate()
+                || !plan.shot().equals(entry.exact()) || !plan.originalFrame().equals(draft.originalFrame())
+                || !plan.selectedLinks().equals(draft.selectedLinks())) {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.INVALID_ARGUMENT,
-                    "计划内生成将在后续任务接入，当前拒绝带计划上下文的入口"));
+                    "计划生成必须核实当前步骤并使用计划指定的原稿与输入"));
         }
-        Result<List<Link>> ordered = orderLinks(draft.selectedLinks());
+        var source = draft.source() == null
+                ? new Link(entry.exact(), Use.SOURCE, "shot", null, null, null) : draft.source();
+        if (source.use() != Use.SOURCE || !source.input().equals(entry.exact()) || source.position().isBlank()
+                || source.sourceNovel() != null || plan != null && !source.equals(plan.source())) {
+            return completed(TaskResults.failed(Code.INVALID_ARGUMENT, "生成来源与分镜或计划不匹配"));
+        }
+        Result<List<Link>> ordered = orderLinks(draft.selectedLinks(), source.position());
         if (ordered.status() != Status.OK) {
             return CompletableFuture.completedFuture(TaskResults.copyFailure(ordered));
         }
-        PreviewRegistry.PreviewRequest request = previews.begin(entry.session(), entry.exact());
-        return resolve(entry.session(), draft.endpointId(), entry.exact(), ordered.value(),
+        PreviewRegistry.PreviewRequest request = previews.begin(entry.session(), entry.exact(), entry.step());
+        return resolve(entry.session(), draft.endpointId(), source, ordered.value(),
                 draft.originalFrame(), draft.userPrompt(), draft.parameters())
                 .thenApply(result -> {
                     if (result.status() != Status.OK) {
@@ -87,7 +96,7 @@ public final class ContextDraftService {
                             draft.parameters(), resolved.setting().revision(),
                             resolved.setting().revision(),
                             costNotice(resolved.capability().capabilities()),
-                            resolved.capability());
+                            resolved.capability(), plan, source);
                     if (!previews.register(request, preview)) {
                         return TaskResults.failed(Code.STALE_QUERY,
                                 "预览请求已被更新的操作取代");
@@ -99,7 +108,7 @@ public final class ContextDraftService {
     /** Re-resolve all immutable inputs and compare them with the issued preview. */
     CompletionStage<Result<ResolvedContext>> revalidate(GenerationPreview preview) {
         Objects.requireNonNull(preview, "preview");
-        return resolve(preview.session(), preview.endpoint().id(), preview.shot(),
+        return resolve(preview.session(), preview.endpoint().id(), preview.source(),
                 preview.selectedLinks(), preview.originalFrame(), preview.userPrompt(),
                 preview.parameters()).thenApply(result -> {
                     if (result.status() != Status.OK) {
@@ -122,7 +131,7 @@ public final class ContextDraftService {
     }
 
     private CompletionStage<Result<ResolvedContext>> resolve(
-            Session session, UUID endpointId, Ref shotRef, List<Link> links, Ref originalFrame,
+            Session session, UUID endpointId, Link source, List<Link> links, Ref originalFrame,
             String userPrompt, Parameters parameters) {
         Query query = new Query(session, UUID.randomUUID());
         return platform.settings().thenCompose(settingsResult -> {
@@ -149,7 +158,7 @@ public final class ContextDraftService {
                     return completed(TaskResults.<ResolvedContext>failed(Code.INVALID_ARGUMENT,
                             parameterError));
                 }
-                return loadShot(query, shotRef).thenCompose(shot -> {
+                return loadShot(query, source.input()).thenCompose(shot -> {
                     if (shot.status() != Status.OK) {
                         return completed(TaskResults.<ResolvedContext>copyFailure(shot));
                     }
@@ -161,7 +170,7 @@ public final class ContextDraftService {
                             if (original.status() != Status.OK) {
                                 return completed(TaskResults.<ResolvedContext>copyFailure(original));
                             }
-                            Result<PromptDraft> prompt = prompts.compose(shot.value(), links,
+                            Result<PromptDraft> prompt = prompts.compose(shot.value(), source, links,
                                     selected.value(), userPrompt);
                             if (prompt.status() != Status.OK) {
                                 return completed(TaskResults.<ResolvedContext>copyFailure(prompt));
@@ -180,7 +189,7 @@ public final class ContextDraftService {
             if (result.status() != Status.OK) {
                 return TaskResults.copyFailure(result);
             }
-            return generationDetail(result.value(), Kind.SHOT, "分镜");
+            return generationDetail(result.value(), shot, Kind.SHOT, "分镜");
         });
     }
 
@@ -195,7 +204,7 @@ public final class ContextDraftService {
             if (result.status() != Status.OK) {
                 return completed(TaskResults.<List<Detail>>copyFailure(result));
             }
-            Result<Detail> checked = generationDetail(result.value(), expected, "所选设定");
+            Result<Detail> checked = generationDetail(result.value(), link.input(), expected, "所选设定");
             if (checked.status() != Status.OK) {
                 return completed(TaskResults.<List<Detail>>copyFailure(checked));
             }
@@ -214,7 +223,7 @@ public final class ContextDraftService {
                 return TaskResults.copyFailure(result);
             }
             Detail detail = result.value();
-            if (detail.kind() != Kind.FRAME) {
+            if (detail.kind() != Kind.FRAME || !originalFrame.equals(detail.info().ref())) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "原画格版本类型不匹配");
             }
             if (detail.info().content() != Access.AVAILABLE
@@ -225,7 +234,10 @@ public final class ContextDraftService {
         });
     }
 
-    private static Result<Detail> generationDetail(Detail detail, Kind expected, String label) {
+    private static Result<Detail> generationDetail(Detail detail, Ref ref, Kind expected, String label) {
+        if (!ref.equals(detail.info().ref())) {
+            return TaskResults.failed(Code.STALE_QUERY, label + "版本不匹配");
+        }
         if (detail.kind() != expected) {
             return TaskResults.failed(Code.INVALID_ARGUMENT, label + "类型不匹配");
         }
@@ -239,7 +251,7 @@ public final class ContextDraftService {
         return TaskResults.ok(detail);
     }
 
-    private static Result<List<Link>> orderLinks(List<Link> selectedLinks) {
+    private static Result<List<Link>> orderLinks(List<Link> selectedLinks, String sourcePosition) {
         List<Link> ordered = new ArrayList<>();
         Set<String> positions = new HashSet<>();
         for (Link link : selectedLinks) {
@@ -249,10 +261,11 @@ public final class ContextDraftService {
             if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
             }
-            if (link.position().isBlank() || link.position().equals("shot")
-                    || !positions.add(link.position())
-                    || link.sourceNovel() != null || link.chapterIndex() != null) {
-                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成输入位置或来源非法");
+            if (link.position().isBlank() || link.sourceNovel() != null || link.chapterIndex() != null) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "文字输入需要明确位置，不支持章节出处");
+            }
+            if (link.position().equals(sourcePosition) || !positions.add(link.position())) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成记录要求分镜、角色和场景的位置互不重复，请核对重名位置");
             }
             ordered.add(link);
         }

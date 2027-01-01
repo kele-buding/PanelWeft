@@ -1,0 +1,187 @@
+package org.panelweft.generation.workspace;
+
+import java.util.*;
+import java.util.concurrent.*;
+import javafx.scene.layout.*;
+import org.panelweft.api.*;
+import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.store.*;
+import org.panelweft.ui.*;
+
+final class TasksTab extends StudioTab {
+    private TaskBrowser list;
+    private SourcePicker picker;
+    private int stamp;
+    private String notice;
+    private Runnable unsubscribe = () -> {};
+
+    TasksTab(GenerationWorkspace studio, Location target) {
+        super(studio, target);
+        if (at.task() == null) {
+            list = new TaskBrowser(studio);
+            list.setPrefHeight(440);
+            picker = new SourcePicker(studio, Kind.SHOT, "选择分镜并生成",
+                    info -> studio.host.open(studio.at(View.GENERATE, info.ref())));
+            body.getChildren().addAll(Ui.label("生成记录", "headline"), Ui.section("从分镜开始", picker), list);
+            actions.getItems().addAll(Ui.button("刷新", Icon.REFRESH, list::refresh),
+                    Ui.button("生成设置", Icon.SETTINGS, () -> studio.settings(root.getScene().getWindow())));
+        } else {
+            unsubscribe = studio.listen(() -> { if (!busy) load(); });
+            load();
+        }
+    }
+
+    private void load() {
+        int token = ++stamp;
+        studio.transactions.read(at.session(), () -> TaskHistory.read(studio.repository, at.session(), at.task()))
+                .whenCompleteAsync((snapshot, error) -> {
+                    if (closed || stamp != token || busy) return;
+                    if (error != null || snapshot == null) {
+                        message.setText("无法读取任务，已保留上次结果，请刷新");
+                        actions.getItems().setAll(Ui.button("刷新", Icon.REFRESH, this::load));
+                        return;
+                    }
+                    var task = snapshot.task();
+                    if (at.plan() != null && (!at.plan().equals(task.planId()) || !java.util.Objects.equals(at.step(), task.planStepId()))) {
+                        message.setText("任务与当前计划步骤不符");
+                        return;
+                    }
+                    display(snapshot);
+                }, studio::runLater);
+    }
+
+    private void display(TaskHistory history) {
+        int token = stamp;
+        var task = history.task();
+        var sources = new VBox(6);
+        actions.getItems().setAll(Ui.button("刷新", Icon.REFRESH, this::load),
+                go("来源分镜", Icon.SHOT, studio.at(View.HISTORY, task.shot())));
+        body.getChildren().setAll(wrap(service(task.endpoint()) + " · " + output(task.parameters())),
+                wrap("创建 " + date(task.createdAt()) + "　更新 " + date(task.updatedAt())));
+        if (task.planId() != null) {
+            var plan = new Location(View.PLAN, at.session(), null, null, null, null, null, null,
+                    null, null, task.planId(), task.planStepId());
+            actions.getItems().add(go("关联计划", Icon.PLAN, plan));
+            if (task.state() == TaskState.FAILED || task.state() == TaskState.CANCELLED
+                    || task.state() == TaskState.UNCERTAIN) {
+                body.getChildren().add(wrap("若步骤仍在执行，请打开关联计划，选择“核对原任务”同步步骤状态。"));
+            }
+            var state = wrap("读取计划步骤…");
+            body.getChildren().add(state);
+            studio.plans.read(new Location(View.GENERATE, at.session(), task.shot().asset(), task.shot(), null,
+                    null, null, null, null, null, task.planId(), task.planStepId()))
+                    .whenCompleteAsync((reply, error) -> {
+                        if (closed || token != stamp) return;
+                        if (error != null || reply == null) state.setText("无法核实步骤，请刷新或打开关联计划");
+                        else state.setText(reply.status() == Status.OK ?
+                                "计划步骤 · " + reply.value().step().state() + "　" +
+                                Objects.requireNonNullElse(reply.value().step().message(), "") : reply.problem().message());
+                    }, studio::runLater);
+        }
+        for (var row : history.attempts()) {
+            var attempt = row.attempt();
+            var image = row.candidate();
+            body.getChildren().add(wrap("尝试 " + attempt.attemptNo() + " · " + TaskHistory.outcome(attempt)));
+            if (row.sends().isEmpty()) body.getChildren().add(wrap("暂无发送记录，费用未提供"));
+            for (var send : row.sends()) body.getChildren().add(wrap(TaskHistory.usage(send.call())));
+            if (image != null && image.resourceId() != null) {
+                body.getChildren().add(new Picture(this, CandidateTab.state(image)).load(image.resourceId()));
+                var view = go("查看候选", Icon.REVIEW, studio.task(task.taskId(), image.candidateId()));
+                view.setId("task-review");
+                actions.getItems().addFirst(view);
+                if (image.adoptedAssetId() != null) actions.getItems().add(go("正式成果", Icon.IMAGE,
+                        studio.at(View.FRAME, new Ref(image.adoptedAssetId(), image.adoptedVersionId()))));
+            }
+            if (attempt.attemptNo() == task.currentAttemptNo()) recovery(task, row);
+        }
+        for (var input : history.inputs()) source(sources, input.input(), switch (input.useKind()) {
+            case SOURCE -> "分镜";
+            case CHARACTER -> "角色";
+            case SCENE -> "场景";
+            default -> "输入";
+        });
+        if (task.originalFrame() != null) source(sources, task.originalFrame(), "重绘原稿");
+        var trace = read(history.trace(), 6);
+        trace.setId("task-trace");
+        body.getChildren().addAll(Ui.section("实际输入与原稿", sources),
+                Ui.section("实际提示词", read(task.prompt(), 5)), more("任务编号、尝试与调用明细", trace));
+        message.setText(TaskBrowser.state(task.state()) + " · " + Objects.requireNonNullElse(task.message(), "")
+                + (notice == null ? "" : "\n" + notice));
+        notice = null;
+    }
+
+    private void source(VBox sources, Ref ref, String role) {
+        var item = go("读取中…", Icon.HISTORY, studio.at(View.HISTORY, ref));
+        item.setWrapText(true);
+        sources.getChildren().add(item);
+        int token = stamp;
+        studio.assets.detail(studio.query(), ref).whenCompleteAsync((reply, error) -> {
+            if (closed || token != stamp) return;
+            item.setText(role + " · " + (error != null || reply == null || reply.value() == null ?
+                    "引用失效" : caption(reply.value())));
+        }, studio::runLater);
+    }
+
+    private void recovery(TaskRecord task, TaskHistory.Attempt row) {
+        var local = studio.local;
+        var taskId = task.taskId();
+        int number = task.currentAttemptNo();
+        if (task.planId() != null && task.state() == TaskState.QUEUED && row.sends().isEmpty()) {
+            if (row.attempt().phase() == AttemptRecord.Phase.PREPARED) {
+                body.getChildren().add(wrap("可先核对原任务。确认未发出后将释放执行位，核对本身不会发送请求。"));
+                actions.getItems().add(Ui.button("核对原任务", Icon.REVIEW, () ->
+                        run(local.reconcile(at.session(), taskId, number))));
+            } else if ("STARTED".equals(row.attempt().feedbackState())) {
+                body.getChildren().add(wrap("原请求未发送，执行位已释放。步骤仍有效时可继续，失效时请回到关联计划重新规划。"));
+            }
+            actions.getItems().add(Ui.button("继续原任务", Icon.PLAY, () ->
+                    confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
+                            + "\n将按本页原提示词和版本启动步骤。"
+                            + (task.endpoint().mode() == Mode.REAL ? "将联网并可能计费。" : "仅本地模拟。"),
+                            () -> run(studio.plans.resume(local, taskId)))));
+        } else if (task.state() != TaskState.SUCCEEDED) {
+            actions.getItems().add(Ui.button("核对原任务", Icon.REVIEW, () ->
+                    run(local.reconcile(at.session(), taskId, number))));
+        }
+        if (task.planId() != null && !row.sends().isEmpty()
+                && (task.state() == TaskState.FAILED || task.state() == TaskState.CANCELLED)
+                && row.attempt().phase() == AttemptRecord.Phase.CLOSED
+                && Set.of(AttemptRecord.RemoteOutcome.NOT_SENT, AttemptRecord.RemoteOutcome.FAILED,
+                        AttemptRecord.RemoteOutcome.CANCELLED).contains(row.attempt().remoteOutcome())) {
+            actions.getItems().add(Ui.button("核对失败反馈", Icon.PLAN, () -> run(studio.plans.reconcileFailed(taskId))));
+        }
+        if (row.remote() && row.candidate().state() == CandidateRecord.State.EXPECTED
+                && task.state() == TaskState.RUNNING) {
+            actions.getItems().add(Ui.button("恢复下载", Icon.IMAGE, () ->
+                    confirm("恢复原图", "将联网重新下载已返回的原图，不重新推理。", () ->
+                            run(local.download(taskId, number).thenCompose(reply -> reply.status() == Status.OK
+                                    ? local.retain(reply.value().candidateId())
+                                    : CompletableFuture.completedFuture(new Result<CandidateView>(
+                                            reply.status(), null, reply.problem())))))));
+        }
+        if (task.planId() != null && row.candidate() != null
+                && row.candidate().state() == CandidateRecord.State.AVAILABLE) {
+            actions.getItems().add(Ui.button("核对步骤就绪", Icon.PLAN, () -> run(studio.plans.ready(taskId))));
+        }
+    }
+
+    private <T> void run(CompletionStage<Result<T>> call) {
+        busy(true);
+        message.setText("正在核对原任务…");
+        call.whenCompleteAsync((result, error) -> {
+            if (closed) return;
+            busy(false);
+            notice = error != null || result == null ? "操作结果未确认，请核对原任务"
+                    : result.status() == Status.OK ? null : result.problem().message();
+            // Even non-OK reconciliation can commit a recovered URL or release a send intent.
+            studio.refresh();
+        }, studio::runLater);
+    }
+
+    @Override public void close() {
+        super.close();
+        unsubscribe.run();
+        if (list != null) list.close();
+        if (picker != null) picker.close();
+    }
+}

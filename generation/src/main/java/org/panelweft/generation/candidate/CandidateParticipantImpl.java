@@ -164,6 +164,18 @@ public final class CandidateParticipantImpl
             if (candidate.state() != CandidateRecord.State.AVAILABLE) {
                 return CandidateResults.failed(Code.STATE_CONFLICT, "候选当前状态不可采用");
             }
+            TaskRecord task = repository.findTask(write.session(), candidate.taskId());
+            AttemptRecord attempt = repository.findAttempt(write.session(), candidate.taskId(), candidate.attemptNo());
+            if (task == null || task.state() != TaskState.SUCCEEDED
+                    || task.currentAttemptNo() != candidate.attemptNo()
+                    || attempt == null || attempt.phase() != AttemptRecord.Phase.CLOSED
+                    || attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED
+                    || attempt.deliveryState() != AttemptRecord.DeliveryState.READY
+                    || !Objects.equals(task.planId(), attempt.planId())
+                    || !Objects.equals(task.planStepId(), attempt.planStepId())
+                    || !Objects.equals(task.planStepId(), write.step())) {
+                return CandidateResults.failed(Code.STATE_CONFLICT, "候选任务、尝试或计划步骤已变化");
+            }
             if (candidate.revision() != selected.revision()) {
                 return CandidateResults.failed(Code.STATE_CONFLICT, "候选修订已变化，请重新预览");
             }

@@ -18,7 +18,7 @@ import org.panelweft.api.Window;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
 /** Preserve the request and revision for a whole scan. A stale scan is discarded, never appended. */
-final class PageBatches {
+public final class PageBatches {
     private PageBatches() {}
 
     static <T> CompletionStage<Result<T>> scan(Query query,
@@ -66,7 +66,7 @@ final class PageBatches {
         }
     }
 
-    static <T> CompletionStage<Result<List<T>>> collect(Session session,
+    public static <T> CompletionStage<Result<List<T>>> collect(Session session,
             Function<Window, CompletionStage<Result<Batch<T>>>> load, String message) {
         return PageBatches.scan(new Query(session, UUID.randomUUID()),
                 first -> collect(first, load, message, new ArrayList<>()));

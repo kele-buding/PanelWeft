@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -16,6 +17,7 @@ import org.panelweft.api.Media;
 import org.panelweft.api.Mode;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.SendIntentRecord;
+import org.panelweft.generation.store.CallRecord;
 
 /** Deterministic local single-image simulator. It never touches network or credentials. */
 public final class MockImageProvider implements ImageProviderAdapter {
@@ -65,6 +67,18 @@ public final class MockImageProvider implements ImageProviderAdapter {
                 ? CompletableFuture.completedFuture(result)
                 : CompletableFuture.supplyAsync(() -> result,
                 CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS));
+    }
+
+    /** The simulator has one immutable fixture, referenced by its successful request receipt. */
+    public Optional<RawImage> lookup(CallRecord call) {
+        if (call == null || call.mode() != Mode.MOCK || !"MOCK".equals(call.usageSource())
+                || call.remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED
+                || !Integer.valueOf(1).equals(call.reportedImageCount())
+                || call.providerRequestId() == null
+                || !call.providerRequestId().matches("mock-" + call.intentId() + "-[1-9][0-9]*")) {
+            return Optional.empty();
+        }
+        return Optional.of(new RawImage(Media.PNG, png));
     }
 
     private static byte[] tinyPng() {

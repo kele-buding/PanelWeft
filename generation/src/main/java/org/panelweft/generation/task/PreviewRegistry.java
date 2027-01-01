@@ -4,6 +4,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import org.panelweft.api.Ref;
@@ -19,19 +20,23 @@ public final class PreviewRegistry {
     private long globalGeneration;
 
     public synchronized PreviewRequest begin(Session session, Ref shot) {
-        Key key = new Key(session, shot);
+        return begin(session, shot, null);
+    }
+
+    public synchronized PreviewRequest begin(Session session, Ref shot, UUID step) {
+        Key key = new Key(session, shot, step);
         Slot slot = slots.computeIfAbsent(key, ignored -> new Slot());
         slot.generation++;
         slot.preview = null;
-        return new PreviewRequest(session, shot, slot.generation, globalGeneration);
+        return new PreviewRequest(session, shot, slot.generation, globalGeneration, step);
     }
 
     public synchronized boolean register(PreviewRequest request, GenerationPreview preview) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(preview, "preview");
-        Key key = new Key(preview.session(), preview.shot());
+        Key key = key(preview);
         Slot slot = slots.get(key);
-        if (!request.session().equals(preview.session())
+        if (!Objects.equals(request.step(), key.step()) || !request.session().equals(preview.session())
                 || !request.shot().equals(preview.shot()) || slot == null
                 || globalGeneration != request.globalGeneration()
                 || slot.generation != request.generation()) {
@@ -43,20 +48,20 @@ public final class PreviewRegistry {
 
     public synchronized boolean isCurrent(GenerationPreview preview) {
         Objects.requireNonNull(preview, "preview");
-        Slot slot = slots.get(new Key(preview.session(), preview.shot()));
+        Slot slot = slots.get(key(preview));
         return slot != null && preview.equals(slot.preview);
     }
 
     public synchronized Optional<GenerationPreview> find(Session session, Ref shot) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(shot, "shot");
-        Slot slot = slots.get(new Key(session, shot));
+        Slot slot = slots.get(new Key(session, shot, null));
         return Optional.ofNullable(slot == null ? null : slot.preview);
     }
 
     public synchronized void invalidate(GenerationPreview preview) {
         Objects.requireNonNull(preview, "preview");
-        Slot slot = slots.get(new Key(preview.session(), preview.shot()));
+        Slot slot = slots.get(key(preview));
         if (slot != null && preview.equals(slot.preview)) {
             slot.generation++;
             slot.preview = null;
@@ -77,9 +82,14 @@ public final class PreviewRegistry {
     }
 
     public record PreviewRequest(Session session, Ref shot, long generation,
-                                 long globalGeneration) {}
+                                 long globalGeneration, UUID step) {}
 
-    private record Key(Session session, Ref shot) {}
+    private static Key key(GenerationPreview preview) {
+        return new Key(preview.session(), preview.shot(),
+                preview.plan() == null ? null : preview.plan().step().spec().id());
+    }
+
+    private record Key(Session session, Ref shot, UUID step) {}
 
     private static final class Slot {
         private long generation;

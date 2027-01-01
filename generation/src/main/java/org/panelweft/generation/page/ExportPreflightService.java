@@ -191,7 +191,7 @@ public final class ExportPreflightService {
                                     new ReadImage(ref.resource(), ReadUse.EXPORT, null, null, snapshot.lease())),
                             PageResults.failed(Code.RESOURCE_UNREADABLE, "原件读取失败"))
                             .thenApply(result -> result.status() == Status.OK
-                                    ? readHandle(result.value(), ref.where())
+                                    ? readHandle(result.value(), ref)
                                     : locatedFailure(result, ref.where()));
                 });
             }
@@ -199,10 +199,11 @@ public final class ExportPreflightService {
         return stage;
     }
 
-    private static Result<Unit> readHandle(ImageHandle handle, String where) {
+    private static Result<Unit> readHandle(ImageHandle handle, ResourceRef ref) {
+        String where = ref.where();
         try (handle) {
             ImageInfo info = handle.info();
-            if (info == null || info.access() != Access.AVAILABLE
+            if (info == null || !ref.resource().equals(info.id()) || info.access() != Access.AVAILABLE
                     || info.width() <= 0 || info.height() <= 0) {
                 return PageResults.failed(Code.RESOURCE_UNREADABLE, where + "原件不可用");
             }

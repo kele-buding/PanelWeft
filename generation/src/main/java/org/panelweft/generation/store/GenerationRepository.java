@@ -4,9 +4,11 @@ import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import org.panelweft.api.Access;
 import org.panelweft.api.AssetId;
@@ -36,6 +38,19 @@ import static org.panelweft.persistence.SqliteProjectStorage.sql;
  */
 public final class GenerationRepository {
 
+    /** Positions identify business links. One version may serve multiple roles in the frame. */
+    public static boolean validInputs(TaskRecord task, List<TaskInputRecord> inputs) {
+        if (inputs.isEmpty() || !inputs.getFirst().input().equals(task.shot())) return false;
+        var positions = new HashSet<String>();
+        for (int i = 0; i < inputs.size(); i++) {
+            var input = inputs.get(i);
+            if (!task.taskId().equals(input.taskId()) || input.ordinal() != i + 1
+                    || (i == 0) != (input.useKind() == Use.SOURCE)
+                    || input.position().isBlank() || !positions.add(input.position())) return false;
+        }
+        return true;
+    }
+
     /**
      * Insert the immutable confirmation aggregate. A duplicate project/operation key (or any
      * conflicting primary key) is rejected without touching existing rows.
@@ -62,18 +77,8 @@ public final class GenerationRepository {
                 || !attempt.confirmedAt().equals(task.confirmedAt())) {
             throw new IllegalArgumentException("invalid first attempt for confirmation");
         }
-        if (inputs.isEmpty()) {
-            throw new IllegalArgumentException("at least a source input is required");
-        }
-        for (int index = 0; index < inputs.size(); index++) {
-            TaskInputRecord input = inputs.get(index);
-            if (!input.taskId().equals(task.taskId()) || input.ordinal() != index + 1) {
-                throw new IllegalArgumentException("inputs must be ordered and belong to the task");
-            }
-        }
-        TaskInputRecord first = inputs.getFirst();
-        if (first.useKind() != Use.SOURCE || !first.position().equals("shot")) {
-            throw new IllegalArgumentException("the first input must be the shot source");
+        if (!validInputs(task, inputs)) {
+            throw new IllegalArgumentException("inputs must be ordered, with one source and distinct positions");
         }
 
         int insertedTask = sql().update("""
@@ -171,13 +176,69 @@ public final class GenerationRepository {
                 GenerationRepository::readTask, session.project().value().toString());
     }
 
-    /** The first release has one local execution slot; a CLOSED attempt releases it. */
+    /**
+     * Caller holds the same write transaction as insertConfirmation. Compare business inputs,
+     * not operation/task IDs or the (mutable) configuration revision. A previously successful
+     * paid inference awaiting local delivery must only be recovered, never submitted again.
+     * A definitively failed offline registration can be followed by a separate local simulation.
+     */
+    public TaskId conflictingTask(Session session, TaskRecord proposed, List<TaskInputRecord> inputs) {
+        var unresolved = sql().query("""
+                SELECT t.* FROM gen_task t
+                  LEFT JOIN gen_attempt a ON a.task_id=t.task_id AND a.attempt_no=t.current_attempt_no
+                 WHERE t.project_id=? AND (t.state IN ('UNCERTAIN','CANCELLING','RUNNING')
+                     OR (t.state='QUEUED' AND t.plan_id IS NOT NULL)
+                     OR (t.state='FAILED' AND t.endpoint_mode='REAL' AND a.remote_outcome='SUCCEEDED'))
+                """, GenerationRepository::readTask, session.project().value().toString());
+        for (var prior : unresolved) {
+            if (prior.planId() != null && prior.planId().equals(proposed.planId())
+                    && prior.planStepId().equals(proposed.planStepId())) return prior.taskId();
+            if (!prior.shot().equals(proposed.shot())
+                    || !Objects.equals(prior.originalFrame(), proposed.originalFrame())
+                    || !prior.prompt().equals(proposed.prompt())
+                    || prior.endpoint().mode() != proposed.endpoint().mode()
+                    || !prior.endpoint().model().equals(proposed.endpoint().model())
+                    || !sameOutput(prior.parameters(), proposed.parameters())) continue;
+            var existing = findInputs(session, prior.taskId());
+            if (existing.isEmpty() || !existing.getFirst().input().equals(prior.shot())) {
+                throw new IllegalStateException("Missing original generation inputs");
+            }
+            var versions = existing.stream().map(TaskInputRecord::input).collect(Collectors.toSet());
+            if (versions.equals(inputs.stream().map(TaskInputRecord::input)
+                    .collect(Collectors.toSet()))) return prior.taskId();
+        }
+        return null;
+    }
+
+    private static boolean sameOutput(Parameters old, Parameters next) {
+        // For the single-image wire format an omitted count is one and a blank aspect is omitted.
+        return Objects.equals(old.width(), next.width()) && Objects.equals(old.height(), next.height())
+                && Objects.equals(Objects.requireNonNullElse(old.count(), 1), Objects.requireNonNullElse(next.count(), 1))
+                && Objects.toString(old.aspect(), "").strip().equals(Objects.toString(next.aspect(), "").strip());
+    }
+
+    /**
+     * A failed GET atomically clears its claim and leaves the candidate EXPECTED with
+     * FAILED_RETRYABLE. Taking a new claim atomically restores RETRIEVING. Use only the V1
+     * tables on the admission path so projects predating remote delivery can still submit.
+     */
     public boolean hasOpenAttempt(Session session) {
+        return hasOtherOpenAttempt(session, null);
+    }
+
+    public boolean hasOtherOpenAttempt(Session session, TaskId except) {
         Objects.requireNonNull(session, "session");
         return !sql().query("""
                 SELECT 1 FROM gen_attempt a JOIN gen_task t ON t.task_id=a.task_id
-                 WHERE t.project_id=? AND a.phase<>'CLOSED' LIMIT 1
-                """, row -> 1, session.project().value().toString()).isEmpty();
+                 WHERE t.project_id=? AND t.task_id<>? AND a.phase<>'CLOSED'
+                   AND NOT (a.phase='PLAN_STARTING' AND t.plan_id IS NOT NULL)
+                   AND NOT (a.phase='DELIVERING' AND a.delivery_state='FAILED_RETRYABLE'
+                     AND EXISTS (SELECT 1 FROM gen_candidate c
+                         WHERE c.task_id=a.task_id AND c.attempt_no=a.attempt_no
+                           AND c.state='EXPECTED'))
+                 LIMIT 1
+                """, row -> 1, session.project().value().toString(),
+                except == null ? "" : except.value().toString()).isEmpty();
     }
 
     public List<TaskInputRecord> findInputs(Session session, TaskId taskId) {
@@ -210,6 +271,33 @@ public final class GenerationRepository {
                  WHERE t.project_id=? AND a.task_id=? ORDER BY a.attempt_no
                 """, GenerationRepository::readAttempt, session.project().value().toString(),
                 taskId.value().toString());
+    }
+
+    /** Check all ordinals, including an inconsistent call not indexed by the expected intent. */
+    public boolean hasDeliveryEvidence(Session session, TaskId task, int number) {
+        return !sql().query("""
+                SELECT 1 FROM gen_task t WHERE t.project_id=? AND t.task_id=?
+                  AND (EXISTS (SELECT 1 FROM gen_call c WHERE c.task_id=t.task_id AND c.attempt_no=?)
+                    OR EXISTS (SELECT 1 FROM gen_candidate c WHERE c.task_id=t.task_id AND c.attempt_no=?))
+                """, row -> true, session.project().value().toString(), task.value().toString(),
+                number, number).isEmpty();
+    }
+
+    /** Caller owns the session dispatch lock and has re-read the evidence inside this write. */
+    public boolean releasePlanReservation(Session session, AttemptRecord attempt) {
+        return sql().update("""
+                UPDATE gen_attempt SET phase='PLAN_STARTING'
+                 WHERE task_id=? AND attempt_no=? AND operation_id=? AND start_feedback_operation_id=?
+                   AND phase='PREPARED' AND feedback_state='STARTED'
+                   AND remote_outcome='NOT_SENT' AND delivery_state='NOT_STARTED'
+                   AND started_at IS NULL AND finished_at IS NULL AND external_job_id IS NULL
+                   AND EXISTS (SELECT 1 FROM gen_task t WHERE t.project_id=? AND t.task_id=gen_attempt.task_id
+                        AND t.state='QUEUED' AND t.current_attempt_no=gen_attempt.attempt_no
+                        AND t.plan_id=gen_attempt.plan_id AND t.plan_step_id=gen_attempt.plan_step_id)
+                   AND NOT EXISTS (SELECT 1 FROM gen_send_intent i WHERE i.task_id=gen_attempt.task_id
+                        AND i.attempt_no=gen_attempt.attempt_no)
+                """, attempt.taskId().value().toString(), attempt.attemptNo(), attempt.operationId().value().toString(),
+                attempt.startFeedbackOperationId().value().toString(), session.project().value().toString()) == 1;
     }
 
     public boolean insertIntent(Session session, SendIntentRecord intent) {
@@ -262,17 +350,19 @@ public final class GenerationRepository {
         Objects.requireNonNull(now, "now");
         TaskRecord task = findTask(session, taskId);
         AttemptRecord attempt = findAttempt(session, taskId, attemptNo);
-        if (task == null || attempt == null || task.state() != TaskState.QUEUED
+        if (task == null || attempt == null || task.currentAttemptNo() != attemptNo
+                || task.state() != TaskState.QUEUED
                 || attempt.phase() != AttemptRecord.Phase.PREPARED) {
             return false;
         }
         int claimed = sql().update("""
                 UPDATE gen_send_intent SET state='SENDING', dispatch_started_at=?,
                        send_evidence='NOT_STARTED'
-                 WHERE intent_id=? AND state='PREPARED'
+                 WHERE intent_id=? AND task_id=? AND attempt_no=? AND state='PREPARED'
                    AND EXISTS(SELECT 1 FROM gen_task t
                               WHERE t.task_id=gen_send_intent.task_id AND t.project_id=?)
-                """, instant(now), intentId.toString(), session.project().value().toString());
+                """, instant(now), intentId.toString(), taskId.value().toString(), attemptNo,
+                session.project().value().toString());
         if (claimed != 1) {
             return false;
         }

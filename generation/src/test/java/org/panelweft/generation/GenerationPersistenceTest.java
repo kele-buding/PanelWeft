@@ -72,7 +72,7 @@ class GenerationPersistenceTest {
                     "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
                     row -> row.getString(1)));
             assertEquals(List.of("core_probe", "gen_attempt", "gen_call", "gen_candidate",
-                    "gen_remote_image", "gen_send_intent", "gen_task", "gen_task_input",
+                    "gen_plan_feedback", "gen_plan_replacement", "gen_remote_image", "gen_send_intent", "gen_task", "gen_task_input",
                     "project", "schema_version"), tables);
             var indexes = read(upgraded, () -> sql().query(
                     "SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'gen_%' ORDER BY name",
@@ -82,7 +82,7 @@ class GenerationPersistenceTest {
                     "gen_task_plan_step", "gen_task_shot", "gen_task_original",
                     "gen_task_input_asset", "gen_send_intent_state", "gen_call_task_started",
                     "gen_candidate_task_attempt", "gen_candidate_resource", "gen_candidate_state")));
-            assertEquals(List.of(1, 2, 3, 4), read(upgraded, () -> sql().query(
+            assertEquals(List.of(1, 2, 3, 4, 5), read(upgraded, () -> sql().query(
                     "SELECT version FROM schema_version WHERE module='generation' ORDER BY version",
                     row -> row.getInt(1))));
         }
@@ -239,7 +239,7 @@ class GenerationPersistenceTest {
         try (var initial = storage(true)) {
             create(initial);
         }
-        var broken = new Migration("generation", 5, List.of(
+        var broken = new Migration("generation", 6, List.of(
                 "CREATE TABLE gen_broken(id INTEGER)",
                 "INSERT INTO missing_table VALUES(1)"));
         try (var upgrade = new SqliteProjectStorage(withMigrations(broken))) {
@@ -254,7 +254,7 @@ class GenerationPersistenceTest {
             var versions = read(check, () -> sql().query(
                     "SELECT version FROM schema_version WHERE module='generation' ORDER BY version",
                     row -> row.getInt(1)));
-            assertEquals(List.of(1, 2, 3, 4), versions);
+            assertEquals(List.of(1, 2, 3, 4, 5), versions);
             assertEquals(List.of(), read(check, () -> sql().query(
                     "SELECT name FROM sqlite_schema WHERE name='gen_broken'", row -> row.getString(1))));
         }

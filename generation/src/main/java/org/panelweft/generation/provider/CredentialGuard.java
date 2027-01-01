@@ -21,10 +21,29 @@ import org.panelweft.api.Unit;
 public final class CredentialGuard {
     private final CredentialStore store;
     private final EndpointCapabilityCache capabilities;
+    private final Runnable invalidatePreviews;
+    private final ProbeView proof;
 
     public CredentialGuard(CredentialStore store, EndpointCapabilityCache capabilities) {
+        this(store, capabilities, () -> {});
+    }
+
+    public CredentialGuard(CredentialStore store, EndpointCapabilityCache capabilities,
+                           Runnable invalidatePreviews) {
+        this(store, capabilities, invalidatePreviews, null);
+    }
+
+    private CredentialGuard(CredentialStore store, EndpointCapabilityCache capabilities,
+                            Runnable invalidatePreviews, ProbeView proof) {
+        this.proof = proof;
+        this.invalidatePreviews = Objects.requireNonNull(invalidatePreviews);
         this.store = Objects.requireNonNull(store, "store");
         this.capabilities = Objects.requireNonNull(capabilities, "capabilities");
+    }
+
+    /** Bind one transport callback to the exact probe observed at preflight. */
+    public CredentialGuard boundTo(ProbeView proof) {
+        return new CredentialGuard(store, capabilities, invalidatePreviews, Objects.requireNonNull(proof));
     }
 
     public CompletionStage<Result<CredentialState>> status(Endpoint endpoint) {
@@ -54,25 +73,37 @@ public final class CredentialGuard {
     public CompletionStage<Result<Unit>> set(Endpoint endpoint, char[] secret) {
         Objects.requireNonNull(endpoint, "endpoint");
         Objects.requireNonNull(secret, "secret");
+        invalidate(endpoint);
         char[] copy = secret.clone();
-        return store.set(endpoint, copy)
-                .whenComplete((result, failure) -> Arrays.fill(copy, '\0'))
-                .thenApply(result -> {
-                    if (result.status() == Status.OK) {
-                        capabilities.invalidate(endpoint);
-                    }
-                    return result;
-                });
+        try {
+            return store.set(endpoint, copy)
+                    .whenComplete((result, failure) -> {
+                        Arrays.fill(copy, '\0');
+                        // A lost response may have changed the credential as well.
+                        invalidate(endpoint);
+                    }).toCompletableFuture().minimalCompletionStage();
+        } catch (RuntimeException failure) {
+            Arrays.fill(copy, '\0');
+            invalidate(endpoint);
+            throw failure;
+        }
     }
 
     public CompletionStage<Result<Unit>> remove(Endpoint endpoint) {
         Objects.requireNonNull(endpoint, "endpoint");
-        return store.remove(endpoint).thenApply(result -> {
-            if (result.status() == Status.OK) {
-                capabilities.invalidate(endpoint);
-            }
-            return result;
-        });
+        invalidate(endpoint);
+        try {
+            return store.remove(endpoint).whenComplete((result, failure) -> invalidate(endpoint))
+                    .toCompletableFuture().minimalCompletionStage();
+        } catch (RuntimeException failure) {
+            invalidate(endpoint);
+            throw failure;
+        }
+    }
+
+    private void invalidate(Endpoint endpoint) {
+        capabilities.invalidate(endpoint);
+        invalidatePreviews.run();
     }
 
     /**
@@ -85,7 +116,9 @@ public final class CredentialGuard {
         Objects.requireNonNull(binder, "binder");
         return store.use(endpoint, secret -> {
             try {
-                binder.accept(secret);
+                // A credential callback can arrive long after the settings were replaced.
+                if (proof == null || (proof.setting().endpoint().equals(endpoint)
+                        && capabilities.find(proof.setting()).orElse(null) == proof)) binder.accept(secret);
             } finally {
                 if (secret != null) {
                     Arrays.fill(secret, '\0');

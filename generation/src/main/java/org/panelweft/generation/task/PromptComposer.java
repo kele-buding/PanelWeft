@@ -35,11 +35,19 @@ public final class PromptComposer {
 
     public Result<PromptDraft> compose(Detail shot, List<Link> selectedLinks,
                                        List<Detail> selectedDetails, String userPrompt) {
+        return compose(shot, new Link(shot.info().ref(), Use.SOURCE, "shot", null, null, null),
+                selectedLinks, selectedDetails, userPrompt);
+    }
+
+    public Result<PromptDraft> compose(Detail shot, Link source, List<Link> selectedLinks,
+                                       List<Detail> selectedDetails, String userPrompt) {
         Objects.requireNonNull(shot, "shot");
         Objects.requireNonNull(selectedLinks, "selectedLinks");
         Objects.requireNonNull(selectedDetails, "selectedDetails");
         Objects.requireNonNull(userPrompt, "userPrompt");
-        if (shot.kind() != Kind.SHOT || selectedLinks.size() != selectedDetails.size()) {
+        if (shot.kind() != Kind.SHOT || !shot.info().ref().equals(source.input()) || source.use() != Use.SOURCE
+                || source.position().isBlank() || source.sourceNovel() != null
+                || selectedLinks.size() != selectedDetails.size()) {
             return TaskResults.failed(Code.INVALID_ARGUMENT, "生成上下文不完整");
         }
         String shotText = textOf(shot);
@@ -50,13 +58,16 @@ public final class PromptComposer {
         List<PromptSegment> segments = new ArrayList<>();
         List<String> promptParts = new ArrayList<>();
         segments.add(new PromptSegment(shot.info().ref(), Use.SOURCE, shot.name(),
-                shot.info().versionNumber(), "shot", shotText));
+                shot.info().versionNumber(), source.position(), shotText));
         promptParts.add(shotText);
         for (int i = 0; i < selectedLinks.size(); i++) {
             Link link = selectedLinks.get(i);
             Detail detail = selectedDetails.get(i);
             Objects.requireNonNull(link, "link");
             Objects.requireNonNull(detail, "selected detail");
+            if (!link.input().equals(detail.info().ref())) {
+                return TaskResults.failed(Code.STALE_QUERY, "所选输入版本不匹配");
+            }
             if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
             }

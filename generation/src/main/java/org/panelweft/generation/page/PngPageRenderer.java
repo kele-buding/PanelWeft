@@ -1,7 +1,6 @@
 package org.panelweft.generation.page;
 
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -143,7 +142,7 @@ public final class PngPageRenderer {
                         return completed(PageResults.failed(Code.RESOURCE_UNREADABLE,
                                 location(page, slot.position()) + "没有返回图像"));
                     }
-                    Result<BufferedImage> decoded = decode(handle, page, slot.position());
+                    Result<BufferedImage> decoded = decode(handle, resource, page, slot.position());
                     if (decoded.status() != Status.OK) {
                         // The stream can be readable while the decoded pixels are invalid. Ask Core
                         // to recheck the resource without substituting its reply for the render error.
@@ -212,29 +211,22 @@ public final class PngPageRenderer {
         }
     }
 
-    private static Result<BufferedImage> decode(ImageHandle handle, ExportPage page,
-                                                Position position) {
+    private static Result<BufferedImage> decode(ImageHandle handle, ResourceId expected,
+                                                ExportPage page, Position position) {
         try (handle) {
             ImageInfo info = handle.info();
-            if (info == null || info.access() != Access.AVAILABLE) {
+            if (info == null || !expected.equals(info.id()) || info.access() != Access.AVAILABLE) {
                 return PageResults.failed(Code.RESOURCE_UNREADABLE,
                         location(page, position) + "原件不可读");
             }
-            byte[] bytes;
+            BufferedImage decoded;
             try (InputStream stream = handle.stream()) {
                 if (stream == null) {
                     return PageResults.failed(Code.RESOURCE_UNREADABLE,
                             location(page, position) + "没有可读内容");
                 }
-                bytes = stream.readAllBytes();
-            }
-            if (bytes.length == 0) {
-                return PageResults.failed(Code.RESOURCE_UNREADABLE,
-                        location(page, position) + "内容为空");
-            }
-            BufferedImage decoded;
-            try (ByteArrayInputStream input = new ByteArrayInputStream(bytes)) {
-                decoded = ImageIO.read(input);
+                // Core already holds the confirmed bytes and the decode reservation for this handle.
+                decoded = ImageIO.read(stream);
             }
             if (decoded == null || decoded.getWidth() <= 0 || decoded.getHeight() <= 0) {
                 return PageResults.failed(Code.RESOURCE_UNREADABLE,
