@@ -1,0 +1,30 @@
+B-S4-04 / R-B-04 / R-B-05    2027-01-01    macOS arm64
+Microsoft OpenJDK 21.0.12.1    Maven 3.9.11 (Wrapper cache)    临时项目，无模型调用
+
+在独立源码副本中运行。以 Maven Wrapper 缓存的 mvn 为入口。
+mvn -B -ntp -o -pl app -am test -Dsurefire.failIfNoSpecifiedTests=false -DargLine="-Xmx768m -Djava.awt.headless=true" -Dtest=PageExportStressTest,PageIntegrationTest,PageOutputTest,PagePendingIntegrationTest,ExportPreflightTest,OutputPlatformTest,ExportServiceTest,PngPageRendererTest,ExportPreflightServiceTest,PageRendererTest,PagePreviewLoaderTest
+
+30 个不同资源中有 2 张 3840×2160，余下为 360×540 或 360×1440。
+15 张单格页和 15 张双格页在真实 ProjectRuntime 内创建，走 SQLite、共享解码预算、导出冻结、目录授权和文件发布。
+135 次读取覆盖预检、复核和最终渲染。渲染首个原图持有句柄时将最后一页移到首页，核实输出仍为冻结顺序。
+逐页回读尺寸、比例、颜色、页码区域唯一性、文件名和双向 pHYs（5906 px/m），核对临时文件、授权记录、READ 和 EXPORT 均释放。
+heapSampleMiB 是领取句柄时 JVM 堆已使用量的最大采样值，不代表连续采样或独占内存。计时从预检至发布结束，含中途改序，不含创建和最终测试回读。
+另验共享解码预算耗尽时保留已有读取，不登记资源损坏，释放后重新预检并导出。输出目录不可写时禁止发布。
+错取同一冻结范围内另一张同尺寸合法图片时，修复前预检错误地返回 OK，修复后预检和正式渲染均阻断并释放现场。
+此处未测 8K、物理断电、Windows/macOS 原生 UI 心跳或跨平台字体像素等价。
+[INFO] Tests run: 22, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.484 s -- in org.panelweft.generation.page.ExportServiceTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.053 s -- in org.panelweft.generation.page.PngPageRendererTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.024 s -- in org.panelweft.generation.page.PageRendererTest
+[INFO] Tests run: 11, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.020 s -- in org.panelweft.generation.page.ExportPreflightServiceTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in org.panelweft.generation.page.PagePreviewLoaderTest
+[INFO] Tests run: 45, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.583 s -- in org.panelweft.app.PageOutputTest
+[INFO] Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.795 s -- in org.panelweft.app.ExportPreflightTest
+[INFO] Tests run: 23, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.101 s -- in org.panelweft.app.PageIntegrationTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.263 s -- in org.panelweft.app.PagePendingIntegrationTest
+PNG pages=30 slots=45 originals=30 largest=3840x2160 output=1200x1700@150 bytes=645458 reads=135 closes=135 maxLive=1 readHolds=0 exportHolds=0 heapSampleMiB=141 heapLimitMiB=768 preflightThroughPublishMs=3317
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.106 s -- in org.panelweft.app.PageExportStressTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.716 s -- in org.panelweft.app.OutputPlatformTest
+[INFO] Tests run: 62, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Finished at: 2027-01-01T17:39:48+08:00
