@@ -92,6 +92,8 @@ java -cp "app/target/test-classes:app/target/classes:generation/target/classes:a
 
 [第一层 PR #36](https://github.com/kele-buding/PanelWeft/pull/36) 的 [Windows 首次运行](https://github.com/kele-buding/PanelWeft/actions/runs/53120711775/job/164495097357) 在公共 ui-common 模块的 `ThumbnailServiceTest` 有 3 项等待回调失败，清理时仍有句柄，未执行到 generation。本机专项 9 项通过。[相同提交第二次运行](https://github.com/kele-buding/PanelWeft/actions/runs/53120711775/attempts/2) 为 Ubuntu、Windows 成功。尚不能断定超时根因已消除。未修改公共测试、工作流或超时门槛。
 
+[第二层早期提交 b2f50bc 的 Windows 运行](https://github.com/kele-buding/PanelWeft/actions/runs/53123436320/job/164503651202) 共 1012 项，失败 0、错误 1、跳过 0。30 页输出和释放断言通过。另一个不可写目录测试在非 POSIX 分支把项目必需的 `exports` 目录换成了文件，`ProjectDirectory.checkedDatabase` 在随后查占用时按约拒绝访问。现改为在真实授权的项目外目录注入替换，并对默认导出位置分别验证只读权限或文件名被目录占用。两次均检查 FORBIDDEN、数据保留及读写占用释放，不破坏项目结构。另为运行时联测的异步查询补上单次等待上限。
+
 [第二层 PR #37](https://github.com/kele-buding/PanelWeft/pull/37) 基于第一层，最新提交及双平台验证链接见[该 PR 的检查记录](https://github.com/kele-buding/PanelWeft/pull/37/checks)。以提交号匹配运行，后续主分支变化还需复验。
 
 ## 原任务逐项验收

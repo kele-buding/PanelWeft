@@ -283,33 +283,44 @@ class PageExportStressTest {
 
     @Test void unusableDestinationNeverPublishesOrStrandsTheLease() throws Exception {
         page(1, single(importArt(1, 80, 60).ref()));
+        // A project's exports directory is mandatory even during release of a frozen snapshot.
+        // Inject a type change only into a user-selected destination outside the project.
+        var dir = value(runtime.authorizeOutput(session, Files.createDirectory(home.resolve("外部成品"))));
         var preview = value(preflight.preview(session, ALL));
         var confirmation = value(preflight.confirm(session, ALL, preview, false));
-        var dir = project.resolve("exports");
-        var moved = project.resolve("original-exports");
-        var permissions = Files.getFileStore(dir).supportsFileAttributeView("posix")
-                ? Files.getPosixFilePermissions(dir) : null;
+        var moved = home.resolve("original-exports");
+        Files.move(dir, moved);
+        Files.writeString(dir, "existing data");
+        var denied = await(runtime.authorizeOutput(session, dir));
+        assertEquals(Status.FAILED, denied.status());
+        assertEquals(Code.FORBIDDEN, denied.problem().code());
+        var rejected = await(exporter.inspect(session, confirmation, PROFILE, List.of(dir.resolve("成品.png"))));
+        assertEquals(Status.FAILED, rejected.status());
+        assertEquals(Code.FORBIDDEN, rejected.problem().code());
+        assertEquals("existing data", Files.readString(dir));
+        assertEquals(0, count("resource_hold WHERE purpose IN ('READ','EXPORT')"));
+        try (var files = Files.list(moved)) { assertTrue(files.findAny().isEmpty()); }
+
+        // Exercise the default route as well. Use read-only permissions where supported.
+        // Otherwise an occupied output name prevents file creation without changing the project layout.
+        var exports = project.resolve("exports");
+        var name = exports.resolve("PanelWeft-成品-0001.png");
+        var permissions = Files.getFileStore(exports).supportsFileAttributeView("posix")
+                ? Files.getPosixFilePermissions(exports) : null;
+        var frozen = value(preflight.confirm(session, ALL, value(preflight.preview(session, ALL)), false));
         try {
-            if (permissions != null) Files.setPosixFilePermissions(dir,
+            if (permissions != null) Files.setPosixFilePermissions(exports,
                     java.nio.file.attribute.PosixFilePermissions.fromString("r-x------"));
-            if (Files.isWritable(dir)) {
-                // Windows and privileged users may ignore the POSIX read-only setting.
-                Files.move(dir, moved);
-                Files.writeString(dir, "existing data");
-            }
-            var rejected = await(exporter.inspectDefault(session, confirmation, PROFILE));
-            assertEquals(Status.FAILED, rejected.status());
-            assertEquals(Code.FORBIDDEN, rejected.problem().code());
+            if (Files.isWritable(exports)) Files.createDirectory(name);
+            var failure = await(exporter.inspectDefault(session, frozen, PROFILE));
+            assertEquals(Status.FAILED, failure.status());
+            assertEquals(Code.FORBIDDEN, failure.problem().code());
             assertEquals(0, count("resource_hold WHERE purpose IN ('READ','EXPORT')"));
         } finally {
-            if (Files.isRegularFile(dir)) {
-                assertEquals("existing data", Files.readString(dir));
-                Files.delete(dir);
-            }
-            if (Files.exists(moved)) Files.move(moved, dir);
-            if (permissions != null) Files.setPosixFilePermissions(dir, permissions);
+            if (permissions != null) Files.setPosixFilePermissions(exports, permissions);
+            if (Files.isDirectory(name)) Files.delete(name);
         }
-        try (var files = Files.list(dir)) { assertTrue(files.findAny().isEmpty()); }
+        try (var files = Files.list(exports)) { assertTrue(files.findAny().isEmpty()); }
     }
 
     /** Observe real acquired handles. The barrier is after acquisition and outside all transactions. */

@@ -464,7 +464,9 @@ class GenerationRuntimeTest {
     }
 
     private static OperationId id() { return new OperationId(randomUUID()); }
-    private static <T> T await(CompletionStage<T> future) { return future.toCompletableFuture().join(); }
+    private static <T> T await(CompletionStage<T> future) {
+        return future.toCompletableFuture().orTimeout(20, TimeUnit.SECONDS).join();
+    }
     private static <T> T value(CompletionStage<Result<T>> future) {
         var result = await(future);
         assertEquals(Status.OK, result.status(), result::toString);
