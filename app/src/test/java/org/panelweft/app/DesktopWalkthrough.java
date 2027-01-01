@@ -13,6 +13,7 @@ import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.Region;
 import javafx.stage.Stage;
 import org.panelweft.api.*;
+import org.panelweft.persistence.SqliteProjectStorage;
 import org.panelweft.ui.*;
 
 import static org.panelweft.app.EvidenceProbe.*;
@@ -45,6 +46,12 @@ abstract class DesktopWalkthrough {
     Detail detail(Ref ref) { return ok(project.runtime().queries().detail(query(project), ref)); }
     List<AssetId> order() { return ok(project.runtime().structures().order(query(project), OrderKind.PAGES)).members(); }
     void select(Tab item) throws Exception { change(() -> host.tabs().getSelectionModel().select(item)); }
+
+    int count(String source, Object... bindings) {
+        return SqliteProjectStorage.inspect(project.context().project().directory(), () ->
+                SqliteProjectStorage.sql().query("SELECT count(*) FROM " + source,
+                        row -> row.getInt(1), bindings).getFirst());
+    }
 
     void press(String id) throws Exception {
         until(() -> find(id) instanceof Button b && fireWhenReady(b));

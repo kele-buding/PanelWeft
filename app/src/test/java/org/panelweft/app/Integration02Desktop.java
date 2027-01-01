@@ -21,12 +21,17 @@ public final class Integration02Desktop extends DesktopWalkthrough {
     private Ref role, updated, frame, scene, shot, lower, page, last, generated, replaced;
     private UUID plan;
     private Tab planTab;
+    private Tab originalForm;
     private Location review;
     private final boolean single;
+    private final boolean jointRejection;
+    private Plan originalPlan;
+    private Location rejectedCandidate;
 
-    private Integration02Desktop(LifecycleProbe windows, Path out, boolean single) {
+    private Integration02Desktop(LifecycleProbe windows, Path out, String mode) {
         super(windows, out);
-        this.single = single;
+        jointRejection = "--rejected".equals(mode);
+        single = jointRejection || "--single".equals(mode);
     }
 
     private TableView<?> table() { return (TableView<?>) tab().content().lookup(".table-view"); }
@@ -131,13 +136,14 @@ public final class Integration02Desktop extends DesktopWalkthrough {
     }
 
     private void createPlan(String prefix) throws Exception {
-        if (!single) include(page);
+        boolean joint = !single || jointRejection && prefix.isEmpty();
+        if (joint) include(page);
         include(frame);
-        int count = single ? 1 : 2;
+        int count = joint ? 2 : 1;
         command("更新预案 (" + count + ")");
         until(() -> tab() instanceof PlanTab p && p.editor() != null && table() != null && table().getItems().size() == count);
         change(() -> {
-            if (!single) {
+            if (joint) {
                 pick("前置 TOP").getSelectionModel().selectLast();
                 table().getSelectionModel().select(1);
             }
@@ -160,7 +166,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         var created = readPlan();
         check(created.ordered().getFirst().state() == StepState.READY && created.ordered().getFirst().task() == null,
                 "Creating plan submitted a task");
-        if (!single) {
+        if (joint) {
             change(() -> {
                 table().getSelectionModel().select(1);
                 check(step(1).state() == StepState.WAITING && find("plan-action").isDisabled(), "Early replacement");
@@ -184,6 +190,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         until(() -> find("generation-base") instanceof TextArea text && text.getText().contains("菱形袖章"));
         check(fx(() -> tab().location().exact().equals(shot) && plan.equals(tab().location().plan())), "Shot handoff");
         var form = fx(this::selectedTab);
+        if (jointRejection && prefix.isEmpty()) originalForm = form;
         change(() -> ((TextArea) find("generation-addition")).setText("退潮的清晨，林遥在海堤上远眺，左臂为菱形袖章。"));
         capture(prefix + "07-generate");
         press("generation-preview");
@@ -245,13 +252,88 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         until(() -> find("candidate-replan") != null);
         check(current(frame.asset()).equals(frame) && readPlan().ordered().getFirst().equals(rejected),
                 "Rejection changed final version or plan");
-        press("candidate-replan");
+        if (jointRejection) inspectRejection();
+        else press("candidate-replan");
         until(() -> tab() instanceof ImpactTab);
         createPlan("retry-");
+        if (jointRejection) assertRejectionHistory(false);
         generate("retry-");
         check(!readPlan().ordered().getFirst().task().equals(rejected.task())
                 && ok(project.runtime().plans().get(query(project), oldPlan)).ordered().getFirst().equals(rejected),
                 "Overwrote a rejected review");
+    }
+
+    private void rejectionDetails() throws Exception {
+        until(() -> tab() instanceof PlanTab && find("plan-review-status") instanceof Label label
+                && label.getText().contains("唯一候选已拒绝") && label.getText().contains("重新规划")
+                && button(tab().content(), "查看拒绝记录") != null);
+        check(fx(() -> button(tab().content(), "查看候选") == null
+                && button(tab().content(), "核对原任务") == null && step(1).state() == StepState.WAITING),
+                "Rejected task still offers acceptance or unlocked the page");
+    }
+
+    private void assertRejectionHistory(boolean adopted) {
+        var old = ok(project.runtime().plans().get(query(project), originalPlan.id()));
+        check(old.ordered().getFirst().task().equals(rejectedCandidate.task())
+                && old.ordered().stream().allMatch(s -> s.result() == null)
+                && (old.ordered().getLast().state() == StepState.WAITING || old.ordered().getLast().state() == StepState.BLOCKED)
+                && current(page.asset()).equals(page), "Rejected plan or dependent page was advanced");
+        int expected = adopted ? 2 : 1;
+        check(count("gen_candidate WHERE candidate_id=? AND task_id=? AND state='REJECTED'",
+                        rejectedCandidate.candidate().value().toString(), rejectedCandidate.task().value().toString()) == 1
+                && count("gen_task") == expected && count("gen_call") == expected && count("gen_candidate") == expected
+                && count("operation WHERE action='ADOPT'") == (adopted ? 1 : 0)
+                && count("operation WHERE action='REPLACE_SLOTS'") == 0, "Implicit generation or loss of history");
+    }
+
+    private void inspectRejection() throws Exception {
+        originalPlan = readPlan();
+        rejectedCandidate = review;
+        var rejectedTab = fx(this::selectedTab);
+        select(originalForm);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("查看拒绝记录"));
+        press("generation-review");
+        until(() -> selectedTab() == rejectedTab && find("candidate-replan") != null);
+        press("generation-return-plan");
+        rejectionDetails();
+        capture("rejected-plan");
+        check(impacts(null).stream().anyMatch(i -> i.output().equals(frame)), "Rejection removed the impact");
+        var first = project;
+        check(close(desktop, first), "Close after rejection");
+        ok(fx(() -> desktop.open(first.id(), first.context().project().directory())));
+        use(fx(() -> desktop.windows().getLast()));
+        size(stage, 1360, 780);
+        check(readPlan().equals(originalPlan), "Restart changed rejected plan");
+        ok(fx(() -> host.open(StartViews.overview(project.context().session()))));
+        until(() -> find("overview-plan-" + plan) instanceof Button b
+                && b.getGraphic().lookupAll(".label").stream().anyMatch(n ->
+                n instanceof Label l && l.getText().contains("已拒绝")));
+        panel("plan");
+        until(() -> stage.getScene().lookup("#plans-" + plan) instanceof Button b && b.getText().contains("已拒绝"));
+        capture("rejected-overview");
+        click(stage, "#plans-all");
+        until(() -> find("plans") instanceof TableView<?> list && list.lookupAll(".label").stream()
+                .anyMatch(n -> n instanceof Label l && l.getText().contains("已拒绝")));
+        click(stage, "#plans-" + plan);
+        rejectionDetails();
+        press("plan-action");
+        until(() -> find("candidate-replan") != null);
+        var history = fx(this::selectedTab);
+        check(fx(() -> review.candidate().equals(tab().location().candidate()) && find("candidate-adopt") == null),
+                "Rejection record opened another candidate or offered adoption");
+        command("所属任务");
+        until(() -> find("task-review") instanceof Button b && b.getText().equals("查看拒绝记录")
+                && find("task-plan-status") instanceof Label l && l.getText().contains("唯一候选已拒绝")
+                && review.task().equals(tab().location().task()));
+        press("task-review");
+        until(() -> selectedTab() == history && find("candidate-replan") != null);
+        press("generation-return-plan");
+        rejectionDetails();
+        press("plan-replan");
+        until(() -> tab() instanceof ImpactTab && frame.equals(tab().location().exact()));
+        selectIssue(frame);
+        capture("rejected-replan");
+        assertRejectionHistory(false);
     }
 
     private void resumeCandidate() throws Exception {
@@ -467,6 +549,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         if (single) rejectAndReplan();
         else resumeCandidate();
         adopt();
+        if (jointRejection) assertRejectionHistory(true);
         if (!single) {
             swap();
             graph(page, frame, role, "19-old-graph");
@@ -485,6 +568,10 @@ public final class Integration02Desktop extends DesktopWalkthrough {
                 && uses(frame, role) && uses(generated, updated) && current(lower.asset()).equals(lower)
                 && current(page.asset()).equals(single ? page : replaced), "Restart state");
         check(ok(project.runtime().pending(project.runtime().session())).isEmpty(), "Unacknowledged result");
+        if (jointRejection) {
+            assertRejectionHistory(true);
+            System.out.println("PASS rejected plan and downstream wait, overview, history, targeted replan, two explicit calls");
+        }
         panel("plan");
         click(stage, "#plans-" + plan);
         until(() -> tab() instanceof PlanTab && table() != null && table().getItems().size() == (single ? 1 : 2));
@@ -499,7 +586,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         var out = Path.of(args[0]);
         var windows = new LifecycleProbe(out);
         windows.start();
-        var test = new Integration02Desktop(windows, out, args.length > 1 && args[1].equals("--single"));
+        var test = new Integration02Desktop(windows, out, args.length > 1 ? args[1] : "");
         try {
             test.run();
         } catch (Throwable failure) {

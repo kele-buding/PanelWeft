@@ -6,6 +6,9 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.panelweft.api.*;
 import org.panelweft.api.Feedback;
 import org.panelweft.core.Results;
@@ -62,6 +65,7 @@ class GenerationPlanIntegrationTest {
         local = ok(runtime.localGeneration().orElseThrow().execute(session,
                 service -> CompletableFuture.completedFuture(new Result<>(Status.OK, service, null))));
         plans.useReadyCheck(runtime.plans()::generationReady);
+        plans.useFeedbackCheck(runtime.plans()::checkFeedback);
         local.planGuard(plans::beforeSend);
         adoption = new CandidateAdoption(session, repository, tx, runtime.queries(), runtime.commands(),
                 runtime.resources(), runtime.candidates(), runtime);
@@ -207,6 +211,7 @@ class GenerationPlanIntegrationTest {
         });
         plans = new PlanWorkflow(session, updates, runtime.queries(), commands, projects, repository, tx);
         plans.useReadyCheck(runtime.plans()::generationReady);
+        plans.useFeedbackCheck(runtime.plans()::checkFeedback);
         local.planGuard(plans::beforeSend);
     }
 
@@ -357,6 +362,364 @@ class GenerationPlanIntegrationTest {
         assertEquals(1, count("gen_call"));
         assertEquals(1, count("gen_candidate WHERE state='AVAILABLE'"));
         states(RUNNING, WAITING);
+    }
+
+    private record Held(TaskId task, CandidateId candidate, Request original) {
+        OpKey key() {
+            return new OpKey(original.write().session().project(), Action.FEEDBACK, original.write().id());
+        }
+    }
+
+    private Location independentPlan() {
+        story = new UpdateStory(runtime, null, demo);
+        var shot = detail(story.keep).effective().getFirst().input();
+        var sibling = new StepSpec(randomUUID(), story.keep, Work.GENERATE, List.of(),
+                List.of(new Requirement(shot, null), new Requirement(story.role, null)));
+        story.plan = createPlan(story.draw, sibling, story.replace);
+        return route(story.plan, sibling, shot);
+    }
+
+    private GenerationPreview siblingPreview(Location target) {
+        return ok(plans.preview(local, target, draft(ok(plans.read(target)))));
+    }
+
+    private CandidateId retained(TaskId task) {
+        return await(tx.read(session, () -> repository.findCandidate(session, task, 1, 1))).candidateId();
+    }
+
+    private OperationId pointer(TaskId task) {
+        return await(tx.read(session, () -> repository.findAttempt(session, task, 1))).readyFeedbackOperationId();
+    }
+
+    /** Both requests really ran. Only the first candidate's READY call was interrupted. */
+    private Held interruptedReady() {
+        var other = independentPlan();
+        var task = cutBeforeCore(Fact.READY_TO_ACCEPT);
+        var held = new Held(task, retained(task), requests.getLast());
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        assertEquals(held.original().fact().expectedRevision() + 2, story.read().revision());
+        assertEquals(List.of(RUNNING, AWAITING_ACCEPTANCE, WAITING),
+                story.read().ordered().stream().map(Step::state).toList());
+        assertEquals(TaskState.SUCCEEDED, ok(local.status(task)).state());
+        assertEquals(CandidateRecord.State.AVAILABLE, ok(adoption.review(held.candidate())).row().state());
+        assertEquals(held.key().id(), pointer(task));
+        return held;
+    }
+
+    private void unchanged(Held held) {
+        assertEquals(held.key().id(), pointer(held.task()));
+        assertEquals(1, count("gen_plan_feedback WHERE fact='READY_TO_ACCEPT' AND task_id='"
+                + held.task().value() + "'"));
+        assertEquals(0, count("step_record WHERE fact='READY_TO_ACCEPT' AND step_id='" + story.draw.id() + "'"));
+        assertEquals(2, count("gen_call"));
+        assertEquals(2, count("gen_candidate"));
+        assertEquals(0, count("generation_archive"));
+    }
+
+    private void restored(Held held, long revision) {
+        var task = held.task();
+        var fresh = pointer(task);
+        assertNotEquals(held.key().id(), fresh);
+        var history = SqliteProjectStorage.inspect(project(), () -> sql().query("""
+                SELECT b.operation_id, b.expected_revision, o.status FROM gen_plan_feedback b
+                  JOIN operation o ON o.project_id=b.project_id AND o.operation_id=b.operation_id
+                       AND o.step_id=b.step_id AND o.action='FEEDBACK'
+                 WHERE b.fact='READY_TO_ACCEPT' AND b.plan_id=? AND b.step_id=? AND b.task_id=? AND b.attempt_no=1
+                 ORDER BY b.expected_revision
+                """, row -> List.of(row.getString(1), row.getLong(2), row.getString(3)),
+                story.plan.toString(), story.draw.id().toString(), task.value().toString()));
+        assertEquals(List.of(
+                List.of(held.key().id().value().toString(), held.original().fact().expectedRevision(), "FAILED"),
+                List.of(fresh.value().toString(), revision, "OK")), history);
+        assertEquals(1, count("step_record WHERE fact='READY_TO_ACCEPT' AND step_id='" + story.draw.id() + "'"));
+        for (var table : List.of("gen_task", "gen_attempt", "gen_send_intent", "gen_call", "gen_candidate")) {
+            assertEquals(2, count(table), table);
+            assertEquals(1, count(table + " WHERE task_id='" + task.value() + "'"), table);
+        }
+        assertEquals(held.candidate(), retained(task));
+    }
+
+    @Test void explicitRecoveryAfterIndependentGenerationKeepsTheCandidateAndCompletesTheOriginalPage() {
+        var held = interruptedReady();
+        var before = story.read();
+        observe(null, runtime.commands(), runtime);
+        assertEquals(RUNNING, ok(plans.inspectCandidate(held.task(), held.candidate())).step().state());
+        assertEquals(Code.STALE_QUERY, await(plans.ready(held.task())).problem().code());
+        assertEquals(Code.STALE_QUERY, await(plans.ready(held.task(), held.candidate())).problem().code());
+        assertEquals(Status.FAILED, await(plans.resume(local, held.task())).status());
+        assertEquals(2, requests.size());
+        assertEquals(before, story.read());
+        unchanged(held);
+
+        var current = ok(plans.restoreReady(held.task(), null));
+        assertEquals(AWAITING_ACCEPTANCE, current.step().state());
+        sameRequest(held.original(), requests.get(2));
+        assertEquals(before.revision() + 1, current.plan().revision());
+        assertEquals(WAITING, current.plan().ordered().getLast().state());
+        assertEquals(current, ok(plans.restoreReady(held.task(), held.candidate())));
+        restored(held, before.revision());
+
+        var original = ok(adoption.review(held.candidate())).view();
+        var frame = adopt(original).versions().getFirst().saved();
+        assertEquals(READY, story.read().ordered().getLast().state());
+        assertEquals(original.source(), detail(frame).generation());
+        assertEquals(story.role, detail(frame).effective().getLast().input());
+        assertEquals(demo.role(), detail(demo.frame()).effective().getLast().input());
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), held.candidate())).status());
+
+        var ready = ok(plans.pageReady(ok(plans.startPage(page()))));
+        assertEquals(List.of(new SlotChange(Position.TOP, demo.frame(), frame)), ready.changes());
+        var service = new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands());
+        var drafts = new PageDraftCoordinator(runtime.drafts(), new DraftId(randomUUID()));
+        var frozen = service.freeze(drafts, ok(service.loadHints(session, demo.page())), ready.changes(),
+                List.of(), null, "采用恢复的原候选，仅换上格");
+        assertEquals(Status.OK, frozen.status());
+        var write = new Write(session, id(), null, frozen.value().submitted(), story.replace.id());
+        ok(plans.pageWrites().record(ready, write, frozen.value().swap()));
+        var saved = ok(service.commit(session, drafts, frozen.value(), write.id(), write.step()));
+        var page = saved.versions().getFirst().saved();
+        assertEquals(page, ok(plans.saved(page(), saved)).step().result());
+        ok(runtime.acknowledge(runtime.session(), saved.key(), Status.OK));
+
+        // Finish the independent sibling. It did not participate in the page's lower-slot change.
+        var other = ok(adoption.review(retained(before.ordered().get(1).task())));
+        var output = await(adoption.adopt(other, "丁 · 投递", "独立画格"));
+        assertEquals(Status.OK, output.outcome().status());
+        assertTrue(await(adoption.acknowledge(output)));
+        reopen();
+        assertTrue(story.read().ordered().stream().allMatch(step -> step.state() == DONE));
+        assertEquals(List.of(frame, story.keep), detail(page).effective().stream().map(Link::input).toList());
+        assertEquals(List.of(demo.frame(), story.keep), detail(demo.page()).effective().stream().map(Link::input).toList());
+        assertEquals(2, count("asset_version WHERE asset_id='" + demo.frame().asset().value() + "'"));
+        assertEquals(2, count("asset_version WHERE asset_id='" + demo.page().asset().value() + "'"));
+        assertEquals(2, count("generation_archive"));
+        restored(held, before.revision());
+    }
+
+    @Test void oneIndependentStartedTransitionDoesNotStrandAnAlreadyRejectedReadyOperation() {
+        var other = independentPlan();
+        var task = cutBeforeCore(Fact.READY_TO_ACCEPT);
+        var held = new Held(task, retained(task), requests.getLast());
+        // The tap also interrupts the second READY. Only its STARTED reached Core.
+        assertEquals(Status.UNKNOWN, await(plans.generate(local, siblingPreview(other), id())).status());
+        long revision = story.read().revision();
+        assertEquals(held.original().fact().expectedRevision() + 1, revision);
+        var original = held.original();
+        var refused = await(runtime.plans().feedback(original.write(), original.fact()));
+        assertEquals(Status.FAILED, refused.status());
+        reopen();
+        assertEquals(refused, ok(runtime.commands().receipt(query(), held.key())).outcome());
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(task, held.candidate())).step().state());
+        assertEquals(refused, ok(runtime.commands().receipt(query(), held.key())).outcome());
+        restored(held, revision);
+    }
+
+    @Test void explicitRestoreCanRetryVerifiedReadyRollbackEvenWithoutAPlanRevisionChange() throws Exception {
+        observe(null, runtime.commands(), runtime);
+        var request = preview();
+        var task = request.taskId();
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + project().resolve("panelweft.sqlite").toUri());
+             var ddl = db.createStatement()) {
+            ddl.execute("""
+                    CREATE TRIGGER reject_ready BEFORE INSERT ON step_record
+                    WHEN NEW.fact='READY_TO_ACCEPT' BEGIN SELECT RAISE(ABORT,'interrupted ready'); END
+                    """);
+            assertEquals(Status.FAILED, await(plans.generate(local, request, id())).status());
+            ddl.execute("DROP TRIGGER reject_ready");
+        }
+        var held = new Held(task, retained(task), requests.getLast());
+        var failed = ok(runtime.commands().receipt(query(), held.key())).outcome();
+        assertEquals(Status.FAILED, failed.status());
+        states(RUNNING, WAITING);
+        reopen();
+        var before = story.read();
+        assertEquals(held.original().fact().expectedRevision(), before.revision());
+        assertEquals(Status.FAILED, await(plans.ready(task)).status());
+        assertEquals(held.key().id(), pointer(task));
+        assertEquals(before, story.read());
+        var recovered = ok(plans.restoreReady(task, held.candidate()));
+        assertEquals(AWAITING_ACCEPTANCE, recovered.step().state());
+        assertEquals(before.revision() + 1, recovered.plan().revision());
+        var next = pointer(task);
+        assertNotEquals(held.key().id(), next);
+        reopen();
+        assertEquals(failed, ok(runtime.commands().receipt(query(), held.key())).outcome());
+        assertEquals(Status.OK, ok(runtime.commands().receipt(query(),
+                new OpKey(session.project(), Action.FEEDBACK, next))).outcome().status());
+        assertEquals(2, count("gen_plan_feedback WHERE fact='READY_TO_ACCEPT' AND expected_revision="
+                + before.revision()));
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(task, null)).step().state());
+        assertEquals(next, pointer(task));
+        adopt(ok(adoption.review(held.candidate())).view());
+        states(DONE, READY);
+        assertEquals(1, count("step_record WHERE fact='READY_TO_ACCEPT'"));
+        assertEquals(3, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(1, count("gen_call"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void mismatchedReadyBodyAtTheSameKeyAndStepIsNeverAcknowledgedOrRebound(boolean accepted) {
+        var other = independentPlan();
+        var task = cutBeforeCore(Fact.READY_TO_ACCEPT);
+        var held = new Held(task, retained(task), requests.getLast());
+        var original = held.original().fact();
+        var altered = new Feedback(original.plan(), original.step(),
+                original.expectedRevision() + (accepted ? 0 : 1), original.fact(),
+                original.task(), original.attempt(), null, "不同请求体");
+        var outcome = await(runtime.plans().feedback(held.original().write(), altered));
+        assertEquals(accepted ? Status.OK : Status.FAILED, outcome.status());
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        var before = story.read();
+        assertEquals(Status.UNKNOWN, await(plans.restoreReady(task, held.candidate())).status());
+        assertEquals(before, story.read());
+        assertEquals(outcome, ok(runtime.commands().receipt(query(), held.key())).outcome());
+        assertTrue(ok(runtime.pending(runtime.session())).stream().anyMatch(item -> item.key().equals(held.key())));
+        assertEquals(held.key().id(), pointer(task));
+        assertEquals(1, count("gen_plan_feedback WHERE task_id='" + task.value() + "'"));
+        assertEquals(4, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @Test void explicitRestoreAfterLostSuccessAndSiblingProgressOnlyDeliversTheOriginalReceipt() {
+        var other = independentPlan();
+        intercept(Fact.READY_TO_ACCEPT, false);
+        var request = preview();
+        assertEquals(Status.UNKNOWN, await(plans.generate(local, request, id())).status());
+        var task = request.taskId();
+        var key = new OpKey(session.project(), Action.FEEDBACK, pointer(task));
+        assertEquals(Status.OK, ok(runtime.commands().receipt(query(), key)).outcome().status());
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        var before = story.read();
+        observe(null, runtime.commands(), runtime);
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(task, retained(task))).step().state());
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(task, null)).step().state());
+        assertTrue(requests.isEmpty());
+        assertEquals(before, story.read());
+        assertEquals(key.id(), pointer(task));
+        assertTrue(ok(runtime.pending(runtime.session())).stream().noneMatch(item -> item.key().equals(key)));
+        assertEquals(4, count("operation WHERE action='FEEDBACK'"));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"pending", "receipt-failed", "pending-failed"})
+    void explicitRestoreNeverReplaysWhenTheOldReadyMayBePending(String fault) {
+        var held = interruptedReady();
+        var unavailable = CompletableFuture.completedFuture(Results.fail(Code.PERSISTENCE_ERROR));
+        var pending = new PendingOperation(held.key(), null, null, null, null, null, story.draw.id(), null,
+                Status.UNKNOWN, java.time.Instant.now());
+        var commands = tap(AssetCommandService.class, runtime.commands(), (m, a) ->
+                fault.equals("receipt-failed") && m.equals("receipt") && a[1].equals(held.key()) ? unavailable : null);
+        var projects = tap(ProjectService.class, runtime, (m, a) ->
+                !m.equals("pending") ? null : switch (fault) {
+                    case "pending" -> CompletableFuture.completedFuture(Results.ok(List.of(pending)));
+                    case "pending-failed" -> unavailable;
+                    default -> null;
+                });
+        observe(null, commands, projects);
+        assertEquals(Status.UNKNOWN, await(plans.restoreReady(held.task(), null)).status());
+        assertEquals(2, requests.size());
+        assertEquals(3, count("operation WHERE action='FEEDBACK'"));
+        unchanged(held);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Fact.class, names = {"PROGRESS", "CANCELLED", "FAILED"})
+    void explicitRestoreCannotOverwriteOwnStepHistory(Fact fact) {
+        var held = interruptedReady();
+        var update = new Feedback(story.plan, story.draw.id(), story.read().revision(), fact,
+                held.task(), 1, null, "本步骤有新进展");
+        var receipt = ok(runtime.plans().feedback(new Write(session, id(), null, null, story.draw.id()), update));
+        ok(runtime.acknowledge(runtime.session(), receipt.key(), Status.OK));
+        reopen();
+        var before = story.read();
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), held.candidate())).status());
+        assertEquals(before, story.read());
+        unchanged(held);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void explicitRestoreRequiresBothOriginalTaskAndAttempt(boolean changedTask) {
+        var held = interruptedReady();
+        var before = story.read();
+        // Core forbids an actual retry once RETAIN succeeded. Substitute only the read-side
+        // projection to exercise the mismatch guard without mutating any business record.
+        var steps = new ArrayList<>(before.ordered());
+        var prior = steps.getFirst();
+        steps.set(0, new Step(prior.spec(), prior.state(), null, changedTask ? new TaskId(randomUUID()) : prior.task(),
+                changedTask ? 1 : 2, null));
+        var changed = new Plan(before.id(), before.revision(), steps);
+        wire(tap(UpdatePlanService.class, runtime.plans(), (m, a) -> m.equals("get")
+                ? CompletableFuture.completedFuture(Results.ok(changed)) : null));
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), held.candidate())).status());
+        assertEquals(before, story.read());
+        assertEquals(3, count("operation WHERE action='FEEDBACK'"));
+        unchanged(held);
+    }
+
+    @Test void wrongOrRejectedCandidateCannotInitiateReadyRecovery() {
+        var held = interruptedReady();
+        var siblingCandidate = retained(story.read().ordered().get(1).task());
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), siblingCandidate)).status());
+        ok(adoption.reject(ok(adoption.review(held.candidate()))));
+        reopen();
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), held.candidate())).status());
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), null)).status());
+        assertEquals(CandidateRecord.State.REJECTED, ok(adoption.review(held.candidate())).row().state());
+        assertEquals(3, count("operation WHERE action='FEEDBACK'"));
+        unchanged(held);
+    }
+
+    @Test void explicitRestoreRequiresTheOriginalInputsToRemainCompatible() {
+        var held = interruptedReady();
+        EvidenceProbe.text(runtime, session, Kind.CHARACTER, story.role, "林遥", "再次换装");
+        reopen();
+        assertEquals(BLOCKED, story.read().ordered().getFirst().state());
+        assertEquals(Status.FAILED, await(plans.restoreReady(held.task(), held.candidate())).status());
+        assertEquals(3, count("operation WHERE action='FEEDBACK'"));
+        unchanged(held);
+    }
+
+    @Test void concurrentExplicitRestoresShareOneReplacementBindingAndOneAppliedTransition() {
+        var held = interruptedReady();
+        var first = plans;
+        wire(runtime.plans());
+        var revision = story.read().revision();
+        var fromTask = first.restoreReady(held.task(), null);
+        var fromCandidate = plans.restoreReady(held.task(), held.candidate());
+        assertTrue(List.of(await(fromTask), await(fromCandidate)).stream().anyMatch(r -> r.status() == Status.OK));
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(held.task(), null)).step().state());
+        assertEquals(revision + 1, story.read().revision());
+        restored(held, revision);
+    }
+
+    @Test void restartWhileTheReplacementReadyIsStillUnsentReusesItsNewPointer() {
+        var held = interruptedReady();
+        var revision = story.read().revision();
+        wire(tap(UpdatePlanService.class, runtime.plans(), (m, a) -> {
+            if (!m.equals("feedback") || held.key().id().equals(((Write) a[0]).id())) return null;
+            requests.add(new Request((Write) a[0], (Feedback) a[1]));
+            return CompletableFuture.completedFuture(Results.fail(Code.PENDING));
+        }));
+        assertEquals(Status.UNKNOWN, await(plans.restoreReady(held.task(), null)).status());
+        var interrupted = requests.getLast();
+        assertNotEquals(held.key().id(), interrupted.write().id());
+        assertEquals(interrupted.write().id(), pointer(held.task()));
+        assertEquals(revision, interrupted.fact().expectedRevision());
+        reopen();
+        observe(null, runtime.commands(), runtime);
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(held.task(), held.candidate())).step().state());
+        sameRequest(interrupted, requests.getLast());
+        assertEquals(interrupted.write().id(), pointer(held.task()));
+        restored(held, revision);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -868,5 +1231,109 @@ class GenerationPlanIntegrationTest {
         states(DONE, BLOCKED);
         assertEquals(demo.page(), detail(demo.page()).info().current());
         assertEquals(demo.frame(), detail(demo.page()).effective().getFirst().input());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Fact.class, names = {"STARTED", "READY_TO_ACCEPT"})
+    void pageStartAndReadinessRecoverAcrossAnIndependentGeneration(Fact interrupted) {
+        var other = independentPlan();
+        var original = ok(plans.generate(local, preview(), id()));
+        var frame = adopt(original).versions().getFirst().saved();
+        var running = interrupted == Fact.STARTED ? null : ok(plans.startPage(page()));
+        observe(interrupted, runtime.commands(), runtime);
+        var answer = running == null ? await(plans.startPage(page())) : await(plans.pageReady(running));
+        assertEquals(Status.UNKNOWN, answer.status());
+        var held = requests.getLast();
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        var latest = story.read().revision();
+        assertEquals(held.fact().expectedRevision() + 2, latest);
+        var recovered = ok(plans.pageReady(ok(plans.startPage(page()))));
+        assertEquals(AWAITING_ACCEPTANCE, recovered.step().state());
+        assertEquals(List.of(new SlotChange(Position.TOP, demo.frame(), frame)), recovered.changes());
+        assertEquals(2, count("gen_plan_feedback WHERE step_id='" + story.replace.id() + "' AND fact='" + interrupted + "'"));
+        assertEquals(1, count("step_record WHERE step_id='" + story.replace.id() + "' AND fact='" + interrupted + "'"));
+        assertEquals(Status.FAILED, ok(runtime.commands().receipt(query(),
+                new OpKey(session.project(), Action.FEEDBACK, held.write().id()))).outcome().status());
+        assertEquals(0, count("operation WHERE action='REPLACE_SLOTS'"));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @Test void rejectionAfterReplacementBindingButBeforeFeedbackCommitCannotAdvanceTheStep() {
+        var held = interruptedReady();
+        var before = story.read();
+        var delayed = new CompletableFuture<Request>();
+        var release = new CompletableFuture<Result<Receipt>>();
+        wire(tap(UpdatePlanService.class, runtime.plans(), (method, args) -> {
+            if (!method.equals("feedback")) return null;
+            var fact = (Feedback) args[1];
+            if (fact.fact() != Fact.READY_TO_ACCEPT || fact.expectedRevision() != before.revision()) return null;
+            delayed.complete(new Request((Write) args[0], fact));
+            return release;
+        }));
+        var pending = plans.restoreReady(held.task(), held.candidate());
+        var request = await(delayed);
+        assertEquals(request.write().id(), pointer(held.task()));
+        ok(adoption.reject(ok(adoption.review(held.candidate()))));
+        release.complete(await(runtime.plans().feedback(request.write(), request.fact())));
+        assertNotEquals(Status.OK, await(pending).status());
+        assertEquals(before, story.read());
+        assertEquals(CandidateRecord.State.REJECTED, ok(adoption.review(held.candidate())).row().state());
+        assertEquals(0, count("step_record WHERE fact='READY_TO_ACCEPT' AND step_id='" + story.draw.id() + "'"));
+        assertEquals(2, count("gen_call"));
+    }
+
+    @Test void staleUnsentStartCanOnlyCloseTheOriginalReservationWithoutDispatchingIt() {
+        var other = independentPlan();
+        var task = cutBeforeCore(Fact.STARTED);
+        var original = requests.getFirst();
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        observe(null, runtime.commands(), runtime);
+        assertEquals(Status.FAILED, await(plans.resume(local, task)).status());
+        sameRequest(original, requests.getLast());
+        assertEquals(TaskState.FAILED, ok(local.status(task)).state());
+        assertEquals(READY, story.read().ordered().getFirst().state());
+        assertEquals(0, count("gen_send_intent WHERE task_id='" + task.value() + "'"));
+        assertEquals(1, count("gen_call"));
+        assertTrue(ok(plans.read(draw())).canGenerate(), "A fresh preview is required");
+    }
+
+    @Test void failedAdoptionCanFinishReportingAfterAnIndependentGenerationButMustStillBeDelivered() throws Exception {
+        var other = independentPlan();
+        var candidate = ok(plans.generate(local, preview(), id()));
+        var task = candidate.source().task();
+        var review = ok(adoption.review(candidate.source().candidate()));
+        OpKey failed;
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + project().resolve("panelweft.sqlite").toUri());
+             var ddl = db.createStatement()) {
+            ddl.execute("""
+                    CREATE TRIGGER interrupt_adopt BEFORE UPDATE OF state ON gen_candidate
+                    WHEN NEW.state='ADOPTED' BEGIN SELECT RAISE(ABORT,'injected'); END
+                    """);
+            var result = await(adoption.adopt(review, "原稿", "故障注入"));
+            assertEquals(Status.FAILED, result.outcome().status());
+            failed = result.key();
+            ddl.execute("DROP TRIGGER interrupt_adopt");
+        }
+        observe(Fact.FAILED, runtime.commands(), runtime);
+        assertEquals(Status.UNKNOWN, await(plans.failed(task, failed)).status());
+        wire(runtime.plans());
+        ok(plans.generate(local, siblingPreview(other), id()));
+        reopen();
+        var retainedReview = ok(adoption.review(candidate.source().candidate()));
+        var delivery = await(adoption.reconcile(retainedReview));
+        assertEquals(failed, delivery.key());
+        assertEquals(BLOCKED, ok(plans.failed(task, failed)).step().state());
+        assertEquals(2, count("gen_plan_feedback WHERE fact='FAILED' AND basis_id='" + failed.id().value() + "'"));
+        assertEquals(1, count("step_record WHERE step_id='" + story.draw.id() + "' AND fact='FAILED'"));
+        assertEquals(Status.FAILED, await(plans.restoreReady(task, null)).status());
+        assertTrue(await(adoption.acknowledge(delivery)));
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.restoreReady(task, null)).step().state());
+        adopt(candidate);
+        assertEquals(2, count("gen_call"));
+        assertEquals(1, count("generation_archive"));
     }
 }
