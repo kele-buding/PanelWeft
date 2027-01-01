@@ -8,7 +8,6 @@ import java.util.concurrent.ConcurrentMap;
 
 import org.panelweft.api.Code;
 import org.panelweft.api.OperationId;
-import org.panelweft.api.ProjectId;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.TaskId;
@@ -27,7 +26,9 @@ public final class TaskCoordinator {
     private final SendIntentCoordinator sends;
     private final GenerationRepository repository;
     private final ProjectTxSupport transactions;
-    private static final ConcurrentMap<ProjectId, TaskId> ACTIVE = new ConcurrentHashMap<>();
+    // Project storage binds exactly one session. A callback from an abandoned session must
+    // neither own nor release the new session's recovery slot.
+    private static final ConcurrentMap<Session, TaskId> ACTIVE = new ConcurrentHashMap<>();
 
     public TaskCoordinator(SubmissionService submissions, SendIntentCoordinator sends,
                            GenerationRepository repository, ProjectTxSupport transactions) {
@@ -55,7 +56,7 @@ public final class TaskCoordinator {
                                                          boolean recovery) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
-        TaskId active = ACTIVE.putIfAbsent(session.project(), taskId);
+        TaskId active = ACTIVE.putIfAbsent(session, taskId);
         if (active != null) {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.RESOURCE_BUSY,
                     active.equals(taskId) ? "该任务正在执行，不能重复派发"
@@ -65,11 +66,16 @@ public final class TaskCoordinator {
         try {
             result = recovery ? sends.recover(session, taskId) : sends.dispatch(session, taskId);
         } catch (RuntimeException failure) {
-            ACTIVE.remove(session.project(), taskId);
+            ACTIVE.remove(session, taskId);
             throw failure;
         }
-        result.whenComplete((ignored, failure) -> ACTIVE.remove(session.project(), taskId));
-        return result;
+        // A cancelled waiter must not release the slot while the callback can still run.
+        return result.whenComplete((ignored, failure) -> ACTIVE.remove(session, taskId))
+                .toCompletableFuture().minimalCompletionStage();
+    }
+
+    public boolean executing(Session session) {
+        return ACTIVE.containsKey(session);
     }
 
     public CompletionStage<Result<TaskView>> status(Session session, TaskId taskId) {

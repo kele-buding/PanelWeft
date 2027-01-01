@@ -42,7 +42,7 @@ public final class CandidateViewAssembler {
         }
         TaskInputRecord first = storedInputs.getFirst();
         if (first.useKind() != org.panelweft.api.Use.SOURCE
-                || !first.position().equals("shot")
+                || (task.planId() == null && !first.position().equals("shot"))
                 || !first.input().equals(task.shot())) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选来源分镜不一致");
         }

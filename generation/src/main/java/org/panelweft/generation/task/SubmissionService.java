@@ -18,6 +18,7 @@ import org.panelweft.api.Status;
 import org.panelweft.api.TaskId;
 import org.panelweft.api.Use;
 import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.store.PlanAttempts;
 import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.GenerationRepository;
@@ -109,9 +110,11 @@ public final class SubmissionService {
             return TaskResults.failed(Code.STATE_CONFLICT, "任务编号已存在");
         }
         Instant now = clock.instant();
+        var plan = preview.plan();
         TaskRecord task = new TaskRecord(
                 preview.taskId(), session.project(), operationId, TaskState.QUEUED,
-                null, null, preview.shot(), preview.originalFrame(), preview.endpoint(),
+                plan == null ? null : plan.plan().id(), plan == null ? null : plan.step().spec().id(),
+                preview.shot(), preview.originalFrame(), preview.endpoint(),
                 preview.settingRevision(), preview.prompt(), preview.parameters(),
                 preview.parameters().count(), 0, 0,
                 resolved.capability().capabilities().query(),
@@ -121,10 +124,16 @@ public final class SubmissionService {
                 AttemptRecord.Phase.PREPARED, AttemptRecord.RemoteOutcome.NOT_SENT,
                 AttemptRecord.DeliveryState.NOT_STARTED, operationId, now,
                 null, null, null, null, null, "等待发送", 0,
-                null, null, null, null, null, "NONE");
+                task.planId(), task.planStepId(), plan == null ? null : plan.plan().revision(),
+                plan == null ? null : new OperationId(java.util.UUID.randomUUID()), null, "NONE");
+        var conflict = repository.conflictingTask(session, task, expectedInputs(preview));
+        if (conflict != null) {
+            return TaskResults.failed(Code.STATE_CONFLICT, "相同请求仍待核对，请查看原任务", conflict.value().toString());
+        }
         if (!repository.insertConfirmation(session, task, expectedInputs(preview), attempt)) {
             return TaskResults.failed(Code.STATE_CONFLICT, "确认写入发生并发冲突");
         }
+        if (plan != null) PlanAttempts.queue(session, task);
         return TaskResults.ok(TaskViewMapper.view(task));
     }
 
@@ -141,6 +150,8 @@ public final class SubmissionService {
 
     private boolean matches(Session session, TaskRecord task, GenerationPreview preview) {
         return task.taskId().equals(preview.taskId())
+                && Objects.equals(task.planId(), preview.plan() == null ? null : preview.plan().plan().id())
+                && Objects.equals(task.planStepId(), preview.plan() == null ? null : preview.plan().step().spec().id())
                 && task.shot().equals(preview.shot())
                 && Objects.equals(task.originalFrame(), preview.originalFrame())
                 && task.prompt().equals(preview.prompt())
@@ -153,7 +164,8 @@ public final class SubmissionService {
     private static List<TaskInputRecord> expectedInputs(GenerationPreview preview) {
         List<TaskInputRecord> inputs = new ArrayList<>();
         inputs.add(new TaskInputRecord(preview.taskId(), 1, preview.shot(),
-                Use.SOURCE, "shot", null));
+                Use.SOURCE, preview.plan() == null ? "shot" : preview.plan().source().position(),
+                preview.plan() == null ? null : preview.plan().source().note()));
         int ordinal = 2;
         for (Link link : preview.selectedLinks()) {
             inputs.add(new TaskInputRecord(preview.taskId(), ordinal++, link.input(),

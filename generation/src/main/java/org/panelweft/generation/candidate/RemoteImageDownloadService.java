@@ -125,6 +125,9 @@ public final class RemoteImageDownloadService {
                     "远程图片领取身份无效，不能接管"));
         }
         return transactions.write(session, () -> {
+                    if (repository.hasOtherOpenAttempt(session, context.task().taskId())) {
+                        return CandidateResults.failed(Code.RESOURCE_BUSY, "请等待当前任务完成后再恢复下载");
+                    }
                     if (!repository.hasSuccessfulResponseEvidence(session,
                             context.task().taskId(), context.attempt().attemptNo())) {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
@@ -210,12 +213,11 @@ public final class RemoteImageDownloadService {
                         return CandidateResults.failed(Code.STATE_CONFLICT,
                                 "下载失败时任务尝试已结束或已切换");
                     }
-                    if (attempt.phase() != AttemptRecord.Phase.CLOSED
-                            && !repository.updateDelivery(session, context.task().taskId(),
-                            context.attempt().attemptNo(), attempt.phase(),
-                            AttemptRecord.Phase.DELIVERING,
-                            AttemptRecord.DeliveryState.FAILED_RETRYABLE, null, error,
-                            "图片下载失败，可重试；不会重新生成")) {
+                    if (!repository.updateAttemptAfterSend(session, context.task().taskId(),
+                            attempt.attemptNo(), attempt.phase(), AttemptRecord.Phase.DELIVERING,
+                            attempt.remoteOutcome(), AttemptRecord.DeliveryState.FAILED_RETRYABLE,
+                            null, attempt.externalJobId(), error, "图片下载失败，可恢复原图，不会重新生成",
+                            Math.incrementExact(attempt.fetchFailures()))) {
                         throw new IllegalStateException("download failure not updated");
                     }
                     if (!repository.updateTaskStatus(session, context.task().taskId(),

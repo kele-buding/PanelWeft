@@ -24,6 +24,9 @@ public final class JdkBailianTransport implements BailianTransport {
     public JdkBailianTransport(HttpClient client, Duration requestTimeout) {
         this.client = Objects.requireNonNull(client, "client");
         this.requestTimeout = Objects.requireNonNull(requestTimeout, "requestTimeout");
+        if (client.followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalArgumentException("Bailian transport must reject redirects");
+        }
         if (requestTimeout.isZero() || requestTimeout.isNegative()) {
             throw new IllegalArgumentException("invalid request timeout");
         }

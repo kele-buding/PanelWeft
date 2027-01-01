@@ -20,6 +20,7 @@ import org.panelweft.api.Code;
 import org.panelweft.api.Endpoint;
 import org.panelweft.api.Media;
 import org.panelweft.api.Mode;
+import org.panelweft.api.Parameters;
 import org.panelweft.api.Status;
 import org.panelweft.api.Unit;
 import org.panelweft.generation.store.AttemptRecord;
@@ -76,11 +77,13 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                                                  BailianModelProfile profile,
                                                  CredentialGuard credentials) {
         CompletableFuture<ProviderResult> result = new CompletableFuture<>();
-        AtomicBoolean started = new AtomicBoolean();
+        // Claim the one-shot grant for either the transport or a terminal credential failure.
+        // A late callback after a rejected or failed borrow must never start a request.
+        AtomicBoolean claimed = new AtomicBoolean();
         CompletionStage<org.panelweft.api.Result<Unit>> borrowed;
         try {
             borrowed = credentials.use(endpoint, secret -> {
-                if (!started.compareAndSet(false, true)) {
+                if (!claimed.compareAndSet(false, true)) {
                     result.completeExceptionally(callFailure(true, Code.PROVIDER_UNAVAILABLE,
                             "CREDENTIAL_REUSE", "凭据借用异常"));
                     return;
@@ -114,9 +117,10 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                 }
             });
         } catch (RuntimeException failure) {
-            result.completeExceptionally(callFailure(started.get(),
-                    Code.CREDENTIAL_UNAVAILABLE,
-                    "CREDENTIAL", "凭据借用失败"));
+            if (claimed.compareAndSet(false, true)) {
+                result.completeExceptionally(callFailure(false, Code.CREDENTIAL_UNAVAILABLE,
+                        "CREDENTIAL", "凭据借用失败"));
+            }
             return result;
         }
         borrowed.whenComplete((used, failure) -> {
@@ -124,24 +128,48 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                 return;
             }
             if (failure != null) {
-                if (!started.get()) {
+                if (claimed.compareAndSet(false, true)) {
                     result.completeExceptionally(callFailure(false, Code.CREDENTIAL_UNAVAILABLE,
                             "CREDENTIAL", "凭据借用失败"));
                 }
                 return;
             }
             if (used == null || used.status() != Status.OK) {
-                if (!started.get()) {
+                if (claimed.compareAndSet(false, true)) {
                     result.completeExceptionally(callFailure(false, Code.CREDENTIAL_UNAVAILABLE,
                             "CREDENTIAL", "凭据不可用"));
                 }
-            } else if (!started.get()) {
+            } else if (claimed.compareAndSet(false, true)) {
                 result.completeExceptionally(callFailure(false, Code.CREDENTIAL_UNAVAILABLE,
                         "CREDENTIAL", "凭据未提供"));
             }
             // If the callback already started the request, its HTTP outcome completes the result.
         });
         return result;
+    }
+
+    /** Keep preview and transport validation identical. No network or credentials involved. */
+    public static void validateOutput(BailianModelProfile profile, Parameters parameters) {
+        Integer count = parameters.count();
+        if (count != null && count != 1) {
+            throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_COUNT",
+                    "首版一次只允许请求一张图片");
+        }
+        String aspect = parameters.aspect();
+        if (aspect != null && !aspect.isBlank()) {
+            throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_ASPECT",
+                    "首版百炼适配不发送未核实的画幅字段");
+        }
+        Integer width = parameters.width();
+        Integer height = parameters.height();
+        if (width != null) {
+            long pixels = (long) width * height;
+            if (pixels < profile.minOutputPixels() || pixels > profile.maxOutputPixels()
+                    || !((long) width * 8 >= height && (long) height * 8 >= width)) {
+                throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_SIZE",
+                        "尺寸不在当前模型已核实的范围内");
+            }
+        }
     }
 
     private String buildBody(ProviderRequest request, BailianModelProfile profile) {
@@ -155,27 +183,10 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         content.addObject().put("text", request.prompt());
 
         ObjectNode parameters = root.putObject("parameters");
-        Integer count = request.parameters().count();
-        if (count != null && count != 1) {
-            throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_COUNT",
-                    "首版一次只允许请求一张图片");
-        }
+        validateOutput(profile, request.parameters());
         parameters.put("n", 1);
-        String aspect = request.parameters().aspect();
-        if (aspect != null && !aspect.isBlank()) {
-            throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_ASPECT",
-                    "首版百炼适配不发送未核实的画幅字段");
-        }
-        Integer width = request.parameters().width();
-        Integer height = request.parameters().height();
-        if (width != null) {
-            long pixels = (long) width * height;
-            if (pixels < profile.minOutputPixels() || pixels > profile.maxOutputPixels()
-                    || !((long) width * 8 >= height && (long) height * 8 >= width)) {
-                throw callFailure(false, Code.INVALID_ARGUMENT, "UNSUPPORTED_SIZE",
-                        "尺寸不在当前模型已核实的范围内");
-            }
-            parameters.put("size", width + "*" + height);
+        if (request.parameters().width() != null) {
+            parameters.put("size", request.parameters().width() + "*" + request.parameters().height());
         }
         // The first release keeps the confirmed prompt stable: no hidden enhancement/thinking.
         if (profile.supportsPromptExtend()) {
@@ -304,8 +315,14 @@ public final class BailianImageProvider implements ImageProviderAdapter {
             return null;
         }
         JsonNode value = root.get(field);
-        return value != null && value.isTextual() && !value.asText().isBlank()
-                ? value.asText() : null;
+        if (value == null || !value.isTextual() || value.asText().isBlank()) return null;
+        // Identifiers and error codes are persisted and shown in task details. Never retain free
+        // text (e.g. an echoed Authorization header), paths or key-shaped strings here.
+        String token = value.asText();
+        if (!token.matches("[A-Za-z0-9_.:-]{1,128}") || token.toLowerCase(Locale.ROOT).contains("sk-")) {
+            return "code".equals(field) ? "PROVIDER_ERROR" : null;
+        }
+        return token;
     }
 
     private static Integer integer(JsonNode node, String field) {
@@ -318,6 +335,19 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         }
         long result = value.asLong();
         return result >= 0 && result <= Integer.MAX_VALUE ? (int) result : null;
+    }
+
+    /** Validate a settings selection without building a request or borrowing a credential. */
+    public static boolean supports(Endpoint endpoint) {
+        if (endpoint == null || endpoint.mode() != Mode.REAL || BailianModels.find(endpoint.model()).isEmpty()) {
+            return false;
+        }
+        try {
+            endpointUri(endpoint);
+            return true;
+        } catch (ProviderCallException rejected) {
+            return false;
+        }
     }
 
     private static URI endpointUri(Endpoint endpoint) {

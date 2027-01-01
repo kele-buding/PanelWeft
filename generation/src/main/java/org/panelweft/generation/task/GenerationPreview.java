@@ -6,6 +6,7 @@ import java.util.UUID;
 
 import org.panelweft.api.Endpoint;
 import org.panelweft.api.Link;
+import org.panelweft.generation.plan.PlanContext;
 import org.panelweft.api.Parameters;
 import org.panelweft.api.Ref;
 import org.panelweft.api.Session;
@@ -32,7 +33,18 @@ public record GenerationPreview(
         long settingRevision,
         long testedCapabilityRevision,
         String costNotice,
-        ProbeView capability) {
+        ProbeView capability,
+        PlanContext plan) {
+
+    public GenerationPreview(TaskId taskId, UUID previewId, Session session, Ref shot,
+                             List<Link> selectedLinks, Ref originalFrame, String prompt,
+                             List<PromptSegment> promptSegments, String userPrompt, Endpoint endpoint,
+                             Parameters parameters, long settingRevision, long testedCapabilityRevision,
+                             String costNotice, ProbeView capability) {
+        this(taskId, previewId, session, shot, selectedLinks, originalFrame, prompt, promptSegments,
+                userPrompt, endpoint, parameters, settingRevision, testedCapabilityRevision,
+                costNotice, capability, null);
+    }
 
     public GenerationPreview {
         Objects.requireNonNull(taskId, "taskId");

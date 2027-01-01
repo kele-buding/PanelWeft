@@ -63,15 +63,18 @@ public final class ContextDraftService {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.INVALID_ARGUMENT,
                     "生成入口必须提供已保存分镜的精确版本"));
         }
-        if (entry.plan() != null || entry.step() != null) {
+        var plan = draft.plan();
+        if (plan == null ? entry.plan() != null : !entry.equals(plan.entry()) || !plan.canGenerate()
+                || !plan.shot().equals(entry.exact()) || !plan.originalFrame().equals(draft.originalFrame())
+                || !plan.selectedLinks().equals(draft.selectedLinks())) {
             return CompletableFuture.completedFuture(TaskResults.failed(Code.INVALID_ARGUMENT,
-                    "计划内生成将在后续任务接入，当前拒绝带计划上下文的入口"));
+                    "计划生成必须核实当前步骤并使用计划指定的原稿与输入"));
         }
-        Result<List<Link>> ordered = orderLinks(draft.selectedLinks());
+        Result<List<Link>> ordered = orderLinks(draft.selectedLinks(), plan == null ? "shot" : plan.source().position());
         if (ordered.status() != Status.OK) {
             return CompletableFuture.completedFuture(TaskResults.copyFailure(ordered));
         }
-        PreviewRegistry.PreviewRequest request = previews.begin(entry.session(), entry.exact());
+        PreviewRegistry.PreviewRequest request = previews.begin(entry.session(), entry.exact(), entry.step());
         return resolve(entry.session(), draft.endpointId(), entry.exact(), ordered.value(),
                 draft.originalFrame(), draft.userPrompt(), draft.parameters())
                 .thenApply(result -> {
@@ -87,7 +90,7 @@ public final class ContextDraftService {
                             draft.parameters(), resolved.setting().revision(),
                             resolved.setting().revision(),
                             costNotice(resolved.capability().capabilities()),
-                            resolved.capability());
+                            resolved.capability(), plan);
                     if (!previews.register(request, preview)) {
                         return TaskResults.failed(Code.STALE_QUERY,
                                 "预览请求已被更新的操作取代");
@@ -239,7 +242,7 @@ public final class ContextDraftService {
         return TaskResults.ok(detail);
     }
 
-    private static Result<List<Link>> orderLinks(List<Link> selectedLinks) {
+    private static Result<List<Link>> orderLinks(List<Link> selectedLinks, String sourcePosition) {
         List<Link> ordered = new ArrayList<>();
         Set<String> positions = new HashSet<>();
         for (Link link : selectedLinks) {
@@ -249,7 +252,7 @@ public final class ContextDraftService {
             if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
             }
-            if (link.position().isBlank() || link.position().equals("shot")
+            if (link.position().isBlank() || link.position().equals(sourcePosition)
                     || !positions.add(link.position())
                     || link.sourceNovel() != null || link.chapterIndex() != null) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "生成输入位置或来源非法");

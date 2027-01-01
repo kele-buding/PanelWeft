@@ -7,6 +7,9 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -19,6 +22,7 @@ import org.panelweft.api.AssetQueryService;
 import org.panelweft.api.Code;
 import org.panelweft.api.Detail;
 import org.panelweft.api.Kind;
+import org.panelweft.api.Mode;
 import org.panelweft.api.PlatformService;
 import org.panelweft.api.Query;
 import org.panelweft.api.Ref;
@@ -31,12 +35,14 @@ import org.panelweft.api.TextContent;
 import org.panelweft.api.Unit;
 import org.panelweft.api.Use;
 import org.panelweft.generation.api.TaskState;
+import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.provider.CredentialGuard;
 import org.panelweft.generation.provider.ConnectionService;
 import org.panelweft.generation.provider.ImageProviderAdapter;
 import org.panelweft.generation.provider.ProviderCallException;
 import org.panelweft.generation.provider.ProviderRequest;
 import org.panelweft.generation.provider.ProviderResult;
+import org.panelweft.generation.provider.ProbeView;
 import org.panelweft.generation.store.AttemptRecord;
 import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.CallRecord;
@@ -59,21 +65,50 @@ public final class SendIntentCoordinator {
     private final AssetQueryService assets;
     private final ConnectionService connections;
     private final CredentialGuard credentials;
-    private final ImageProviderAdapter provider;
+    private final Map<Mode, ImageProviderAdapter> providers;
+    private volatile Function<TaskId, CompletionStage<Result<Unit>>> planGuard;
+    private record Received(Session session, AttemptContext context, UUID intent, Instant started,
+                            ProviderResult result) {}
+    private final AtomicReference<Received> pending = new AtomicReference<>();
     private final Clock clock;
 
     public SendIntentCoordinator(GenerationRepository repository, ProjectTxSupport transactions,
                                  PlatformService platform, AssetQueryService assets,
                                  ConnectionService connections, CredentialGuard credentials,
                                  ImageProviderAdapter provider, Clock clock) {
+        this(repository, transactions, platform, assets, connections, credentials,
+                Map.of(provider.mode(), provider), clock);
+    }
+
+    public SendIntentCoordinator(GenerationRepository repository, ProjectTxSupport transactions,
+                                 PlatformService platform, AssetQueryService assets,
+                                 ConnectionService connections, CredentialGuard credentials,
+                                 Map<Mode, ImageProviderAdapter> providers, Clock clock) {
         this.repository = Objects.requireNonNull(repository, "repository");
         this.transactions = Objects.requireNonNull(transactions, "transactions");
         this.platform = Objects.requireNonNull(platform, "platform");
         this.assets = Objects.requireNonNull(assets, "assets");
         this.connections = Objects.requireNonNull(connections, "connections");
         this.credentials = Objects.requireNonNull(credentials, "credentials");
-        this.provider = Objects.requireNonNull(provider, "provider");
+        this.providers = Map.copyOf(providers);
+        this.providers.forEach((mode, adapter) -> {
+            if (mode != adapter.mode()) throw new IllegalArgumentException("provider mode mismatch");
+        });
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    public void planGuard(Function<TaskId, CompletionStage<Result<Unit>>> guard) {
+        planGuard = Objects.requireNonNull(guard);
+    }
+
+    public boolean hasPendingResult() {
+        return pending.get() != null;
+    }
+
+    public boolean hasPendingResult(Session session, TaskId task) {
+        Received unsaved = pending.get();
+        return unsaved != null && session.equals(unsaved.session())
+                && task.equals(unsaved.context().task().taskId());
     }
 
     public CompletionStage<Result<DispatchOutcome>> dispatch(Session session, TaskId taskId) {
@@ -101,15 +136,20 @@ public final class SendIntentCoordinator {
                         return completed(TaskResults.failed(Code.STATE_CONFLICT,
                                 "任务不在可派发状态"));
                     }
-                    if (provider.mode() != context.task().endpoint().mode()) {
-                        return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE,
-                                "没有匹配服务模式的图像适配器"));
+                    if (hasPendingResult()) {
+                        return completed(TaskResults.failed(Code.RESOURCE_BUSY, "请先核对尚未保存的原响应"));
                     }
                     return preflight(session, context).thenCompose(preflight -> {
                         if (preflight.status() != Status.OK) {
                             return failBeforeSend(session, context, preflight);
                         }
-                        return prepareAndSend(session, context);
+                        if (context.task().planId() == null) return prepareAndSend(session, context, preflight.value());
+                        var guard = planGuard;
+                        if (guard == null) return completed(TaskResults.failed(Code.STATE_CONFLICT,
+                                "计划步骤未接入，请从增量更新计划核实启动结果"));
+                        return guard.apply(taskId).thenCompose(ready -> ready.status() == Status.OK
+                                ? prepareAndSend(session, context, preflight.value())
+                                : completed(TaskResults.copyFailure(ready)));
                     });
                 })
                 .exceptionally(failure -> TaskResults.<DispatchOutcome>storageFailure(failure));
@@ -129,8 +169,16 @@ public final class SendIntentCoordinator {
                     }
                     AttemptContext context = inspected.value();
                     if (context.intents().isEmpty()) {
-                        return completed(TaskResults.failed(Code.STATE_CONFLICT,
-                                "没有可恢复的发送意图"));
+                        if (context.task().planId() == null && context.task().state() == TaskState.QUEUED
+                                && context.attempt().phase() == AttemptRecord.Phase.PREPARED) {
+                            return failBeforeSend(session, context, TaskResults.failed(Code.STATE_CONFLICT,
+                                    "已核对为未启动，请重新预览确认"));
+                        }
+                        return completed(TaskResults.failed(Code.STATE_CONFLICT, "没有可恢复的发送意图"));
+                    }
+                    var unsaved = pending.get();
+                    if (unsaved != null && hasPendingResult(session, taskId)) {
+                        return recoverReceived(session, context, unsaved);
                     }
                     return handleExisting(session, context);
                 })
@@ -166,12 +214,12 @@ public final class SendIntentCoordinator {
                 "任务已有发送记录，不会自动重发"));
     }
 
-    private CompletionStage<Result<ServiceSetting>> preflight(Session session,
+    private CompletionStage<Result<ProbeView>> preflight(Session session,
                                                                AttemptContext context) {
         Query query = new Query(session, UUID.randomUUID());
         return platform.settings().thenCompose(settings -> {
             if (settings.status() != Status.OK) {
-                return completed(TaskResults.<ServiceSetting>copyFailure(settings));
+                return completed(TaskResults.<ProbeView>copyFailure(settings));
             }
             ServiceSetting current = settings.value().stream()
                     .filter(candidate -> candidate.endpoint().id()
@@ -188,19 +236,19 @@ public final class SendIntentCoordinator {
             if (!current.enabled()) {
                 return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE, "服务未启用"));
             }
-            if (provider.mode() != current.endpoint().mode()) {
+            if (!providers.containsKey(current.endpoint().mode())) {
                 return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE,
                         "没有匹配服务模式的图像适配器"));
             }
             return connections.readyForDispatch(current).thenCompose(ready -> {
                 if (ready.status() != Status.OK) {
-                    return completed(TaskResults.<ServiceSetting>copyFailure(ready));
+                    return completed(TaskResults.<ProbeView>copyFailure(ready));
                 }
                 return validateCurrentContext(query, context).thenApply(valid -> {
                     if (valid.status() != Status.OK) {
                         return TaskResults.copyFailure(valid);
                     }
-                    return TaskResults.ok(current);
+                    return TaskResults.ok(ready.value());
                 });
             });
         }).exceptionally(failure -> TaskResults.storageFailure(failure));
@@ -213,7 +261,8 @@ public final class SendIntentCoordinator {
             return completed(TaskResults.failed(Code.INVALID_ARGUMENT, "任务缺少生成输入"));
         }
         TaskInputRecord first = inputs.getFirst();
-        if (first.useKind() != Use.SOURCE || !first.position().equals("shot")
+        if (first.useKind() != Use.SOURCE
+                || (context.task().planId() == null && !first.position().equals("shot"))
                 || !first.input().equals(context.task().shot())) {
             return completed(TaskResults.failed(Code.INVALID_ARGUMENT, "任务来源输入不一致"));
         }
@@ -378,7 +427,7 @@ public final class SendIntentCoordinator {
     }
 
     private CompletionStage<Result<DispatchOutcome>> prepareAndSend(Session session,
-                                                                    AttemptContext context) {
+                                                                    AttemptContext context, ProbeView proof) {
         UUID intentId = UUID.randomUUID();
         UUID candidateId = UUID.randomUUID();
         Instant createdAt = clock.instant();
@@ -424,19 +473,21 @@ public final class SendIntentCoordinator {
                                     return completed(TaskResults
                                             .<DispatchOutcome>copyFailure(claimed));
                                 }
-                                return invokeProvider(session, context, intentId, startedAt);
+                                return invokeProvider(session, context, intentId, startedAt, proof);
                             });
                 });
     }
 
     private CompletionStage<Result<DispatchOutcome>> invokeProvider(
-            Session session, AttemptContext context, UUID intentId, Instant startedAt) {
+            Session session, AttemptContext context, UUID intentId, Instant startedAt, ProbeView proof) {
         ProviderRequest request = new ProviderRequest(intentId, context.task().taskId(),
                 context.attempt().attemptNo(), context.task().endpoint(),
                 context.task().prompt(), context.task().parameters());
         CompletionStage<ProviderResult> call;
         try {
-            call = provider.submit(request, credentials);
+            var provider = providers.get(request.endpoint().mode());
+            var guard = request.endpoint().mode() == Mode.REAL ? credentials.boundTo(proof) : credentials;
+            call = Objects.requireNonNull(provider.submit(request, guard));
         } catch (RuntimeException failure) {
             call = CompletableFuture.failedFuture(failure);
         }
@@ -446,27 +497,64 @@ public final class SendIntentCoordinator {
                         return failedAfterProvider(session, context, intentId,
                                 providerCall.failure());
                     }
-                    return completedProviderResult(session, context, intentId, startedAt,
-                            providerCall.result());
+                    if (providerCall.result() == null) return failedAfterProvider(session, context,
+                            intentId, new IllegalStateException("missing provider result"));
+                    var received = new Received(session, context, intentId, startedAt, providerCall.result());
+                    if (!pending.compareAndSet(null, received)) {
+                        return completed(TaskResults.unknown("原响应待核对，禁止重复派发"));
+                    }
+                    return saveReceived(received);
                 });
     }
 
-    private CompletionStage<Result<DispatchOutcome>> completedProviderResult(
-            Session session, AttemptContext context, UUID intentId, Instant startedAt,
-            ProviderResult result) {
+    /** Recover only the exact response already received in this session after an uncertain write. */
+    private CompletionStage<Result<DispatchOutcome>> recoverReceived(
+            Session session, AttemptContext context, Received received) {
+        var intent = context.intents().getFirst();
+        if (!intent.intentId().equals(received.intent())
+                || context.attempt().attemptNo() != received.context().attempt().attemptNo()
+                || !intent.payloadDigest().equals(payloadDigest(context.task(), context.inputs()))) {
+            return completed(TaskResults.unknown("原响应与当前尝试不符，请核对"));
+        }
+        if (intent.state() == SendIntentRecord.State.SENDING) return saveReceived(received);
+        if (intent.state() != SendIntentRecord.State.CONFIRMED_SENT) {
+            return completed(TaskResults.unknown("原响应未能核对"));
+        }
+        return transactions.read(session, () -> {
+            var call = repository.findCallByIntent(session, received.intent());
+            if (call == null || !call.taskId().equals(context.task().taskId())
+                    || call.attemptNo() != intent.attemptNo()
+                    || call.remoteOutcome() != received.result().remoteOutcome()
+                    || !Objects.equals(call.providerRequestId(), received.result().providerRequestId())) {
+                return TaskResults.unknown("未核实原调用，不会重发");
+            }
+            pending.compareAndSet(received, null);
+            return call.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED
+                    ? TaskResults.ok(new DispatchOutcome(TaskViewMapper.view(context.task()),
+                            received.result().images(), received.result().remoteImages()))
+                    : TaskResults.failed(Code.STATE_CONFLICT, "已核实原调用，请查看任务状态");
+        });
+    }
+
+    private CompletionStage<Result<DispatchOutcome>> saveReceived(Received received) {
+        Session session = received.session();
+        AttemptContext context = received.context();
+        UUID intentId = received.intent();
+        Instant startedAt = received.started();
+        ProviderResult result = received.result();
         Instant now = clock.instant();
         AttemptRecord.Phase attemptPhase = switch (result.remoteOutcome()) {
-            case SUCCEEDED, ACCEPTED -> AttemptRecord.Phase.RESPONSE_RECEIVED;
-            case FAILED, CANCELLED, UNKNOWN, NOT_SENT -> AttemptRecord.Phase.CLOSED;
+            case SUCCEEDED -> AttemptRecord.Phase.RESPONSE_RECEIVED;
+            case ACCEPTED, FAILED, CANCELLED, UNKNOWN, NOT_SENT -> AttemptRecord.Phase.CLOSED;
         };
         AttemptRecord.DeliveryState delivery = result.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED
                 ? AttemptRecord.DeliveryState.RETRIEVING
                 : AttemptRecord.DeliveryState.NOT_STARTED;
         TaskState nextState = switch (result.remoteOutcome()) {
-            case SUCCEEDED, ACCEPTED -> TaskState.RUNNING;
+            case SUCCEEDED -> TaskState.RUNNING;
             case FAILED -> TaskState.FAILED;
             case CANCELLED -> TaskState.CANCELLED;
-            case UNKNOWN, NOT_SENT -> TaskState.UNCERTAIN;
+            case ACCEPTED, UNKNOWN, NOT_SENT -> TaskState.UNCERTAIN;
         };
         String taskMessage = result.message() == null || result.message().isBlank()
                 ? switch (result.remoteOutcome()) {
@@ -485,7 +573,12 @@ public final class SendIntentCoordinator {
                 result.errorCode(), startedAt, now, now, result.inputTokens(),
                 result.outputTokens(), result.totalTokens(), result.reportedImageCount(),
                 result.costAmount(), result.currency(), result.usageSource());
-        return transactions.write(session, () -> {
+        return transactions.<Result<TaskView>>write(session, () -> {
+                    TaskRecord current = repository.findTask(session, context.task().taskId());
+                    if (current == null || current.currentAttemptNo() != context.attempt().attemptNo()
+                            || current.state() != TaskState.RUNNING) {
+                        return TaskResults.failed(Code.STALE_QUERY, "迟到响应不属于当前运行尝试");
+                    }
                     if (!repository.updateIntentAfterSend(session, intentId,
                             SendIntentRecord.State.SENDING,
                             SendIntentRecord.State.CONFIRMED_SENT, result.sendEvidence(), now,
@@ -523,15 +616,18 @@ public final class SendIntentCoordinator {
                             throw new IllegalStateException("remote image reference not inserted");
                         }
                     }
-                    return TaskResults.ok(Unit.DONE);
+                    return TaskResults.ok(TaskViewMapper.view(repository.findTask(session, current.taskId())));
                 }, saved -> saved.status() == Status.OK)
                 .thenCompose(saved -> {
                     if (saved.status() != Status.OK) {
+                        if (saved.problem().code() == Code.STALE_QUERY) pending.compareAndSet(received, null);
                         return completed(TaskResults.<DispatchOutcome>copyFailure(saved));
                     }
+                    pending.compareAndSet(received, null);
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED) {
-                        return currentOutcome(session, context.task().taskId(), result.images(),
-                                result.remoteImages());
+                        return completed(TaskResults.ok(new DispatchOutcome(
+                                saved.value(),
+                                result.images(), result.remoteImages())));
                     }
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.FAILED) {
                         return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE,
@@ -577,6 +673,11 @@ public final class SendIntentCoordinator {
             String errorCode, String message, Result<DispatchOutcome> visible) {
         Instant now = clock.instant();
         return transactions.write(session, () -> {
+                    var current = repository.findTask(session, context.task().taskId());
+                    if (current == null || current.currentAttemptNo() != context.attempt().attemptNo()
+                            || current.state() != TaskState.RUNNING) {
+                        return TaskResults.failed(Code.STALE_QUERY, "迟到回调不属于当前运行尝试");
+                    }
                     if (!repository.updateIntentAfterSend(session, intentId,
                             SendIntentRecord.State.SENDING, intentState, evidence, now,
                             errorCode, message)) {
@@ -595,22 +696,10 @@ public final class SendIntentCoordinator {
                     }
                     return TaskResults.ok(Unit.DONE);
                 }, result -> result.status() == Status.OK)
-                .thenApply(saved -> visible);
+                .thenApply(saved -> saved.status() == Status.OK ? visible : TaskResults.copyFailure(saved));
     }
 
-    private CompletionStage<Result<DispatchOutcome>> currentOutcome(
-            Session session, TaskId taskId, List<org.panelweft.generation.provider.RawImage> images,
-            List<org.panelweft.generation.provider.RemoteImage> remoteImages) {
-        return transactions.read(session, () -> {
-            TaskRecord task = repository.findTask(session, taskId);
-            return task == null
-                    ? TaskResults.<DispatchOutcome>failed(Code.PERSISTENCE_ERROR, "任务记录缺失")
-                    : TaskResults.ok(new DispatchOutcome(TaskViewMapper.view(task), images,
-                    remoteImages));
-        }).exceptionally(TaskResults::storageFailure);
-    }
-
-    private static String payloadDigest(TaskRecord task, List<TaskInputRecord> inputs) {
+    static String payloadDigest(TaskRecord task, List<TaskInputRecord> inputs) {
         StringBuilder value = new StringBuilder()
                 .append(task.taskId().value()).append('|')
                 .append(task.endpoint().id()).append('|')
