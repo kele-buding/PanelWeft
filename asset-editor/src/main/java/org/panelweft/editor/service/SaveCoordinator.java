@@ -32,10 +32,12 @@ import org.panelweft.api.Receipt;
 import org.panelweft.api.Ref;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
+import org.panelweft.api.ShotOrder;
 import org.panelweft.api.Status;
 import org.panelweft.api.StructureService;
 import org.panelweft.api.Unit;
 import org.panelweft.api.Write;
+import org.panelweft.editor.model.PlanMode;
 import org.panelweft.editor.model.PendingCheck;
 import org.panelweft.editor.model.SaveAttempt;
 import org.panelweft.editor.model.SavePhase;
@@ -76,6 +78,27 @@ public final class SaveCoordinator implements AutoCloseable {
             return operation != null && operation.submitted() != null
                     && operation.submitted().draft().equals(draftId());
         }
+
+        /**
+         * Whether a definite save failure still protects the same manuscript (same draft,
+         * same edit sequence and same content). Used before reporting READY_TO_ACCEPT.
+         */
+        default Result<Unit> recoveryEligible(SaveAttempt failed) {
+            if (failed == null || failed.submitted() == null) {
+                return EditorResults.failed(Code.STATE_CONFLICT, "缺少原保存记录");
+            }
+            if (!draftId().equals(failed.submitted().draft()) || sequence() != failed.snapshotSeq()) {
+                return EditorResults.failed(Code.STATE_CONFLICT, "原稿已有新输入，不能恢复受限重存");
+            }
+            Result<Edit> encoded = encode(sequence());
+            if (encoded.status() != Status.OK) {
+                return EditorResults.failed(Code.STATE_CONFLICT, "原稿当前不可用，不能恢复受限重存");
+            }
+            if (failed.snapshot() != null && !sameEdit(encoded.value(), failed.snapshot())) {
+                return EditorResults.failed(Code.STATE_CONFLICT, "原稿内容已变化，不能恢复受限重存");
+            }
+            return EditorResults.ok(Unit.DONE);
+        }
     }
 
     private enum Intent { FRESH, CONFIRM, REBASE }
@@ -88,7 +111,7 @@ public final class SaveCoordinator implements AutoCloseable {
     private final AssetCommandService commands;
     private final StructureService structures;
     private final ProjectService projects;
-    private final DraftCoordinator drafts;
+    private final DraftSink drafts;
     private final UiScheduler ui;
     private final BooleanSupplier alive;
     private final Runnable listener;
@@ -105,15 +128,17 @@ public final class SaveCoordinator implements AutoCloseable {
     private Problem lastProblem;
     private boolean closed;
     private Problem ackProblem;
+    private PlanStepHandoff planStep;
+    private CompletableFuture<Result<Receipt>> revalidating;
 
     public SaveCoordinator(Session session, AssetCommandService commands, ProjectService projects,
-                           DraftCoordinator drafts, UiScheduler ui, BooleanSupplier alive, Runnable listener) {
+                           DraftSink drafts, UiScheduler ui, BooleanSupplier alive, Runnable listener) {
         this(session, commands, null, projects, drafts, ui, alive, listener);
     }
 
     /** Structure-backed saves (SAVE_NOVEL / SAVE_SHOTS) go through the same four-state path. */
     public SaveCoordinator(Session session, AssetCommandService commands, StructureService structures,
-                           ProjectService projects, DraftCoordinator drafts, UiScheduler ui,
+                           ProjectService projects, DraftSink drafts, UiScheduler ui,
                            BooleanSupplier alive, Runnable listener) {
         this.session = Objects.requireNonNull(session, "session");
         this.commands = commands;
@@ -141,6 +166,17 @@ public final class SaveCoordinator implements AutoCloseable {
     public boolean hasPendingAck() { return !pendingAcks.isEmpty(); }
     public Set<OpKey> pendingAcknowledgements() { return Set.copyOf(pendingAcks.keySet()); }
     public boolean closed() { return closed; }
+    public PlanStepHandoff planStep() { return planStep; }
+
+    /** Panel and workbench saves stay consistent: a non-started or blocked plan step forbids both. */
+    public boolean planAllowsSave() {
+        return planStep == null || planStep.canSave();
+    }
+
+    /** Attaches the manual plan-step context; a null handoff means ordinary editing. */
+    public void attachPlanStep(PlanStepHandoff handoff) {
+        if (!closed) this.planStep = handoff;
+    }
 
     /** PendingPanel must leave this key with its editor until application and delivery finish. */
     public boolean ownsPending(PendingOperation operation) {
@@ -236,6 +272,77 @@ public final class SaveCoordinator implements AutoCloseable {
             if (sameConfirmation(inFlight, intent, target, check)) return inFlight.future();
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "已有保存在途"));
         }
+        if (revalidating != null) {
+            return revalidating;
+        }
+        if (planStep != null && planStep.planContext() && planStep.mode() != PlanMode.EXITED) {
+            if (planStep.feedbackUnknown()) {
+                return EditorResults.completed(new Result<>(Status.UNKNOWN, null,
+                        EditorResults.problem(Code.PENDING, "计划反馈结果待核对，请只核对原操作", null)));
+            }
+            if (!planStep.canSave()) {
+                return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT,
+                        planStep.blockReason() == null ? "计划步骤当前不可保存" : planStep.blockReason()));
+            }
+            long frozenSeq = target.sequence();
+            Result<Edit> preview = target.encode(frozenSeq);
+            if (preview.status() != Status.OK) {
+                lastProblem = preview.problem();
+                changed();
+                return EditorResults.completed(new Result<Receipt>(preview.status(), null, preview.problem()));
+            }
+            Edit previewEdit = check != null && check.attempt().snapshot() != null
+                    && intent == Intent.REBASE ? check.attempt().snapshot() : preview.value();
+            Ref rebaseTo = rebase == null ? null : rebase.current();
+            var gate = new CompletableFuture<Result<Receipt>>();
+            revalidating = gate;
+            CompletionStage<Result<UUID>> checked;
+            try {
+                checked = planStep.revalidate(target.draftId(), frozenSeq, previewEdit, rebaseTo);
+            } catch (RuntimeException failure) {
+                checked = EditorResults.completedFailure(Code.STATE_CONFLICT);
+            }
+            EditorResults.guard(checked).whenComplete((stepResult, error) -> ui.run(() -> {
+                if (revalidating == gate) revalidating = null;
+                if (!live()) {
+                    gate.complete(EditorResults.failed(Code.SESSION_INVALID));
+                    return;
+                }
+                if (stepResult == null || stepResult.status() != Status.OK) {
+                    Result<Receipt> failed = stepResult == null
+                            ? EditorResults.failed(Code.STATE_CONFLICT, "计划步骤复验失败")
+                            : new Result<>(stepResult.status(), null, stepResult.problem());
+                    gate.complete(failed);
+                    return;
+                }
+                if (pendingUnknown.get(target.draftId()) != null || inFlight != null) {
+                    gate.complete(EditorResults.failed(Code.STATE_CONFLICT, "稿件状态已变化，请重新保存"));
+                    return;
+                }
+                if (target.sequence() != frozenSeq
+                        || intent != Intent.REBASE && !sameCurrentSnapshot(target, frozenSeq, previewEdit)
+                        || check != null && check != pendingCheck) {
+                    gate.complete(EditorResults.failed(Code.STATE_CONFLICT, "稿件或核对状态已变化，请重新保存"));
+                    return;
+                }
+                CompletionStage<Result<Receipt>> dispatched = proceed(intent, target, rebase, check, stepResult.value());
+                dispatched.whenComplete((result, failure) -> {
+                    if (failure != null) gate.complete(EditorResults.failed(Code.STATE_CONFLICT, "保存未完成"));
+                    else gate.complete(result);
+                });
+            }));
+            return gate;
+        }
+        return proceed(intent, target, rebase, check, null);
+    }
+
+    private static boolean sameCurrentSnapshot(Target target, long sequence, Edit expected) {
+        Result<Edit> now = target.encode(sequence);
+        return now.status() == Status.OK && Objects.equals(now.value(), expected);
+    }
+
+    private CompletionStage<Result<Receipt>> proceed(Intent intent, Target target, Rebase rebase,
+                                                     PendingCheck check, UUID stepId) {
         long sequence = target.sequence();
         DraftMark mark = new DraftMark(target.draftId(), sequence);
         Edit snapshot;
@@ -305,7 +412,7 @@ public final class SaveCoordinator implements AutoCloseable {
             sequence = mark.sequence();
         }
         OperationId opId = new OperationId(UUID.randomUUID());
-        Write write = new Write(session, opId, evidence, mark, null);
+        Write write = new Write(session, opId, evidence, mark, stepId);
         attempt = new SaveAttempt(opId, target.action(), mark, write, snapshot, sequence, check);
         inFlight = attempt;
         status = SaveStatus.SAVING;
@@ -345,6 +452,13 @@ public final class SaveCoordinator implements AutoCloseable {
                     return;
                 }
                 stage = structures.saveNovel(attempt.write(), edit);
+            } else if (attempt.action() == Action.SAVE_SHOTS && attempt.snapshot() instanceof ShotOrder order) {
+                if (structures == null) {
+                    ui.run(() -> onResult(target, attempt,
+                            EditorResults.failed(Code.INVALID_ARGUMENT, "不支持分镜保存"), false));
+                    return;
+                }
+                stage = structures.saveShots(attempt.write(), order);
             } else {
                 ui.run(() -> onResult(target, attempt,
                         EditorResults.failed(Code.INVALID_ARGUMENT, "不支持的保存类型"), false));
@@ -426,6 +540,10 @@ public final class SaveCoordinator implements AutoCloseable {
                 status = SaveStatus.FAILED;
                 lastProblem = result.problem();
                 finishTerminal(attempt, result, fromLookup);
+                if (attempt.write().step() != null && planStep != null) {
+                    planStep.beginRecovery(attempt);
+                    planStep.recoverAfterSaveFailure(attempt, target::recoveryEligible);
+                }
                 attempt.completer().complete(result);
             }
             case UNKNOWN -> {
@@ -460,6 +578,9 @@ public final class SaveCoordinator implements AutoCloseable {
         }
         acknowledge(attempt, Status.OK, fromLookup);
         rememberCompleted(attempt.key());
+        if (attempt.write().step() != null && planStep != null) {
+            planStep.onSaveCommitted(attempt);
+        }
         changed();
         attempt.completer().complete(result);
     }
@@ -703,6 +824,10 @@ public final class SaveCoordinator implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        if (revalidating != null) {
+            revalidating.complete(EditorResults.failed(Code.SESSION_INVALID));
+            revalidating = null;
+        }
         for (var key : new ArrayList<>(deliveryWaiters.keySet())) {
             completeDelivery(key, EditorResults.failed(Code.SESSION_INVALID));
         }
@@ -710,5 +835,21 @@ public final class SaveCoordinator implements AutoCloseable {
             future.complete(EditorResults.failed(Code.SESSION_INVALID));
         }
         verifications.clear();
+    }
+
+    /** Same edit ignoring a FRAME draft's session-scoped preparation token. */
+    private static boolean sameEdit(Edit first, Edit second) {
+        if (Objects.equals(first, second)) return true;
+        if (first instanceof AssetEdit a && second instanceof AssetEdit b
+                && a.kind() == org.panelweft.api.Kind.FRAME && b.kind() == org.panelweft.api.Kind.FRAME) {
+            return Objects.equals(a.base(), b.base())
+                    && Objects.equals(a.baseLinkRevision(), b.baseLinkRevision())
+                    && Objects.equals(a.name(), b.name())
+                    && Objects.equals(a.content(), b.content())
+                    && Objects.equals(a.inputs(), b.inputs())
+                    && Objects.equals(a.sourceNote(), b.sourceNote())
+                    && Objects.equals(a.changeNote(), b.changeNote());
+        }
+        return false;
     }
 }

@@ -61,7 +61,7 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
         Session session = target.session();
         var create = new MenuButton("新建", Icon.PLUS.node());
         create.setId("library-new");
-        for (Kind kind : java.util.List.of(Kind.CHARACTER, Kind.SCENE, Kind.PROP)) {
+        for (Kind kind : java.util.List.of(Kind.CHARACTER, Kind.SCENE, Kind.PROP, Kind.SCRIPT, Kind.SHOT)) {
             var item = new MenuItem("新建" + org.panelweft.editor.ui.EditorText.kind(kind), Icon.kind(kind).node());
             item.setOnAction(e -> openNew(opener, alive, session, kind));
             create.getItems().add(item);
@@ -104,10 +104,10 @@ public final class LibraryToolPaneProvider implements ToolPaneProvider {
 
     private void openNew(NewDraftOpener opener, AtomicBoolean alive, Session session, Kind kind) {
         if (session == null || !alive.get()) return;
-        opener.openSettings(session, kind).whenComplete((result, error) -> {
+        opener.openNew(session, kind).whenComplete((result, error) -> {
             ui.run(() -> {
                 if (!alive.get() || result != null && result.status() == org.panelweft.api.Status.OK) return;
-                workbench.notifyUser("未能打开新建设定",
+                workbench.notifyUser("未能打开新建编辑页",
                         result == null ? Optional.empty() : Optional.ofNullable(result.problem()));
             });
         });

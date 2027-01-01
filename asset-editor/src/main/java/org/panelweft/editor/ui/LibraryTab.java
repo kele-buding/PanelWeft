@@ -562,7 +562,8 @@ public final class LibraryTab implements WorkspaceTab {
     }
 
     private static boolean isEditableKind(Kind kind) {
-        return kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.PROP || kind == Kind.NOVEL;
+        return kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.PROP || kind == Kind.NOVEL
+                || kind == Kind.SCRIPT || kind == Kind.SHOT;
     }
 
     /**

@@ -36,7 +36,7 @@ import org.panelweft.editor.runtime.UiScheduler;
  * protection and restore/discard. It never interprets business content and never
  * issues formal writes; a formal save pauses new put starts until its terminal result.
  */
-public final class DraftCoordinator implements AutoCloseable {
+public final class DraftCoordinator implements DraftSink, AutoCloseable {
     public static final long DEFAULT_DEBOUNCE_MS = 800;
     public static final long DEFAULT_MAX_INTERVAL_MS = 5_000;
 
@@ -416,6 +416,15 @@ public final class DraftCoordinator implements AutoCloseable {
             changed();
             return CompletableFuture.completedFuture(DraftRebase.REUSED);
         }
+        // Core's DraftHandoff auto-rebases an in-flight newer draft at the same mark, keeping
+        // the saved base but writing linkRevision 0. Recognize that exact content/base and
+        // restage it under a fresh sequence with the controller's current link revision.
+        if (storedSeq == request.sequence() && sameRebasedContent(stored.edit(), request.after())) {
+            lastHead = stored.head();
+            lastStoredSnapshot = stored.edit();
+            lastAckedSequence = Math.max(lastAckedSequence, storedSeq);
+            return stageAfterStored(request, storedSeq);
+        }
 
         boolean known = (storedSeq == request.sequence() && sameStoredEdit(stored.edit(), request.before()))
                 || (stored.head().equals(lastHead) && sameStoredEdit(stored.edit(), lastStoredSnapshot));
@@ -497,6 +506,16 @@ public final class DraftCoordinator implements AutoCloseable {
         return false;
     }
 
+    /** Same stored content/base as the rebound edit, differing only in the link revision snapshot. */
+    private static boolean sameRebasedContent(Edit stored, Edit rebound) {
+        if (!(stored instanceof AssetEdit a) || !(rebound instanceof AssetEdit b)) return false;
+        return a.kind() == b.kind() && Objects.equals(a.base(), b.base())
+                && Objects.equals(a.name(), b.name()) && Objects.equals(a.content(), b.content())
+                && Objects.equals(a.inputs(), b.inputs())
+                && Objects.equals(a.sourceNote(), b.sourceNote())
+                && Objects.equals(a.changeNote(), b.changeNote());
+    }
+
     /** Removes an untouched sequence-0 placeholder created by NewDraftOpener when the tab closes. */
     public CompletionStage<Result<Unit>> discardPlaceholder() {
         if (closed) return EditorResults.completedFailure(Code.SESSION_INVALID);
@@ -512,6 +531,12 @@ public final class DraftCoordinator implements AutoCloseable {
                     }
                     return CompletableFuture.completedFuture(result);
                 }));
+    }
+
+    /** Reserve a sibling draft's occupied mark without adopting, writing or discarding its content. */
+    void reserveSequence(long occupied) {
+        if (dirty || closed || inFlight != null) throw new IllegalStateException("草稿通道已开始编辑");
+        sequence = Math.max(sequence, occupied);
     }
 
     /** Installs a restored draft snapshot; it stays dirty relative to the formal version. */

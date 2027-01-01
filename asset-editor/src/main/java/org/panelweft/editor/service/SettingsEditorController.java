@@ -182,6 +182,9 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     public CompletionStage<Void> loading() { return loadDone; }
     public Problem loadProblem() { return loadProblem; }
     public boolean saving() { return saves.status() == SaveStatus.SAVING; }
+    public boolean leaveBlocked() {
+        return saving() || hasPendingUnknown() || saves.acknowledging() || saves.hasPendingAck();
+    }
     /** True while this editor should be addressed by its draft id (new/restored draft before first save). */
     public boolean draftIdentity() { return draftIdentity; }
     public RebasePreview rebasePreview() { return rebasePreview; }
@@ -190,7 +193,8 @@ public final class SettingsEditorController implements SaveCoordinator.Target, A
     public boolean canSave() {
         return !closed && dirty() && !state.readOnly() && !hasPendingUnknown()
                 && pendingCheck() == null && !saving() && state.kind() != null
-                && NewDraftIntentCache.isSettings(state.kind()) && !drafts.conflict();
+                && NewDraftIntentCache.isSettings(state.kind()) && !drafts.conflict()
+                    && saves.planAllowsSave();
     }
 
     /** Editable-form permission: read-only history and closed state block input; saving/UNKNOWN do not. */

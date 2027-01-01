@@ -19,7 +19,7 @@ public final class NewDraftIntentCache {
 
     public DraftId register(Kind kind) {
         if (disposed) throw new IllegalStateException("编辑器模块已释放");
-        if (!isSettings(kind)) throw new IllegalArgumentException("只支持设定类型");
+        if (!isCreatable(kind)) throw new IllegalArgumentException("只支持设定、脚本或分镜类型");
         var id = new DraftId(UUID.randomUUID());
         intents.put(id, kind);
         return id;
@@ -54,5 +54,10 @@ public final class NewDraftIntentCache {
         return Objects.equals(kind, Kind.CHARACTER)
                 || Objects.equals(kind, Kind.SCENE)
                 || Objects.equals(kind, Kind.PROP);
+    }
+
+    /** Kinds that can be created from the library tool pane as a new draft. */
+    public static boolean isCreatable(Kind kind) {
+        return isSettings(kind) || Objects.equals(kind, Kind.SCRIPT) || Objects.equals(kind, Kind.SHOT);
     }
 }

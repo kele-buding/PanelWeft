@@ -10,7 +10,9 @@ import org.panelweft.api.Code;
 import org.panelweft.api.DraftId;
 import org.panelweft.api.DraftMark;
 import org.panelweft.api.DraftService;
+import org.panelweft.api.Edit;
 import org.panelweft.api.Kind;
+import org.panelweft.api.ShotOrder;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
@@ -50,9 +52,18 @@ public final class NewDraftOpener {
 
     /** Stages an empty settings draft and asks the workbench to open its EDIT location. */
     public CompletionStage<Result<DraftId>> openSettings(Session session, Kind kind) {
+        return openNew(session, kind);
+    }
+
+    /**
+     * Stages an empty placeholder draft (settings/script AssetEdit or an empty SHOT order)
+     * and asks the workbench to open its EDIT location. The placeholder only satisfies the
+     * route check; the editor keeps the same DraftId for its first real edit.
+     */
+    public CompletionStage<Result<DraftId>> openNew(Session session, Kind kind) {
         if (session == null) return EditorResults.completedFailure(Code.SESSION_INVALID);
-        if (!NewDraftIntentCache.isSettings(kind)) {
-            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "只支持设定类型"));
+        if (!NewDraftIntentCache.isCreatable(kind)) {
+            return EditorResults.completed(EditorResults.failed(Code.INVALID_ARGUMENT, "只支持设定、脚本或分镜类型"));
         }
         DraftId draft;
         try {
@@ -60,8 +71,13 @@ public final class NewDraftOpener {
         } catch (IllegalStateException disposed) {
             return EditorResults.completed(EditorResults.failed(Code.STATE_CONFLICT, "编辑器模块已释放"));
         }
-        var initial = new AssetEdit(kind, null, null, "", new TextContent("", "", ""),
-                List.of(), null, null, null);
+        Edit initial;
+        if (kind == Kind.SHOT) {
+            initial = new ShotOrder(0, List.of(), List.of(), null);
+        } else {
+            initial = new AssetEdit(kind, null, null, "", new TextContent("", "", ""),
+                    List.of(), null, null, null);
+        }
         var mark = new DraftMark(draft, 0);
         CompletionStage<Result<org.panelweft.api.DraftHead>> putStage;
         try {

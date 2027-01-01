@@ -346,7 +346,7 @@ class TabLifecycleTest {
     }
 
     @Test
-    void planStepEditLocationIsBlockedUntilHandoffIsImplemented() {
+    void planStepEditLocationOpensWithBlockedHandoffWhenPlanIsUnavailable() {
         var fixture = new InMemoryContractFixture();
         var session = fixture.reset();
         var workbench = new RecordingWorkbench();
@@ -361,12 +361,17 @@ class TabLifecycleTest {
         var target = new Location(View.EDIT, session, summary.id(), summary.current(), null, null,
                 null, null, null, null, UUID.randomUUID(), UUID.randomUUID());
         var tab = (EditTab) provider.create(target);
-        assertTrue(tab.planBlocked());
-        assertNull(tab.controller());
-        assertFalse(tab.dirty());
-        assertTrue(tab.enabled().isEmpty(), "计划步骤未接入前不开放保存，避免绕过 Write.step");
-        assertEquals(Leave.CLEAN, tab.requestLeave().toCompletableFuture().join().value());
-        assertEquals(Status.FAILED, tab.execute(TabAction.SAVE).toCompletableFuture().join().status());
+        assertNotNull(tab.handoff());
+        assertEquals(org.panelweft.editor.model.PlanMode.BLOCKED, tab.handoff().mode(),
+                "计划读取失败时阻断保存但保留查看/暂存");
+        assertNotNull(tab.controller());
+        tab.controller().onNameChanged("小安");
+        assertTrue(tab.enabled().isEmpty(), "计划上下文不可保存时不开放保存，避免绕过 Write.step");
+        var blocked = tab.execute(TabAction.SAVE).toCompletableFuture().join();
+        assertEquals(Status.FAILED, blocked.status());
+        assertEquals(org.panelweft.api.Code.STATE_CONFLICT, blocked.problem().code());
+        tab.chooseLeave(Leave.CANCEL);
+        assertEquals(Leave.CANCEL, tab.requestLeave().toCompletableFuture().join().value());
         tab.close();
     }
 

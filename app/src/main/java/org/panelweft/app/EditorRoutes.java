@@ -15,7 +15,8 @@ final class EditorRoutes {
     record Target(Location location, boolean historical) {}
 
     static boolean editable(Kind kind) {
-        return kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.PROP || kind == Kind.NOVEL;
+        return kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.PROP || kind == Kind.NOVEL
+                || kind == Kind.SCRIPT || kind == Kind.SHOT;
     }
 
     static CompletionStage<Result<Target>> resolve(ProjectRuntime runtime, Location at) {

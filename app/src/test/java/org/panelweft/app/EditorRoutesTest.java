@@ -70,8 +70,12 @@ class EditorRoutesTest {
             assertTrue(ViewRegistry.sameTab(manager, preview));
             assertEquals(View.HISTORY, EditorRoutes.resolve(exact, kind, v2).location().view());
         }
-        for (var kind : List.of(Kind.SCRIPT, Kind.SHOT, Kind.CHAPTER, Kind.PAGE)) {
+        for (var kind : List.of(Kind.CHAPTER, Kind.PAGE)) {
             assertEquals(EvidenceViews.at(View.HISTORY, session, v1), EditorRoutes.resolve(exact, kind, v1).location());
+        }
+        for (var kind : List.of(Kind.SCRIPT, Kind.SHOT)) {
+            assertEquals(View.EDIT, EditorRoutes.resolve(exact, kind, v1).location().view(),
+                    "A's D5~D6 editors own SCRIPT/SHOT routes");
         }
         var other = new Session(session.project(), new SessionId(randomUUID()));
         assertFalse(ViewRegistry.sameTab(manager, EvidenceViews.at(View.LIBRARY, other, v1)));

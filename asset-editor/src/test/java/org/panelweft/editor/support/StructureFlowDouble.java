@@ -121,9 +121,16 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
     private static final class NovelAsset {
         final AssetId id;
         final List<NovelVersion> versions = new ArrayList<>();
+        Ref currentOverride;
 
         NovelAsset(AssetId id) { this.id = id; }
-        NovelVersion current() { return versions.getLast(); }
+        NovelVersion current() {
+            if (currentOverride != null) {
+                NovelVersion pinned = find(currentOverride);
+                if (pinned != null) return pinned;
+            }
+            return versions.getLast();
+        }
         NovelVersion find(Ref ref) {
             return versions.stream().filter(v -> v.ref.equals(ref)).findFirst().orElse(null);
         }
@@ -183,9 +190,18 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
         if (novel == null) throw new IllegalArgumentException("unknown novel");
         var old = novel.find(novelBase);
         var ref = new Ref(novel.id, new VersionId(UUID.randomUUID()));
+        novel.currentOverride = null;
         novel.versions.add(new NovelVersion(ref, novel.versions.size() + 1L, name,
                 source == null ? old.source : source, entries, null, null));
         return ref;
+    }
+
+    /** Moves the novel's independent current pointer to an existing version without adding one. */
+    public Ref switchNovelCurrent(Ref version) {
+        var novel = novelsByAsset.get(version.asset());
+        if (novel == null || novel.find(version) == null) throw new IllegalArgumentException("unknown novel version");
+        novel.currentOverride = version;
+        return version;
     }
 
     public ChapterEntry entry(Ref chapterRef) {
@@ -201,6 +217,14 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
 
     public Ref currentNovel(Ref anyVersion) {
         return novelsByAsset.get(anyVersion.asset()).current().ref;
+    }
+
+    /** Current Ref of any chapter or novel asset known to this double. */
+    public Ref current(AssetId asset) {
+        NovelAsset novel = novelsByAsset.get(asset);
+        if (novel != null) return novel.current().ref;
+        ChapterAsset chapter = chaptersByAsset.get(asset);
+        return chapter == null ? null : chapter.current().ref;
     }
 
     public String novelSource(Ref anyVersion) {
@@ -363,7 +387,7 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
                 bindings.add(new Binding(chapter.local(), version.ref, 1));
                 members.add(new Member(chapter, version.ref, version.ref, true));
                 entries.add(new ChapterEntry(version.ref, chapter.title().strip()));
-                changedNames.add(new ChangedName(chapter.title().strip(), null));
+                changedNames.add(new ChangedName(chapter.title().strip(), null, asset.id));
                 continue;
             }
             if (chapter.original() != null) {
@@ -390,7 +414,7 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
             }
             members.add(new Member(chapter, exact, chapter.base(), appended));
             entries.add(new ChapterEntry(exact, chapter.title().strip()));
-            if (!same) changedNames.add(new ChangedName(chapter.title().strip(), chapter.base().asset()));
+            if (!same) changedNames.add(new ChangedName(chapter.title().strip(), chapter.base().asset(), null));
         }
         if (!remaining.keySet().equals(edit.removed())) {
             return EditorResults.failed(Code.INVALID_ARGUMENT, "移除集合与旧成员不一致");
@@ -402,6 +426,7 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
             for (ChangedName changed : changedNames) {
                 for (ChapterAsset other : chaptersByAsset.values()) {
                     if (changed.baseAsset() != null && changed.baseAsset().equals(other.id)) continue;
+                    if (changed.newAsset() != null && changed.newAsset().equals(other.id)) continue;
                     if (other.current().title.equalsIgnoreCase(changed.name())) {
                         if (!matches.contains(other.current().ref)) matches.add(other.current().ref);
                     }
@@ -422,13 +447,14 @@ public final class StructureFlowDouble implements StructureService, AssetQuerySe
         }
         var ref = new Ref(novel.id, new VersionId(UUID.randomUUID()));
         long number = novel.versions.size() + 1L;
+        novel.currentOverride = null;
         novel.versions.add(new NovelVersion(ref, number, edit.name().strip(), baseVersion.source, entries,
                 note(edit.sourceNote()), note(edit.changeNote())));
         bindings.addFirst(new Binding(rootLocal, ref, number));
         return EditorResults.ok(receipt(write, bindings, true));
     }
 
-    private record ChangedName(String name, AssetId baseAsset) { }
+    private record ChangedName(String name, AssetId baseAsset, AssetId newAsset) { }
 
     private static boolean bookChanged(NovelVersion base, NovelEdit edit, List<Member> members) {
         if (!base.name.equals(edit.name().strip()) || base.entries.size() != members.size()) return true;

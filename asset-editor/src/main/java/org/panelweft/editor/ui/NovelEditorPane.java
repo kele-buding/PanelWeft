@@ -45,6 +45,8 @@ public final class NovelEditorPane extends VBox {
     private final Button save;
     private final Button confirmDuplicate;
     private final Button rebase;
+    private final Button keepM;
+    private final Button adoptC;
     private final Button cancelCheck;
     private final Button verify;
     private final Button retryAck;
@@ -61,6 +63,8 @@ public final class NovelEditorPane extends VBox {
         save = Ui.button("保存", Icon.SAVE, () -> run(controller.save()));
         confirmDuplicate = Ui.button("确认同名并继续", Icon.CHECK, () -> run(controller.confirmDuplicate()));
         rebase = Ui.button("重定基准后继续", Icon.REFRESH, () -> run(controller.rebaseAndSave()));
+        keepM = Ui.button("保留组合版 M", Icon.UNDO, this::keepCombinationVersion);
+        adoptC = Ui.button("采用章当前版 C", Icon.CHECK, this::adoptCurrentVersion);
         cancelCheck = Ui.button("取消核对", Icon.CLOSE, () -> {
             controller.cancelCheck();
             refresh();
@@ -125,8 +129,9 @@ public final class NovelEditorPane extends VBox {
         var actions = EditorLayout.actions(addChapter, moveUp, moveDown, cancelReorder, removeChapter);
         actions.visibleProperty().bind(addChapter.disabledProperty().not());
         actions.managedProperty().bind(actions.visibleProperty());
-        var saveActions = EditorLayout.actions(confirmDuplicate, rebase, cancelCheck, verify, retryAck);
+        var saveActions = EditorLayout.actions(confirmDuplicate, rebase, keepM, adoptC, cancelCheck, verify, retryAck);
         saveActions.visibleProperty().bind(confirmDuplicate.visibleProperty().or(rebase.visibleProperty())
+                .or(keepM.visibleProperty()).or(adoptC.visibleProperty())
                 .or(cancelCheck.visibleProperty()).or(verify.visibleProperty()).or(retryAck.visibleProperty()));
         saveActions.managedProperty().bind(saveActions.visibleProperty());
         var chapterEditor = new VBox(6, EditorLayout.field("章节标题", chapterTitleField), bodyArea);
@@ -200,6 +205,24 @@ public final class NovelEditorPane extends VBox {
         refresh();
     }
 
+    private void keepCombinationVersion() {
+        ChapterDraft selected = selectedChapter();
+        if (selected == null || selected.isNew()) {
+            workbench.notifyUser("请先选择需要保留组合版 M 的已有章节", Optional.empty());
+            return;
+        }
+        run(controller.keepCombinationVersion(selected.local()));
+    }
+
+    private void adoptCurrentVersion() {
+        ChapterDraft selected = selectedChapter();
+        if (selected == null || selected.isNew()) {
+            workbench.notifyUser("请先选择需要采用当前版 C 的已有章节", Optional.empty());
+            return;
+        }
+        run(controller.adoptCurrentVersion(selected.local()));
+    }
+
     private void notify(org.panelweft.api.Problem problem) {
         if (problem == null) return;
         workbench.notifyUser(EditorText.describe(problem), Optional.of(problem));
@@ -255,6 +278,10 @@ public final class NovelEditorPane extends VBox {
                     || check.problem().code() == Code.STRUCTURE_CONFLICT);
             rebase.setVisible(versionConflict);
             rebase.setManaged(versionConflict);
+            keepM.setVisible(versionConflict);
+            keepM.setManaged(versionConflict);
+            adoptC.setVisible(versionConflict);
+            adoptC.setManaged(versionConflict);
             cancelCheck.setVisible(check != null);
             cancelCheck.setManaged(check != null);
             verify.setVisible(controller.hasPendingUnknown());
