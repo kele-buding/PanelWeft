@@ -37,7 +37,8 @@ class GenerationMigrationTest {
             "d861771ba01fd6a2b11dfcdf3532b6022deb8698d96497bccf3bd2c5199c07c9",
             "fae4146aec3d43bd34ee2cbf7cc9f3194b33360d73fdc407fd9e536435e992c5",
             "1367b03cba736382d2fb79bfe0e5098000e8dbf557e9959c0221318c6f659103",
-            "d97a56250bd0eb621062fa198590f21b720351c530fab685acc2f91f94e319e9");
+            "d97a56250bd0eb621062fa198590f21b720351c530fab685acc2f91f94e319e9",
+            "c60a513499581f6218ef86fe0ff5b405e6ea528b45d0e35b47b51e7bf892d9e6");
     private final GenerationRepository repository = new GenerationRepository();
     private final ProjectId project = new ProjectId(randomUUID());
     private final TaskId task = new TaskId(randomUUID());
@@ -48,15 +49,15 @@ class GenerationMigrationTest {
     private record History(TaskRecord task, AttemptRecord attempt, SendIntentRecord intent, CallRecord call,
                            CandidateRecord candidate, Receipt receipt) {}
 
-    @ParameterizedTest @ValueSource(ints = {1, 2})
+    @ParameterizedTest @ValueSource(ints = {1, 4, 5})
     void int16UpgradeAndReopenPreserveRegisteredCandidateAndOriginals(int version) throws Exception {
         var directory = root.resolve("历史项目");
         var home = root.resolve("catalog");
-        var v1 = new VersionOne();
+        var historical = new Historical(version);
         History original;
         String owner;
         byte[] bytes;
-        try (var runtime = version == 1 ? ProjectRuntime.assemble(home, v1) : ProjectRuntime.production(home)) {
+        try (var runtime = version == 5 ? ProjectRuntime.production(home) : ProjectRuntime.assemble(home, historical)) {
             value(runtime.create(new CreateProject(project, new OperationId(randomUUID()), directory, "历史", null)));
             var session = value(runtime.open(null, project, directory)).session();
             var member = new ShotMember(new DraftId(randomUUID()), null, null, new AssetEdit(Kind.SHOT,
@@ -71,7 +72,7 @@ class GenerationMigrationTest {
             var preview = value(local.execute(session, b -> b.preview(entry, draft)));
             if (version == 1) {
                 value(local.execute(session, b -> b.submit(preview, confirmation)));
-                retainV1(runtime, v1.transactions, preview, directory);
+                retainV1(runtime, historical.transactions, preview, directory);
             } else {
                 value(local.execute(session, b -> b.generate(preview, confirmation)));
             }
@@ -81,14 +82,14 @@ class GenerationMigrationTest {
             value(runtime.close(session));
         }
         var initial = applied(directory);
-        assertEquals(version == 1 ? CHECKSUMS.subList(0, 1) : CHECKSUMS,
+        assertEquals(CHECKSUMS.subList(0, version),
                 initial.stream().map(Applied::checksum).toList());
         List<Applied> upgraded = null;
         for (int pass = 0; pass < 2; pass++) {
             try (var runtime = ProjectRuntime.production(home)) {
                 var session = value(runtime.open(null, project, directory)).session();
                 var backups = directory.resolve("backups");
-                if (version == 1) {
+                if (version < 5) {
                     try (var files = Files.list(backups)) {
                         var copies = files.filter(Files::isDirectory).toList();
                         assertEquals(1, copies.size());
@@ -98,7 +99,7 @@ class GenerationMigrationTest {
                     assertTrue(Files.notExists(backups));
                 }
                 var now = applied(directory);
-                assertEquals(List.of(1, 2, 3, 4), now.stream().map(Applied::version).toList());
+                assertEquals(List.of(1, 2, 3, 4, 5), now.stream().map(Applied::version).toList());
                 assertEquals(CHECKSUMS, now.stream().map(Applied::checksum).toList());
                 assertEquals(initial, now.subList(0, initial.size()));
                 if (pass == 0) upgraded = now;
@@ -188,11 +189,13 @@ class GenerationMigrationTest {
         return bytes;
     }
 
-    /** Register only V1 while keeping the real participant, project writer and service bindings. */
-    private static final class VersionOne implements GenerationModule {
+    /** Register the original prefix while keeping the real participant, project writer and service bindings. */
+    private static final class Historical implements GenerationModule {
+        private final int version;
+        Historical(int version) { this.version = version; }
         private final ProjectGeneration module = new ProjectGeneration();
         private ProjectTxSupport transactions;
-        @Override public List<Migration> migrations() { return List.of(GenerationSchema.migrations().getFirst()); }
+        @Override public List<Migration> migrations() { return GenerationSchema.migrations().subList(0, version); }
         @Override public CandidateParticipant participant() { return module.participant(); }
         @Override public GenerationPort connect(Services services) {
             transactions = new ProjectTxSupport(services.transactions());

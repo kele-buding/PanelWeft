@@ -72,13 +72,26 @@ public final class PlanWorkflow {
 
         boolean matches(PlanContext context) {
             var step = context.step();
-            if (!task.taskId().equals(step.task()) || !Objects.equals(step.attempt(), attempt.attemptNo())
-                    || !task.originalFrame().equals(context.originalFrame())) return false;
+            return task.taskId().equals(step.task()) && Objects.equals(step.attempt(), attempt.attemptNo())
+                    && matchesInputs(context);
+        }
+
+        boolean matchesInputs(PlanContext context) {
+            if (!task.originalFrame().equals(context.originalFrame())) return false;
             var expected = new ArrayList<Link>();
             expected.add(context.source());
             expected.addAll(context.selectedLinks());
             return expected.equals(inputs.stream().map(input -> new Link(input.input(), input.useKind(),
                     input.position(), input.note(), null, null)).toList());
+        }
+
+        boolean failedWithoutResult() {
+            return attempt.phase() == CLOSED && (task.state() == TaskState.FAILED || task.state() == TaskState.CANCELLED)
+                    && Set.of(AttemptRecord.RemoteOutcome.NOT_SENT, AttemptRecord.RemoteOutcome.FAILED,
+                            AttemptRecord.RemoteOutcome.CANCELLED).contains(attempt.remoteOutcome())
+                    && (candidate == null || candidate.state() == CandidateRecord.State.EXPECTED
+                    && candidate.resourceId() == null && candidate.downloadedSha256() == null
+                    && candidate.retainOperationId() == null && candidate.preparationId() == null);
         }
 
         boolean unsent() {
@@ -126,13 +139,26 @@ public final class PlanWorkflow {
         return tx.write(session, () -> PlanAttempts.claimStart(session, attempt), claimed -> claimed)
                 .thenCompose(claimed -> {
                     var start = attempt.startFeedbackOperationId();
-                    if (!claimed) return steps.lookup(start, attempt.planStepId());
                     var feedback = new Feedback(attempt.planId(), attempt.planStepId(), attempt.planRevisionSeen(),
                             Fact.STARTED, attempt.taskId(), attempt.attemptNo(), null, null);
-                    return steps.send(start, feedback);
+                    if (claimed) return steps.send(start, feedback);
+                    if (!"START_REQUESTED".equals(attempt.feedbackState())) {
+                        return steps.lookup(start, attempt.planStepId());
+                    }
+                    return read(bound.entry(session)).thenCompose(current -> {
+                        if (current.status() != Status.OK) {
+                            return current.problem().code() == Code.STATE_CONFLICT ? stale() : unresolved();
+                        }
+                        var context = current.value();
+                        boolean valid = context.plan().revision() == feedback.expectedRevision()
+                                && context.step().state() == READY && context.step().task() == null
+                                && attempt.taskId().equals(context.task()) && bound.matchesInputs(context);
+                        return steps.recover(start, feedback, valid);
+                    });
                 }).thenCompose(outcome -> {
                     if (outcome.status() == Status.UNKNOWN) return unresolved();
                     if (outcome.status() == Status.OK) return running(bound);
+                    if (outcome.problem().code() == Code.STALE_QUERY) return failure(outcome);
                     return read(bound.entry(session)).thenCompose(rechecked -> {
                         if (rechecked.status() != Status.OK || rechecked.value().step().task() != null) {
                             return failure(outcome);
@@ -197,11 +223,8 @@ public final class PlanWorkflow {
                                 return true;
                             }, changed -> changed).thenApply(ignored -> result);
                         }
-                        if (bound != null && (bound.task().state() == TaskState.CANCELLED
-                                || bound.task().state() == TaskState.FAILED)
-                                && bound.attempt().remoteOutcome() != AttemptRecord.RemoteOutcome.UNKNOWN
-                                && bound.attempt().remoteOutcome() != AttemptRecord.RemoteOutcome.SUCCEEDED) {
-                            return terminal(bound).thenApply(ignored -> result);
+                        if (bound != null && bound.failedWithoutResult()) {
+                            return terminal(bound, null).thenApply(ignored -> result);
                         }
                         return completedFuture(result);
                     });
@@ -220,37 +243,16 @@ public final class PlanWorkflow {
                 if (reply.status() != Status.OK) return failure(reply);
                 var context = reply.value();
                 if (!bound.matches(context)) return reject("原任务、输入或尝试与计划不符");
-                var prior = bound.attempt().readyFeedbackOperationId();
-                if (prior == null) return reportReady(context, bound);
-                // Never replace a pending operation just because another step changed the plan revision.
-                return steps.lookup(prior, bound.attempt().planStepId()).thenCompose(found -> {
-                    if (found.status() == Status.UNKNOWN) return failure(found);
-                    if (prior.equals(PlanSteps.key(context, Fact.READY_TO_ACCEPT, null))) {
-                        return found.status() == Status.OK ? awaiting(bound) : failure(found);
-                    }
-                    return reportReady(context, bound);
+                if (context.step().state() == AWAITING_ACCEPTANCE && bound.attempt().readyFeedbackOperationId() == null) {
+                    return completedFuture(reply);
+                }
+                return steps.ready(context, bound.attempt(), bound.candidate().candidateId()).thenCompose(result -> {
+                    if (result.status() != Status.OK) return failure(result);
+                    return result.value().step().state() == AWAITING_ACCEPTANCE && bound.matches(result.value())
+                            ? completedFuture(result) : reject("尚未确认步骤待采用，请核对原候选");
                 });
             });
         }).exceptionally(TaskResults::storageFailure);
-    }
-
-    private CompletionStage<Result<PlanContext>> reportReady(PlanContext context, Bound bound) {
-        var state = context.step().state();
-        if (state == AWAITING_ACCEPTANCE) return completedFuture(ok(context));
-        if (state != RUNNING && state != BLOCKED) return reject(reason(context.step()));
-        var key = PlanSteps.key(context, Fact.READY_TO_ACCEPT, null);
-        return tx.write(session, () -> PlanAttempts.recordReady(session, bound.attempt(), key),
-                saved -> saved).thenCompose(saved -> saved
-                ? steps.report(context, Fact.READY_TO_ACCEPT, null).thenCompose(result ->
-                result.status() == Status.OK ? awaiting(bound) : failure(result)) : unresolved());
-    }
-
-    private CompletionStage<Result<PlanContext>> awaiting(Bound bound) {
-        return read(bound.entry(session)).thenCompose(result -> {
-            if (result.status() != Status.OK) return failure(result);
-            return result.value().step().state() == AWAITING_ACCEPTANCE && bound.matches(result.value())
-                    ? completedFuture(result) : reject("尚未确认步骤待采用，请核对原候选");
-        });
     }
 
     /** Only a durable failed adoption for this exact candidate can block a ready step. Call before ACK. */
@@ -261,23 +263,27 @@ public final class PlanWorkflow {
                 return PlanSteps.<PlanContext>reject("原候选状态不符，不能报告采用失败");
             }
             return steps.confirmedFailure(task, bound.candidate().candidateId(), operation).thenCompose(confirmed ->
-                    confirmed ? terminal(bound) : reject("未查实原采用失败，请先核对该操作"));
+                    confirmed ? terminal(bound, operation) : reject("未查实原采用失败，请先核对该操作"));
         }).exceptionally(TaskResults::storageFailure);
     }
 
-    private CompletionStage<Result<PlanContext>> terminal(Bound bound) {
+    /** Explicitly finish a locally confirmed failure after a lost callback. Never infer a remote outcome. */
+    public CompletionStage<Result<PlanContext>> reconcileFailed(TaskId task) {
+        return load(task).thenCompose(bound -> {
+            if (bound == null || !bound.failedWithoutResult()) {
+                return PlanSteps.<PlanContext>reject("尚未查实任务失败或取消，请核对原任务");
+            }
+            return terminal(bound, null);
+        }).exceptionally(TaskResults::storageFailure);
+    }
+
+    private CompletionStage<Result<PlanContext>> terminal(Bound bound, OpKey basis) {
         return read(bound.entry(session)).thenCompose(reply -> {
             if (reply.status() != Status.OK) return failure(reply);
             var current = reply.value();
             if (!bound.matches(current)) return reject("当前计划绑定与原任务或尝试不符");
-            // Core may already have applied FAILED while the ADOPT delivery acknowledgement was lost.
-            // Replaying the failure through another feedback key would be both redundant and illegal.
-            if (current.step().state() == BLOCKED) return completedFuture(reply);
-            if (current.step().state() != AWAITING_ACCEPTANCE && current.step().state() != RUNNING) {
-                return reject(reason(current.step()));
-            }
             var fact = bound.task().state() == TaskState.CANCELLED ? Fact.CANCELLED : Fact.FAILED;
-            return steps.report(current, fact, null);
+            return steps.report(current, fact, basis);
         });
     }
 

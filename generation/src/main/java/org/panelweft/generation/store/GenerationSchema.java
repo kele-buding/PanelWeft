@@ -218,6 +218,7 @@ public final class GenerationSchema {
                             fetched_at TEXT
                         ) STRICT""")),
                 new Migration("generation", 4, List.of(
-                        "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")));
+                        "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")),
+                new Migration("generation", 5, List.of(PlanFeedback.SCHEMA, PlanReplacements.SCHEMA)));
     }
 }
