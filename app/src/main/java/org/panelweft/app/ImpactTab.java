@@ -30,7 +30,7 @@ final class ImpactTab extends EvidenceTab {
     private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, selected().output()));
     private final Button source = flat("打开引用版本", Icon.BOOK, () -> open(View.EDIT, selected().actual()));
     private final Button highlight = flat("高亮路径", Icon.GRAPH, () -> host.graph(selected().output(), selected()));
-    private final Button openAsset = flat("打开成稿", Icon.FILE, () -> open(View.EDIT, selected().output()));
+    private final Button openAsset = flat("打开成稿", Icon.FILE, this::openOutput);
     private final HBox controls = line(openAsset, trace, source, highlight, nextPath, recheck);
     private final HBox choices = line(decision, reason, submit);
     private record Form(long revision, int choice, String reason) {}
@@ -289,6 +289,16 @@ final class ImpactTab extends EvidenceTab {
             case TO_UPDATE -> Icon.EDIT.node();
         });
         return label;
+    }
+
+    private void openOutput() {
+        var issue = selected();
+        if (issue == null) return;
+        var caption = labels.get(issue.output());
+        var slot = caption != null && caption.kind() == Kind.PAGE && issue.positions().size() == 1
+                ? pageSlot(issue.output(), issue.positions().getFirst()) : null;
+        if (slot != null) openSlot(slot);
+        else open(View.EDIT, issue.output());
     }
 
     private HBox pathRow(Trace trace) {

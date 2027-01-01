@@ -174,14 +174,18 @@ abstract class EvidenceTab implements WorkspaceTab {
 
     /** Page references carry the exact output version as well as the panel position. */
     final Location pageSlot(Edge edge) {
-        if (!host.registered(View.PAGE) || edge.link().use() != Use.PANEL) return null;
-        Position position = switch (edge.link().position()) {
+        return edge.link().use() == Use.PANEL ? pageSlot(edge.output(), edge.link().position()) : null;
+    }
+
+    final Location pageSlot(Ref page, String reference) {
+        if (!host.registered(View.PAGE)) return null;
+        Position position = switch (reference) {
             case "TOP" -> Position.TOP;
             case "BOTTOM" -> Position.BOTTOM;
             case "FULL" -> Position.FULL;
             default -> null;
         };
-        return position == null ? null : new Location(View.PAGE, session, edge.output().asset(), edge.output(),
+        return position == null ? null : new Location(View.PAGE, session, page.asset(), page,
                 null, null, position, null, null, null, null, null);
     }
 
