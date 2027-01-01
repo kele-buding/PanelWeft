@@ -20,8 +20,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.panelweft.api.Access;
 import org.panelweft.api.Action;
+import org.panelweft.api.Adoption;
 import org.panelweft.api.AssetId;
 import org.panelweft.api.AssetCommandService;
+import org.panelweft.api.CandidateCommand;
 import org.panelweft.api.CandidateId;
 import org.panelweft.api.CandidateService;
 import org.panelweft.api.CandidateView;
@@ -35,6 +37,7 @@ import org.panelweft.api.Mode;
 import org.panelweft.api.OperationId;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.Parameters;
+import org.panelweft.api.Problem;
 import org.panelweft.api.PreparationId;
 import org.panelweft.api.ProjectId;
 import org.panelweft.api.Query;
@@ -434,6 +437,156 @@ class CandidateWorkflowTest {
             assertEquals(0, service.retainCalls.get());
             assertEquals(CandidateRecord.State.RETAIN_PENDING, rig.candidate().state());
         }
+    }
+
+    @Test
+    void adoptionLockMarksAndLinkCommitsTheAdoptedCandidate() {
+        try (var rig = new Rig("adopt-lock-link")) {
+            CandidateView view = availableView(rig);
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
+            var adoption = adoption(view);
+            OperationId operation = new OperationId(UUID.randomUUID());
+            var write = new Write(rig.session, operation, null, null, null);
+            var frame = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
+            long before = rig.candidate().revision();
+
+            Result<Unit> locked = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, adoption), r -> r.status() == Status.OK));
+
+            assertEquals(Status.OK, locked.status());
+            CandidateRecord afterLock = rig.candidate();
+            assertEquals(CandidateRecord.State.AVAILABLE, afterLock.state());
+            assertEquals(operation, afterLock.adoptOperationId());
+            assertEquals(before + 1, afterLock.revision());
+            assertNull(afterLock.adoptedAt());
+            assertNull(afterLock.adoptedAssetId());
+
+            Result<Unit> linked = await(rig.support.write(rig.session,
+                    () -> participant.link(write, rig.candidateId, frame),
+                    r -> r.status() == Status.OK));
+
+            assertEquals(Status.OK, linked.status());
+            CandidateRecord adopted = rig.candidate();
+            assertEquals(CandidateRecord.State.ADOPTED, adopted.state());
+            assertEquals(operation, adopted.adoptOperationId());
+            assertEquals(frame.asset(), adopted.adoptedAssetId());
+            assertEquals(frame.version(), adopted.adoptedVersionId());
+            assertEquals(NOW, adopted.adoptedAt());
+            assertEquals(before + 2, adopted.revision());
+            assertEquals("候选已采用", adopted.message());
+            assertEquals(view.revision(), before);
+        }
+    }
+
+    @Test
+    void adoptionLockRejectsStaleRevisionImageSourceAndNonAdoptionCommands() {
+        try (var rig = new Rig("adopt-lock-reject")) {
+            CandidateView view = availableView(rig);
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
+            OperationId operation = new OperationId(UUID.randomUUID());
+            var write = new Write(rig.session, operation, null, null, null);
+            CandidateRecord before = rig.candidate();
+
+            Result<Unit> staleRevision = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, adoption(new CandidateView(view.source(),
+                            view.image(), view.revision() + 1))), r -> r.status() == Status.OK));
+            Result<Unit> wrongImage = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, adoption(new CandidateView(view.source(),
+                            new ResourceId(UUID.randomUUID()), view.revision()))),
+                    r -> r.status() == Status.OK));
+            Incoming incoming = new Incoming(rig.taskId, 1, 1, rig.candidateId, rig.resourceId,
+                    rig.preparation);
+            Result<Unit> nonAdoption = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, incoming), r -> r.status() == Status.OK));
+
+            assertEquals(Code.STATE_CONFLICT, staleRevision.problem().code());
+            assertEquals(Code.STATE_CONFLICT, wrongImage.problem().code());
+            assertEquals(Code.STATE_CONFLICT, nonAdoption.problem().code());
+            assertEquals(before, rig.candidate());
+
+            await(rig.support.write(rig.session, () -> sql().update(
+                    "UPDATE gen_task SET prompt='已变化的提示词' WHERE task_id=?",
+                    rig.taskId.value().toString()), rows -> rows == 1));
+            Result<Unit> staleSource = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, adoption(view)), r -> r.status() == Status.OK));
+
+            assertEquals(Code.STATE_CONFLICT, staleSource.problem().code());
+            assertEquals(before, rig.candidate());
+
+            await(rig.support.write(rig.session, () -> rig.repository.markCandidateRejected(
+                    rig.session, rig.candidateId, view.revision(), "已明确不采用"),
+                    changed -> changed));
+            Result<Unit> rejected = await(rig.support.write(rig.session,
+                    () -> participant.lock(write, adoption(view)), r -> r.status() == Status.OK));
+            assertEquals(Code.STATE_CONFLICT, rejected.problem().code());
+            assertEquals(CandidateRecord.State.REJECTED, rig.candidate().state());
+        }
+    }
+
+    @Test
+    void failedAdoptionTransactionRollsBackTheLockAndLinkDecision() {
+        try (var rig = new Rig("adopt-lock-rollback")) {
+            CandidateView view = availableView(rig);
+            var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
+            var adoption = adoption(view);
+            OperationId operation = new OperationId(UUID.randomUUID());
+            var write = new Write(rig.session, operation, null, null, null);
+            var frame = new Ref(new AssetId(UUID.randomUUID()), new VersionId(UUID.randomUUID()));
+            long beforeRevision = rig.candidate().revision();
+
+            Result<Unit> checked = await(rig.support.write(rig.session, () -> {
+                var locked = participant.lock(write, adoption);
+                if (locked.status() != Status.OK) return locked;
+                return new Result<>(Status.CHECK, null, new Problem(Code.VERSION_CONFLICT,
+                        "模拟 Core 发现双重过期", null, UUID.randomUUID(), List.of(), List.of(),
+                        List.of(), List.of(), null));
+            }, r -> r.status() == Status.OK));
+
+            assertEquals(Status.CHECK, checked.status());
+            assertAvailableWithoutLock(rig, beforeRevision);
+
+            Result<Unit> linkFailed = await(rig.support.write(rig.session, () -> {
+                var locked = participant.lock(write, adoption);
+                if (locked.status() != Status.OK) return locked;
+                return participant.link(write, new CandidateId(UUID.randomUUID()), frame);
+            }, r -> r.status() == Status.OK));
+
+            assertEquals(Code.STATE_CONFLICT, linkFailed.problem().code());
+            assertAvailableWithoutLock(rig, beforeRevision);
+
+            var before = rig.candidate();
+            var noLockLink = await(rig.support.write(rig.session,
+                    () -> participant.link(write, rig.candidateId, frame),
+                    r -> r.status() == Status.OK));
+            assertEquals(Code.STATE_CONFLICT, noLockLink.problem().code());
+            assertEquals(before, rig.candidate());
+        }
+    }
+
+    private CandidateView availableView(Rig rig) {
+        var service = new RecordingCandidates();
+        var participant = new CandidateParticipantImpl(rig.repository, CLOCK);
+        service.participant = participant;
+        service.transactions = rig.support;
+        var workflow = new CandidateWorkflow(rig.repository, rig.support, service, CLOCK);
+        var retained = await(workflow.retain(rig.session, rig.candidateId));
+        assertEquals(Status.OK, retained.status());
+        return retained.value();
+    }
+
+    private static Adoption adoption(CandidateView view) {
+        return new Adoption(view, "采用画格", view.source().originalFrame(),
+                view.source().inputs().stream().map(Link::input).toList(), null, null);
+    }
+
+    private static void assertAvailableWithoutLock(Rig rig, long revision) {
+        CandidateRecord after = rig.candidate();
+        assertEquals(CandidateRecord.State.AVAILABLE, after.state());
+        assertNull(after.adoptOperationId());
+        assertNull(after.adoptedAssetId());
+        assertNull(after.adoptedVersionId());
+        assertNull(after.adoptedAt());
+        assertEquals(revision, after.revision());
     }
 
     private static <T> T await(CompletionStage<T> stage) {

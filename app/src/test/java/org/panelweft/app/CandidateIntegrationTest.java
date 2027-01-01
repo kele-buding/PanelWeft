@@ -1028,4 +1028,64 @@ class CandidateIntegrationTest {
         assertEquals(0, calls());
         assertOriginal(row);
     }
+
+    @Test void int17AdoptionLockAndLinkCommitOneGeneratedFrame() {
+        var prepared = prepare();
+        var view = value(run(local -> local.retain(prepared.candidateId())));
+        var adoption = adoption(view);
+        var write = new Write(session, id(), null, null, null);
+        int beforeVersions = count("asset_version");
+
+        var receipt = value(runtime.candidates().adopt(write, adoption));
+
+        var adopted = read(prepared.taskId()).candidate();
+        var saved = receipt.versions().getFirst().saved();
+        assertEquals(CandidateRecord.State.ADOPTED, adopted.state());
+        assertEquals(write.id(), adopted.adoptOperationId());
+        assertEquals(saved.asset(), adopted.adoptedAssetId());
+        assertEquals(saved.version(), adopted.adoptedVersionId());
+        assertNotNull(adopted.adoptedAt());
+        assertEquals(beforeVersions + 1, count("asset_version"));
+        assertEquals(1, count("operation WHERE action='ADOPT'"));
+        assertEquals(1, count("receipt r JOIN operation o ON o.seq=r.op WHERE o.action='ADOPT'"));
+        assertEquals(receipt, value(runtime.candidates().adopt(write, adoption)));
+        assertEquals(adopted, read(prepared.taskId()).candidate());
+    }
+
+    @Test void int17FailedLinkRollsBackCoreVersionAndLeavesCandidateAvailable() throws Exception {
+        var prepared = prepare();
+        var view = value(run(local -> local.retain(prepared.candidateId())));
+        var adoption = adoption(view);
+        var write = new Write(session, id(), null, null, null);
+        var before = read(prepared.taskId());
+        int beforeVersions = count("asset_version");
+        ddl("""
+                CREATE TRIGGER fail_adoption_link BEFORE UPDATE OF state ON gen_candidate
+                WHEN NEW.state='ADOPTED' BEGIN SELECT RAISE(ABORT,'link'); END""");
+
+        var failed = waitFor(runtime.candidates().adopt(write, adoption));
+
+        assertNotEquals(Status.OK, failed.status());
+        assertEquals(Code.PERSISTENCE_ERROR, failed.problem().code());
+        assertEquals(before, read(prepared.taskId()));
+        assertEquals(beforeVersions, count("asset_version"));
+        assertEquals(1, count("operation WHERE action='ADOPT'"));
+        assertEquals(0, count("receipt r JOIN operation o ON o.seq=r.op WHERE o.action='ADOPT'"));
+        ddl("DROP TRIGGER fail_adoption_link");
+
+        var receipt = value(runtime.candidates().adopt(
+                new Write(session, id(), null, null, null), adoption));
+
+        assertEquals(CandidateRecord.State.ADOPTED, read(prepared.taskId()).candidate().state());
+        assertEquals(receipt.versions().getFirst().saved().asset(),
+                read(prepared.taskId()).candidate().adoptedAssetId());
+        assertEquals(beforeVersions + 1, count("asset_version"));
+        assertEquals(2, count("operation WHERE action='ADOPT'"));
+    }
+
+    private static Adoption adoption(CandidateView view) {
+        return new Adoption(view, "采用画格-" + view.source().candidate().value(),
+                view.source().originalFrame(),
+                view.source().inputs().stream().map(Link::input).toList(), "生成实际来源", "采用");
+    }
 }
