@@ -399,8 +399,21 @@ public final class EditorD5D6Probe {
             return rows.size() >= 2 && rows.getLast().equals(SHOT_A) && rows.get(rows.size() - 2).equals(SHOT_B);
         });
         shot("shot-edit");
+        size(stage, 880, 640);
+        change(() -> {
+            var generate = (Button) content().lookup("#shot-generate");
+            check(generate.isDisabled() && content().lookupAll(".label").stream().anyMatch(
+                    n -> n instanceof Label l && l.isVisible() && l.getText().contains("请先保存所选分镜")),
+                    "未保存分镜必须提示先保存");
+            for (var action : List.of(generate, findButton(content(), "保存"), findButton(content(), "添加到末尾"))) {
+                check(action.getWidth() >= action.prefWidth(-1) - 1, "分镜操作被截断 " + action.getText());
+            }
+        });
+        shot("shot-narrow");
+        size(stage, 1280, 800);
         press("保存");
         until(() -> !shotTab.dirty() && shotTab.baseRef() != null && !shotTab.leaveBlocked());
+        until(() -> findButton(content(), "生成画格") != null);
         var order = ok(project.runtime().structures().order(query(), OrderKind.SHOTS));
         check(order.members().size() >= 2, "分镜全序成员不足");
         check(shotName(order.members().getLast()).equals(SHOT_A)

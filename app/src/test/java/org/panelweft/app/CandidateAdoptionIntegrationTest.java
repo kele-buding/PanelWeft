@@ -326,6 +326,35 @@ class CandidateAdoptionIntegrationTest {
         assertEquals(1, count("operation WHERE action='ADOPT'"));
     }
 
+    @Test void inboxOnlyRoutesAnUndeliveredAdoptionToItsOriginalCandidateInTheReopenedSession() {
+        var original = generate(null);
+        var delivery = adopt(original);
+        assertEquals(Status.OK, delivery.outcome().status());
+        var previous = session;
+        open(false);
+        assertNotEquals(previous, session);
+        var item = value(runtime.projects().pending(runtime.session())).stream()
+                .filter(op -> op.key().equals(delivery.key())).findFirst().orElseThrow();
+        assertTrue(PendingPanel.BusinessRoute.owns(item.key().action()));
+        assertFalse(PendingPanel.BusinessRoute.owns(Action.RETAIN));
+        var foreign = new Session(new ProjectId(randomUUID()), new SessionId(randomUUID()));
+        assertEquals(Code.SESSION_INVALID, await(PendingPanel.BusinessRoute.resolve(foreign, item, null)).problem().code());
+        var target = value(PendingPanel.BusinessRoute.resolve(session, item, null));
+        assertEquals(View.CANDIDATE, target.view());
+        assertEquals(session, target.session());
+        assertEquals(original.row().taskId(), target.task());
+        assertEquals(original.row().candidateId(), target.candidate());
+        assertNull(await(RouteChecks.check(runtime, target)));
+        var review = value(service.review(target.candidate()));
+        assertEquals(item.key(), review.pending());
+        var result = await(service.reconcile(review));
+        assertEquals(delivery.outcome(), result.outcome());
+        assertEquals(item.key(), value(service.review(target.candidate())).pending());
+        assertEquals(review.adopted(), delivered(result));
+        assertNull(value(service.review(target.candidate())).pending());
+        versions(1);
+    }
+
     @Test void concurrentConfirmationAndMissingReceiptBeforeAcceptanceNeverReleaseTheOriginalIntent() {
         var review = generate(null);
         var started = new CompletableFuture<Write>();

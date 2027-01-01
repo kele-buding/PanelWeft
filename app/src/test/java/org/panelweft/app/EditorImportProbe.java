@@ -270,6 +270,11 @@ public final class EditorImportProbe {
     private void preview(Ref ref) throws Exception {
         var item = detail(ref);
         openFromTree(item.name(), (int) item.info().versionNumber());
+        if (item.kind() == Kind.FRAME) {
+            until(() -> active(project).location().view() == View.FRAME
+                    && ref.equals(active(project).location().exact()) && hasImage(content()));
+            press("在资产管理中查看");
+        }
         until(() -> active(project) instanceof LibraryTab tab && tab.controller().detail().detail() != null
                 && ref.equals(tab.controller().detail().shownRef()) && hasImage(content()));
     }

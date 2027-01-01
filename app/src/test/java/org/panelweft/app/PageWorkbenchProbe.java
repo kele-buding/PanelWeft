@@ -195,12 +195,18 @@ public final class PageWorkbenchProbe {
         var saved = gate.received.get(10, TimeUnit.SECONDS);
         check("灯塔与栈桥/true/false".equals(observed.get()), "Save not disabled while binding");
         check(!saving.toCompletableFuture().isDone(), "Save should await its page detail");
+        var original = ok(runtime.pending(runtime.session())).stream()
+                .filter(item -> item.key().action() == Action.SAVE_PAGE && head.id().equals(item.submitted().draft()))
+                .findFirst().orElseThrow();
+        check(fx(() -> writer.ownsPending(original)), "Page lost its undelivered original during binding");
         change(() -> {
             check(!name().isDisabled(), "Editing disabled during save");
             name().setText("退潮之前");
         });
         gate.release();
         ok(saving);
+        check(ok(runtime.pending(runtime.session())).stream().noneMatch(item -> item.key().equals(original.key())),
+                "Page did not confirm the bound save");
         check(fx(() -> writer.dirty() && name().getText().equals("退潮之前")), "Late detail replaced fresh input");
         check(ok(runtime.queries().detail(query(), saved)).name().equals("灯塔与栈桥"), "Wrong saved snapshot");
 

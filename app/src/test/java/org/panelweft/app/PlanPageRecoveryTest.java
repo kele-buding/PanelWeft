@@ -202,6 +202,26 @@ class PlanPageRecoveryTest {
         return plans.pageWrites().failed(page(), item.key(), item.submitted(), result);
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void inboxDistinguishesPlannedAndOrdinaryFailuresWithoutWritingFeedbackOrAcknowledging(boolean planned)
+            throws Exception {
+        var key = failSwap(planned);
+        reopen();
+        var item = swaps().getFirst();
+        assertEquals(key, item.key());
+        assertEquals(planned ? story.replace.id() : null, item.subject());
+        assertTrue(PendingPanel.BusinessRoute.owns(item.key().action()));
+        var target = ok(PendingPanel.BusinessRoute.resolve(session, item, plans));
+        assertNull(await(RouteChecks.check(runtime, target)));
+        assertEquals(planned ? page() : new Location(View.PAGE, session, demo.page().asset(), null, null,
+                null, null, null, null, null, null, null), target);
+        var found = ok(plans.pageWrites().pending(planned ? target : null, target.asset())).orElseThrow();
+        assertEquals(item, found);
+        assertEquals(Status.FAILED, receipt(key).status());
+        assertEquals(List.of(item), swaps());
+        verify(AWAITING_ACCEPTANCE, 1, 0);
+    }
+
     @Test void failedPageAndLostAcknowledgementRecoverAcrossSessionsOnlyOnce() throws Exception {
         var key = failSwap(true);
         reopen();
@@ -422,6 +442,10 @@ class PlanPageRecoveryTest {
         assertEquals(0, count("gen_plan_replacement"));
         assertEquals(1, count("operation WHERE action='REPLACE_SLOTS' AND step_id='" + story.replace.id() + "'"));
         reopen();
+        var item = swaps().getFirst();
+        assertEquals(story.replace.id(), item.subject());
+        assertEquals(Status.FAILED, await(PendingPanel.BusinessRoute.resolve(session, item, plans)).status());
+        assertNotEquals(Status.OK, await(plans.pageWrites().pending(null, item.asset())).status());
         assertNotEquals(Status.OK, await(review(key)).status());
         assertEquals(List.of(key), swaps().stream().map(PendingOperation::key).toList());
         verify(AWAITING_ACCEPTANCE, 1, 0);
@@ -573,6 +597,12 @@ class PlanPageRecoveryTest {
         assertEquals(Status.FAILED, await(runtime.plans().handoff(query(), story.plan, story.replace.id(),
                 completed.revision(), Work.REPLACE, null, null)).status());
         var writes = plans.pageWrites();
+        var target = ok(PendingPanel.BusinessRoute.resolve(session,
+                swaps().stream().filter(op -> op.key().equals(failed)).findFirst().orElseThrow(), plans));
+        assertNull(target.plan());
+        assertNull(target.exact());
+        assertEquals(demo.page().asset(), target.asset());
+        assertNull(await(RouteChecks.check(runtime, target)));
         var review = ok(writes.reviewHistory(demo.page().asset()));
         assertEquals(failed, review.key());
         assertEquals(mark, review.mark());
@@ -650,6 +680,11 @@ class PlanPageRecoveryTest {
         verify(DONE, 2, 0);
         reopen();
         assertEquals(Status.OK, original(saved.key()).status());
+        var target = ok(PendingPanel.BusinessRoute.resolve(session, original(saved.key()), plans));
+        assertNull(target.plan());
+        assertNull(target.exact());
+        assertEquals(demo.page().asset(), target.asset());
+        assertNull(await(RouteChecks.check(runtime, target)));
         assertEquals(saved.key(), ok(plans.pageWrites().pending(null, demo.page().asset())).orElseThrow().key());
         assertEquals(saved, ok(runtime.commands().receipt(query(), saved.key())).outcome().value());
         ok(runtime.acknowledge(runtime.session(), saved.key(), Status.OK));

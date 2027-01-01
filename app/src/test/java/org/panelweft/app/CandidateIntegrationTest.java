@@ -171,6 +171,9 @@ class CandidateIntegrationTest {
     private <T> CompletionStage<Result<T>> run(Function<LocalGeneration, CompletionStage<Result<T>>> action) {
         return runtime.localGeneration().orElseThrow().execute(session, action);
     }
+    private LocalGeneration directGeneration() {
+        return value(run(local -> CompletableFuture.completedFuture(org.panelweft.core.Results.ok(local))));
+    }
     private int calls() {
         return value(run(local -> CompletableFuture.completedFuture(org.panelweft.core.Results.ok(local.calls()))));
     }
@@ -694,6 +697,57 @@ class CandidateIntegrationTest {
         assertSingle(read(row.taskId()).candidate());
     }
 
+    @Test void i09DirectWorkspaceOperationBlocksRecoveryAndCloseEvenAfterTheWaiterCancels() {
+        var direct = directGeneration();
+        var consent = new AtomicInteger();
+        runtime.confirmDetach(() -> {
+            consent.incrementAndGet();
+            return CompletableFuture.completedFuture(org.panelweft.core.Results.ok(true));
+        });
+        module.beforeAcceptance = true;
+        var first = preview("月下航行");
+        var submitted = direct.generate(first, id());
+        waitFor(module.submitting);
+        try {
+            assertTrue(submitted.toCompletableFuture().cancel(false));
+            assertEquals(Code.RESOURCE_BUSY, waitFor(runtime.reconcile(session)).problem().code());
+            assertEquals(Code.STATE_CONFLICT, waitFor(runtime.close(session)).problem().code());
+            assertEquals(0, consent.get());
+            assertSame(direct, directGeneration());
+        } finally {
+            module.accept.complete(null);
+        }
+        assertEquals(first.taskId(), value(submitted).source().task());
+        var second = preview("日出航行");
+        var task = value(direct.submit(second, id()));
+        assertEquals(Code.STATE_CONFLICT, waitFor(runtime.generation().orElseThrow()
+                .reconcile(session, task.task(), 2)).problem().code());
+        assertEquals(TaskState.FAILED, value(runtime.generation().orElseThrow()
+                .reconcile(session, task.task(), 1)).state());
+        assertEquals(1, direct.calls());
+        value(runtime.close(session));
+        assertNotEquals(Status.OK, waitFor(direct.submit(second, id())).status());
+    }
+
+    @Test void i09FailedProjectLockThawsTheSameInstanceAndKeepsItsUnsentPreview() {
+        var direct = directGeneration();
+        var frozen = preview("潮汐");
+        try (var other = ProjectRuntime.production(root.resolve("other-home"))) {
+            var project = value(other.create(new CreateProject(new ProjectId(randomUUID()), id(),
+                    root.resolve("locked"), "已打开", null)));
+            var otherSession = value(other.open(null, project.id(), project.directory())).session();
+            assertNotEquals(Status.OK, waitFor(runtime.open(session, project.id(), project.directory())).status());
+            assertEquals(session, runtime.session().orElseThrow());
+            assertSame(direct, directGeneration());
+            assertEquals(frozen.taskId(), value(direct.generate(frozen, id())).source().task());
+            assertEquals(1, direct.calls());
+            assertNotEquals(Status.OK, waitFor(other.generation().orElseThrow()
+                    .status(new Query(otherSession, randomUUID()), frozen.taskId())).status());
+            value(other.close(otherSession));
+        }
+        value(runtime.close(session));
+    }
+
     @Test void int08CancellationWinsWriterBeforeAttach() {
         var row = intent();
         var entered = new CompletableFuture<Void>();
@@ -835,6 +889,7 @@ class CandidateIntegrationTest {
     }
 
     @Test void int15ConcurrentRecoveryAndCancelledWaiterCannotDetachTheWriter() throws Exception {
+        var direct = directGeneration();
         var before = interruptPreparedWrite();
         ddl("DROP TRIGGER refuse_prepared");
         module.pause = true;
@@ -846,6 +901,7 @@ class CandidateIntegrationTest {
                 assertEquals(Code.STATE_CONFLICT, waitFor(runtime.reconcile(session)).problem().code());
             }
             assertEquals(Code.RESOURCE_BUSY, waitFor(run(local -> local.retain(saved.candidateId()))).problem().code());
+            assertEquals(Code.RESOURCE_BUSY, waitFor(direct.status(saved.taskId())).problem().code());
             assertEquals(Code.STATE_CONFLICT, waitFor(runtime.close(session)).problem().code());
             assertTrue(read(saved.taskId()).busy());
             assertEquals(1, count("preparation WHERE state='HELD' AND locked_op IS NOT NULL"));
