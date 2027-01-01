@@ -1,6 +1,44 @@
 # 模块 B 最终验证
 
-## PR #37 合并前复审
+## B37-04 · 计划换图失败后的交付恢复
+
+基线为 [`c624a95`](https://github.com/kele-buding/PanelWeft/commit/c624a9503409da15d34eeb5bacb6ccbc0af8744c)。在临时 SQLite 项目中拒绝一次页面建版，Core 留下持久化的 `REPLACE_SLOTS / FAILED`。丢弃返回值或在反馈成功后拒绝交付确认，再推进计划、关闭并重新打开项目。原代码将反馈固定在提交时的计划修订，其他步骤推进后便无法补报。原步骤恢复到待接受时又不符合只接受 `BLOCKED` 的交付条件。普通页拒绝接管已绑定的失败操作，原计划页无法开始下一次换图。两条中断路径在旧版实窗均无历史确认入口。
+
+每次核对均组合当前会话、Core 待交付操作、原操作键和完整 `DraftMark`、V5 原始页版及计划步骤、失败回执、当前计划快照与原键关联的反馈记录。反馈号按原始请求体复算，检查成功回执的步骤对象与实际变更。Core 失败、计划反馈、结果展示与用户确认分别判定。
+
+| 已核实的事实 | 预期及实测 |
+|---|---|
+| 提交时与当前均待接受，修订未变或仅增加一次 | `StepTransitions` 离开待接受再返回至少需要两次持久变更。仅其他步骤推进一次时可按当前修订有条件地报告原失败。旧绑定先按冻结的完整请求核对，确认拒绝后才能另建新修订的反馈，保留旧键及结果。核实受阻后才展示并确认交付。 |
+| 绑定反馈已成功 | 读取原反馈回执和当前状态，不再次提交。仍受阻走原交付流程，已恢复的步骤走显式历史确认。 |
+| 目标已完成、已重新开始，或其余步骤均为不可逆的已完成前置 | 前两者有目标步骤迁移证据。后一种情况下，`PlanRepository.apply` 的非空变更只能来自目标，受阻需至少一次变更，回到待接受需至少两次。仅在有充分证据时显示“确认失败结果”。确认时再次复核，走 `ProjectService.acknowledge`，不执行换图或推进计划。 |
+| 有独立分支且多次升版、无原反馈成功证据、目标仍待接受 | 两个独立步骤各推进一次与目标失败再恢复均可能令总修订增加两次。公开接口没有步骤变更历史，保留待核对，禁止以版本差猜测。最小补充建议见[交接](b-final-integration-handoff.md)。 |
+| 仅有受阻投影、回执未知或读取异常、身份不符、缺少可靠归属 | 保留原操作。没有 V5 归属的记录不能从计划页按页面或草稿认领。 |
+
+### B37-04 回归
+
+保留并扩展 `wrongIdentityOrChangedPlanCannotReportAGenericFailure`。旧入口仍然拒绝过期反馈，核对后仍有一条待交付换图。只有明确确认后它才离开待交付列表，旧失败回执仍可查。重开后新确认的操作以不同键保存唯一的 V2。并发测试覆盖同时核对和较慢页签读取到已提交的反馈，只有一次有效反馈。
+
+`PlanPageWorkbenchProbe` 在实际 JavaFX 工作台测试装配上验证四条路径。步骤仍受阻、提交失败但反馈前中断、反馈成功但交付前步骤恢复，以及另一正式命令已令步骤完成。核对、关闭重开、取消、SQLite 拒绝 ACK、重试期间，计划快照、原正式页、换图和反馈操作数量均保持预期。在反馈前和反馈后中断的两种历史恢复场景中重新确认保存，只有选中格位发生变化。已完成场景实测计划入口关闭，普通页可确认旧失败且保留已有 V2。中断通过丢回调、故障注入和重建会话模拟，未进行物理断电测试。
+
+2027-01-01 在 macOS arm64、JDK 21、仓库 Wrapper 缓存的 Maven 3.9.11 上复测。各次计数有重叠。仅使用临时项目和本地模拟。
+
+- 专项共 48 项。`PlanPageRecoveryTest` 从 6 项增至 20 项，含旧反馈冻结后未进入 Core、明确拒绝、查回执失败、ACK 已写入但响应丢失及两个工作区重复确认。`GenerationPlanIntegrationTest` 18 项，`PreparedPlanRecoveryTest` 8 项，`PageCommandDeliveryTest` 2 项。
+- `generation` 255 项，含依赖 315 项。`app` 374 项，含依赖 1052 项。根目录 `clean verify` 共 1052 项，含冻结契约和模块边界，比 `c624a95` 新增 14 项。以上各次失败、错误、跳过均为 0。`git diff --check` 通过。
+- 实窗三组均通过。计划换图 4 个场景，普通页 13 组检查及生成到计划换图全链路。截图随探针输出，文件名为 `plan-history-BEFORE_FEEDBACK.png`、`plan-history-AFTER_FEEDBACK.png` 和 `plan-history-DONE.png`。
+
+```sh
+mvn -o -B -ntp -pl app -am test -Dtest=PlanPageRecoveryTest,GenerationPlanIntegrationTest,PreparedPlanRecoveryTest,PageCommandDeliveryTest -Dsurefire.failIfNoSpecifiedTests=false
+mvn -o -B -ntp -pl generation -am test
+mvn -o -B -ntp -pl app -am test
+mvn -o -B -ntp clean verify
+CP="app/target/test-classes:app/target/classes:generation/target/classes:app/target/lib/*"
+java -cp "$CP" org.panelweft.app.PlanPageWorkbenchProbe /tmp/pw-plan
+java -cp "$CP" org.panelweft.app.PageWorkbenchProbe /tmp/pw-page
+java -cp "$CP" org.panelweft.app.GenerationWorkbenchProbe /tmp/pw-studio --plan
+git diff --check
+```
+
+## PR #37 前一轮合并前复审
 
 修订基线为 `4aa635b`，已含 #36 的 `5a8bfd9`。#37 直接面向 `main@21dee36`。本文下半部分保留原交付的实窗截图、各阶段计数及验收分工。本节按本次修订后的实测结果记录，重复运行不累加。
 

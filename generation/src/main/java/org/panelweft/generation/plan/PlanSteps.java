@@ -108,7 +108,7 @@ final class PlanSteps {
                 ? "步骤尚未就绪，请返回计划核对前置和原操作" : step.message();
     }
 
-    private static PlanFeedback request(PlanContext context, long revision, Fact fact, OpKey basis) {
+    static PlanFeedback request(PlanContext context, long revision, Fact fact, OpKey basis) {
         var step = context.step();
         var body = new Feedback(context.plan().id(), step.spec().id(), revision, fact, step.task(),
                 step.attempt(), fact == Fact.SAVED ? basis : null, null);
@@ -145,10 +145,6 @@ final class PlanSteps {
             return lookup(original.id(), original.body().step()).thenCompose(result ->
                     result.status() == Status.OK ? completedFuture(ok(current)) : failure(result));
         });
-    }
-
-    CompletionStage<Result<PlanContext>> restorePageFailure(PlanContext current, long revision, OpKey swap) {
-        return report(current, request(current, revision, Fact.FAILED, swap), null);
     }
 
     private CompletionStage<Result<PlanContext>> report(PlanContext context, PlanFeedback desired,
@@ -196,8 +192,8 @@ final class PlanSteps {
         return completedFuture(result);
     }
 
-    private CompletionStage<Result<Receipt>> bindAndSend(PlanFeedback desired, PlanFeedback prior,
-                                                          AttemptRecord ready) {
+    CompletionStage<Result<Receipt>> bindAndSend(PlanFeedback desired, PlanFeedback prior,
+                                                   AttemptRecord ready) {
         return tx.write(session, () -> desired.bind(session, prior, ready), bound -> bound)
                 .thenCompose(bound -> bound ? send(desired.id(), desired.body()) : unresolved());
     }

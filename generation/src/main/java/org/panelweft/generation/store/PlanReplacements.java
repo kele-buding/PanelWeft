@@ -1,5 +1,6 @@
 package org.panelweft.generation.store;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.panelweft.api.*;
@@ -36,6 +37,25 @@ public final class PlanReplacements {
                 origin.mark().draft().value().toString(), origin.mark().sequence(),
                 origin.page().asset().value().toString(), origin.page().version().value().toString(),
                 origin.plan().toString(), origin.step().toString(), origin.revision()) == 1;
+    }
+
+    /** Read all bindings for this exact swap, including earlier rejected feedback.
+     * A malformed binding is not equivalent to an absent one. */
+    public static List<PlanFeedback> failures(Origin origin) {
+        var key = origin.key();
+        return sql().query("""
+                SELECT operation_id,plan_id,step_id,expected_revision,fact,task_id,attempt_no
+                  FROM gen_plan_feedback
+                 WHERE project_id=? AND basis_action='REPLACE_SLOTS' AND basis_id=?
+                 ORDER BY expected_revision
+                """, row -> {
+            if (!origin.plan().toString().equals(row.getString(2)) || !origin.step().toString().equals(row.getString(3))
+                    || !"FAILED".equals(row.getString(5)) || row.getString(6) != null || row.getObject(7) != null) {
+                throw new IllegalStateException("Incorrect page failure binding");
+            }
+            return new PlanFeedback(new OperationId(UUID.fromString(row.getString(1))),
+                    new Feedback(origin.plan(), origin.step(), row.getLong(4), Fact.FAILED, null, null, null, null), key);
+        }, key.project().value().toString(), key.id().value().toString());
     }
 
     public static Optional<Origin> find(OpKey key) {

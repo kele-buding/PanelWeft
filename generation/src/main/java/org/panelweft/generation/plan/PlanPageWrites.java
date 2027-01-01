@@ -3,6 +3,7 @@ package org.panelweft.generation.plan;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
 import org.panelweft.api.*;
+import org.panelweft.generation.store.PlanFeedback;
 import org.panelweft.generation.store.PlanReplacements;
 import org.panelweft.generation.store.PlanReplacements.Origin;
 import org.panelweft.generation.store.ProjectTxSupport;
@@ -11,6 +12,7 @@ import org.panelweft.ui.Location;
 import org.panelweft.ui.View;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static org.panelweft.api.StepState.*;
 import static org.panelweft.generation.plan.PlanSteps.*;
 
 /** A failed REPLACE_SLOTS receipt has no step or page version. Join Core's pending key and
@@ -47,7 +49,7 @@ public final class PlanPageWrites {
         if (!valid(entry, swap.page().asset()) || !session.equals(write.session()) || write.submitted() == null
                 || !entry.step().equals(write.step()) || !entry.plan().equals(current.plan().id())
                 || !entry.step().equals(current.step().spec().id()) || current.step().spec().work() != Work.REPLACE
-                || current.step().state() != StepState.AWAITING_ACCEPTANCE
+                || current.step().state() != AWAITING_ACCEPTANCE
                 || !entry.exact().equals(swap.page()) || !entry.exact().equals(current.step().spec().base())
                 || current.target().linkRevision() != swap.linkRevision()
                 || !current.changes().equals(swap.selected())) return reject("换图原稿、计划或格位已变化，请重新核对");
@@ -87,7 +89,7 @@ public final class PlanPageWrites {
                         var origin = tracked.get();
                         if (!origin.mark().equals(item.submitted()) || !origin.page().asset().equals(page)) continue;
                         // Core closes the plan route on DONE. A normal page tab may then deliver
-                        // the saved version, but never process a planned failure or an unknown result.
+                        // the saved version. Historical failures require a separate, explicit review.
                         if (matches(entry, origin) || entry == null && item.status() == Status.OK) {
                             return Optional.of(item);
                         }
@@ -100,36 +102,225 @@ public final class PlanPageWrites {
         }).exceptionally(TaskResults::storageFailure);
     }
 
-    /** Revalidate even a direct FAILED response. A service rejection without a matching
-     * durable Core operation cannot justify failure feedback or acknowledgement. */
+    /** Only a verified BLOCKED result is a successful failure report. History needs separate consent. */
     public CompletionStage<Result<PlanContext>> failed(Location entry, OpKey key, DraftMark mark,
-                                                         Result<Receipt> terminal) {
-        if (entry.exact() == null || !valid(entry, entry.exact().asset())) return reject("请选择原计划的换图步骤");
+                                                        Result<Receipt> terminal) {
+        var review = key == null && mark == null && terminal == null
+                ? inspect(entry, null, null, null) : reviewFailure(entry, key, mark, terminal);
+        return review.thenCompose(result -> {
+            if (result.status() != Status.OK) return failure(result);
+            return result.value().historical() ? reject("原计划已变化，请核对并确认历史失败结果")
+                    : completedFuture(ok(result.value().current()));
+        });
+    }
+
+    public record FailureReview(PlanContext current, OpKey key, DraftMark mark, Result<Receipt> terminal,
+                                boolean historical) {}
+
+    public CompletionStage<Result<FailureReview>> reviewFailure(Location entry, OpKey key, DraftMark mark,
+                                                                 Result<Receipt> terminal) {
+        if (key == null || mark == null || terminal == null) return reject("换图依据不完整，请核对原提交");
+        return inspect(entry, key, mark, terminal);
+    }
+
+    /** DONE closes Core's plan handoff. An ordinary page can inspect a V5-bound historical
+     * failure, but cannot report a fact or take ownership of an active step. */
+    public CompletionStage<Result<FailureReview>> reviewHistory(AssetId page) {
+        return projects.pending(Optional.of(session)).thenCompose(reply -> {
+            if (reply.status() != Status.OK) return PlanSteps.<FailureReview>failure(reply);
+            var item = reply.value().stream().filter(p -> p.key().action() == Action.REPLACE_SLOTS
+                    && session.project().equals(p.key().project()) && page.equals(p.asset())
+                    && p.status() == Status.FAILED && p.submitted() != null).findFirst().orElse(null);
+            if (item == null) return reject("请从原计划步骤核对换图");
+            return tx.read(session, () -> PlanReplacements.find(item.key())).thenCompose(tracked -> {
+                var origin = tracked.orElse(null);
+                if (origin == null || !page.equals(origin.page().asset()) || !origin.mark().equals(item.submitted())) {
+                    return reject("无法核实换图归属，请核对原提交");
+                }
+                var entry = new Location(View.PAGE, session, page, origin.page(), null, null, null,
+                        null, null, null, origin.plan(), origin.step());
+                return checkEvidence(entry, item.key(), item.submitted(), null, false).thenCompose(result ->
+                        result.status() == Status.OK && !result.value().historical()
+                                ? reject("请从原计划步骤核对换图") : completedFuture(result));
+            });
+        }).exceptionally(TaskResults::storageFailure);
+    }
+
+    /** Re-read all evidence after display. This path cannot issue a swap or plan feedback. */
+    public CompletionStage<Result<Unit>> confirmHistory(FailureReview review) {
+        if (review == null || !review.historical() || review.current() == null || review.key() == null
+                || review.mark() == null || review.terminal() == null) return reject("请先核对原换图和计划");
+        var entry = review.current().entry();
+        if (entry.exact() == null || !valid(entry, entry.exact().asset())
+                || !session.project().equals(review.key().project()) || review.key().action() != Action.REPLACE_SLOTS) {
+            return reject("请在原项目中核对换图");
+        }
+        return projects.pending(Optional.of(session)).thenCompose(reply -> {
+            if (reply.status() != Status.OK) return PlanSteps.<Unit>failure(reply);
+            var pending = reply.value().stream().filter(p -> review.key().equals(p.key())).findFirst();
+            if (pending.isPresent() && (pending.get().status() != Status.FAILED
+                    || !review.mark().equals(pending.get().submitted())
+                    || !entry.exact().asset().equals(pending.get().asset()))) {
+                return reject("原换图归属不符，请重新核对");
+            }
+            return checkEvidence(entry, review.key(), review.mark(), review.terminal(), false).thenCompose(verified -> {
+                if (verified.status() != Status.OK) return failure(verified);
+                if (!verified.value().historical()) return reject("请重新核对原换图和当前计划");
+                // A lost ACK reply or a second tab can leave a verified result already delivered.
+                if (pending.isEmpty()) return completedFuture(ok(Unit.DONE));
+                return projects.acknowledge(Optional.of(session), review.key(), Status.FAILED);
+            });
+        }).exceptionally(TaskResults::storageFailure);
+    }
+
+    private record FailureEvidence(Origin origin, List<PlanFeedback> bindings) {}
+
+    private CompletionStage<Result<FailureReview>> inspect(Location entry, OpKey key, DraftMark mark,
+                                                           Result<Receipt> terminal) {
+        if (entry == null || entry.exact() == null || !valid(entry, entry.exact().asset())) {
+            return reject("请选择原计划的换图步骤");
+        }
         return pending(entry, entry.exact().asset()).thenCompose(reply -> {
-            if (reply.status() != Status.OK) return PlanSteps.<PlanContext>failure(reply);
+            if (reply.status() != Status.OK) return PlanSteps.<FailureReview>failure(reply);
             var item = reply.value().orElse(null);
             if (item == null || item.status() != Status.FAILED
                     || key != null && (!key.equals(item.key()) || !item.submitted().equals(mark))) {
                 return reject("未查实原换图失败，保留原提交待核对");
             }
-            return commands.receipt(new Query(session, UUID.randomUUID()), item.key()).thenCompose(read -> {
-                if (read.status() != Status.OK || !item.key().equals(read.value().key())
-                        || read.value().outcome().status() != Status.FAILED
-                        || terminal != null && !terminal.equals(read.value().outcome())) {
-                    return reject("原换图失败回执尚未核实，请重试核对");
-                }
-                return tx.read(session, () -> PlanReplacements.find(item.key()).orElseThrow()).thenCompose(origin ->
-                        steps.read(entry).thenCompose(current -> {
-                            if (current.status() != Status.OK) return failure(current);
-                            if (!matches(entry, origin) || !origin.mark().equals(item.submitted())) {
-                                return reject("换图归属不符，请核对原计划");
-                            }
-                            return steps.restorePageFailure(current.value(), origin.revision(), origin.key())
-                                    .thenCompose(restored -> restored.status() != Status.OK
-                                            || restored.value().step().state() == StepState.BLOCKED
-                                            ? completedFuture(restored) : reject("步骤已变化，请核对原换图和计划"));
-                        }));
-            });
+            return checkEvidence(entry, item.key(), item.submitted(), terminal, true);
         }).exceptionally(TaskResults::storageFailure);
+    }
+
+    private CompletionStage<Result<FailureReview>> checkEvidence(Location entry, OpKey key, DraftMark mark,
+                                                                 Result<Receipt> terminal, boolean mayReport) {
+        return commands.receipt(new Query(session, UUID.randomUUID()), key).thenCompose(read -> {
+            if (read.status() != Status.OK || !key.equals(read.value().key())
+                    || read.value().outcome().status() != Status.FAILED
+                    || terminal != null && !terminal.equals(read.value().outcome())) {
+                return reject("原换图失败回执尚未核实，请重试核对");
+            }
+            // Bindings precede their Core transition. A late reviewer must see the binding
+            // responsible for a BLOCKED snapshot, even if another tab just committed it.
+            return steps.read(entry).thenCompose(current -> {
+                if (current.status() != Status.OK) return failure(current);
+                return tx.read(session, () -> {
+                    var origin = PlanReplacements.find(key).orElseThrow();
+                    return new FailureEvidence(origin, PlanReplacements.failures(origin));
+                }).thenCompose(evidence -> {
+                    if (!matches(entry, evidence.origin()) || !evidence.origin().mark().equals(mark)) {
+                        return reject("换图归属不符，请核对原计划");
+                    }
+                    return resolve(evidence, current.value(), read.value().outcome(), mayReport);
+                });
+            });
+        });
+    }
+
+    private CompletionStage<Result<FailureReview>> resolve(FailureEvidence evidence, PlanContext current,
+                                                            Result<Receipt> terminal, boolean mayReport) {
+        var origin = evidence.origin();
+        var bindings = evidence.bindings();
+        long revision = current.plan().revision();
+        long delta = revision - origin.revision();
+        if (delta < 0) return reject("当前计划早于原换图，请重新读取");
+        var state = current.step().state();
+        // At admission the page was AWAITING_ACCEPTANCE. Leaving and returning takes at least
+        // two persisted changes. One unrelated revision can safely use a fresh conditional fact.
+        boolean eligible = state == AWAITING_ACCEPTANCE && delta <= 1;
+        return feedback(evidence, current, mayReport, eligible).thenCompose(found -> {
+            if (found.status() != Status.OK) return failure(found);
+            if (found.value()) {
+                long expected = bindings.getLast().body().expectedRevision();
+                return steps.read(current.entry()).thenCompose(latest -> {
+                    if (latest.status() != Status.OK) return failure(latest);
+                    if (latest.value().plan().revision() <= expected) return unresolved();
+                    return completedFuture(ok(new FailureReview(latest.value(), origin.key(), origin.mark(), terminal,
+                            latest.value().step().state() != BLOCKED)));
+                });
+            }
+            if (superseded(current, delta)) {
+                return completedFuture(ok(new FailureReview(current, origin.key(), origin.mark(), terminal, true)));
+            }
+            if (!eligible || !mayReport) {
+                return reject("无法确定原步骤是否已处理失败。请返回计划核对该步骤的进展，保留原换图待核对");
+            }
+            var desired = request(current, revision, Fact.FAILED, origin.key());
+            var previous = bindings.isEmpty() ? null : bindings.getLast();
+            if (desired.equals(previous)) return reject("原失败反馈未获接受，请返回计划核对该步骤");
+            return steps.bindAndSend(desired, previous, null).thenCompose(sent -> sent.status() == Status.OK
+                    ? steps.read(current.entry()) : PlanSteps.<PlanContext>failure(sent)).thenCompose(latest -> {
+                if (latest.status() != Status.OK) return failure(latest);
+                if (latest.value().step().state() != BLOCKED || latest.value().plan().revision() <= revision) {
+                    return reject("步骤已变化，请重新核对原换图和计划");
+                }
+                return completedFuture(ok(new FailureReview(latest.value(), origin.key(), origin.mark(), terminal, false)));
+            });
+        });
+    }
+
+    /** Every earlier binding must have been rejected. Only the latest may have advanced Core.
+     * A missing reply can be recovered by the original key and body only while still eligible. */
+    private CompletionStage<Result<Boolean>> feedback(FailureEvidence evidence, PlanContext current,
+                                                       boolean mayReport, boolean eligible) {
+        var origin = evidence.origin();
+        long previous = origin.revision() - 1;
+        CompletionStage<Result<Boolean>> chain = completedFuture(ok(false));
+        for (var binding : evidence.bindings()) {
+            long expected = binding.body().expectedRevision();
+            if (expected <= previous || expected > current.plan().revision()
+                    || !binding.equals(request(current, expected, Fact.FAILED, origin.key()))) {
+                return reject("原计划反馈归属不符，请核对原计划");
+            }
+            previous = expected;
+            chain = chain.thenCompose(prior -> {
+                if (prior.status() != Status.OK || prior.value()) return unresolved();
+                var key = new OpKey(session.project(), Action.FEEDBACK, binding.id());
+                boolean recover = mayReport && eligible && binding.equals(evidence.bindings().getLast());
+                // Core arbitrates a missing, non-pending binding under its exact frozen key and
+                // body. An outdated revision can only be rejected, never applied to a later step.
+                var lookup = recover
+                        ? steps.recover(binding.id(), binding.body(), () -> steps.send(binding.id(), binding.body()))
+                        : commands.receipt(new Query(session, UUID.randomUUID()), key).thenApply(read ->
+                                read.status() == Status.OK && key.equals(read.value().key())
+                                        ? read.value().outcome() : PlanSteps.<Receipt>unknown());
+                return lookup.thenCompose(result -> {
+                    if (result.status() == Status.FAILED) return completedFuture(ok(false));
+                    if (result.status() != Status.OK || !result.value().changed()
+                            || !result.value().objects().equals(List.of(origin.step()))) return unresolved();
+                    if (mayReport && !recover) {
+                        return steps.lookup(binding.id(), origin.step()).thenCompose(verified ->
+                                verified.equals(result) ? completedFuture(ok(true)) : unresolved());
+                    }
+                    return completedFuture(ok(true));
+                });
+            });
+        }
+        return chain;
+    }
+
+    private static boolean superseded(PlanContext current, long delta) {
+        return switch (current.step().state()) {
+            case DONE -> delta > 0;
+            case RUNNING -> delta >= 2;
+            // BLOCKED can be a read-time overlay. Require proof of a persisted change too.
+            case BLOCKED -> delta > 0 && onlyPageMutable(current);
+            case AWAITING_ACCEPTANCE -> delta >= 2 && onlyPageMutable(current);
+            default -> false;
+        };
+    }
+
+    /** DONE is irreversible. All transitive prerequisites were already DONE at admission.
+     * A now-completed independent branch is not proof it was completed back then. */
+    private static boolean onlyPageMutable(PlanContext current) {
+        var required = new HashSet<UUID>();
+        required.add(current.step().spec().id());
+        for (var step : current.plan().ordered().reversed()) {
+            var id = step.spec().id();
+            if (!required.contains(id) || !id.equals(current.step().spec().id()) && step.state() != DONE) return false;
+            for (var input : step.spec().inputs()) {
+                if (input.predecessor() != null) required.add(input.predecessor());
+            }
+        }
+        return required.size() == current.plan().ordered().size();
     }
 }

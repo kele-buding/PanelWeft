@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,13 +42,17 @@ class PlanPageRecoveryTest {
     private DraftMark mark;
     private Ref newFrame;
     private int initialFeedbacks;
+    private final List<StepSpec> independent = new ArrayList<>();
 
     private Path project() { return home.resolve("计划交付"); }
     private OperationId id() { return new OperationId(randomUUID()); }
     private Query query() { return new Query(session, randomUUID()); }
     private Location page() {
-        return new Location(View.PAGE, session, demo.page().asset(), demo.page(), null, null, null, null,
-                null, null, story.plan, story.replace.id());
+        return page(demo.page(), story.plan, story.replace.id());
+    }
+
+    private Location page(Ref base, UUID plan, UUID step) {
+        return new Location(View.PAGE, session, base.asset(), base, null, null, null, null, null, null, plan, step);
     }
 
     private static <T> T await(CompletionStage<T> work) {
@@ -65,14 +70,27 @@ class PlanPageRecoveryTest {
                 new GenerationRepository(), tx);
     }
 
-    @BeforeEach void setup() {
+    @BeforeEach void setup(TestInfo info) {
         var module = new PlanPageWorkbenchProbe.Module();
         runtime = ProjectRuntime.assemble(home.resolve("索引"), module);
         tx = module.tx;
         demo = DemoProject.seedForUpdate(runtime, project());
         session = demo.session();
         story = new UpdateStory(runtime, null, demo);
-        story.create();
+        if (info.getTags().contains("independent")) {
+            for (String name : List.of("船长", "报童")) {
+                var role = EvidenceProbe.text(runtime, session, Kind.CHARACTER, null, name, "独立手改");
+                independent.add(new StepSpec(randomUUID(), role, Work.MANUAL, List.of(), List.of()));
+            }
+            var selected = new ArrayList<>(independent);
+            selected.add(story.draw);
+            selected.add(story.replace);
+            var preview = ok(runtime.plans().preview(query(), selected));
+            var created = ok(runtime.plans().create(new Write(session, id(), null, null, null), preview));
+            ok(runtime.acknowledge(runtime.session(), created.key(), Status.OK));
+            story.plan = created.objects().getFirst();
+            assertEquals(selected, story.read().ordered().stream().map(Step::spec).toList());
+        } else story.create();
         wire(runtime.plans());
         var local = ok(runtime.localGeneration().orElseThrow().execute(session,
                 service -> CompletableFuture.completedFuture(Results.ok(service))));
@@ -157,6 +175,10 @@ class PlanPageRecoveryTest {
 
     private OpKey failSwap(boolean planned) throws Exception {
         var write = planned ? planned(null) : new Write(session, id(), null, mark, null);
+        return failSwap(write);
+    }
+
+    private OpKey failSwap(Write write) throws Exception {
         var key = new OpKey(session.project(), Action.REPLACE_SLOTS, write.id());
         try (var db = DriverManager.getConnection("jdbc:sqlite:" + project().resolve("panelweft.sqlite").toUri());
              var statement = db.createStatement()) {
@@ -221,6 +243,7 @@ class PlanPageRecoveryTest {
         verify(BLOCKED, 1, 1);
         ok(runtime.acknowledge(runtime.session(), key, Status.FAILED));
         assertTrue(swaps().isEmpty());
+        assertEquals(0, count("operation WHERE action='FEEDBACK' AND delivered=0"));
     }
 
     @Test void unrelatedSwapOnSamePageAndDraftIsNeverClaimedByPlan() throws Exception {
@@ -254,6 +277,353 @@ class PlanPageRecoveryTest {
         assertNotEquals(Status.OK, await(report(key)).status());
         verify(AWAITING_ACCEPTANCE, 1, 2);
         assertEquals(1, swaps().size());
+        var review = ok(review(key));
+        assertTrue(review.historical());
+        assertEquals(AWAITING_ACCEPTANCE, review.current().step().state());
+        assertEquals(key, review.key());
+        assertEquals(mark, review.mark());
+        assertEquals(result, review.terminal());
+        assertEquals(1, swaps().size(), "Review alone must not deliver the old failure");
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+        ok(plans.pageWrites().confirmHistory(review));
+        assertTrue(swaps().isEmpty());
+        assertEquals(result, receipt(key));
+        assertEquals(0, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+
+        // A new user confirmation starts a distinct command, and only it may create V2.
+        reopen();
+        var current = ok(plans.startPage(page()));
+        assertEquals(AWAITING_ACCEPTANCE, current.step().state());
+        var service = new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands());
+        var draft = new PageDraftCoordinator(runtime.drafts(), new DraftId(randomUUID()));
+        var fresh = service.freeze(draft, ok(service.loadHints(session, demo.page())), current.changes(),
+                List.of(), null, "重新确认上格").value();
+        assertNotEquals(mark.draft(), fresh.submitted().draft());
+        var write = new Write(session, id(), null, fresh.submitted(), story.replace.id());
+        ok(plans.pageWrites().record(current, write, fresh.swap()));
+        var saved = ok(service.commit(session, draft, fresh, write.id(), write.step()));
+        assertNotEquals(key, saved.key());
+        ok(runtime.acknowledge(runtime.session(), saved.key(), Status.OK));
+        assertEquals(result, receipt(key));
+        verify(DONE, 2, 2);
+        assertTrue(swaps().isEmpty());
+    }
+
+    private Result<Receipt> receipt(OpKey key) {
+        return ok(runtime.commands().receipt(query(), key)).outcome();
+    }
+
+    private CompletionStage<Result<PlanPageWrites.FailureReview>> review(OpKey key) {
+        return plans.pageWrites().reviewFailure(page(), key, mark, receipt(key));
+    }
+
+    @Test @Tag("independent") void onlyOtherStepAdvancedAndFailureStillNeedsFeedback() throws Exception {
+        var key = failSwap(true);
+        var old = story.read();
+        var after = story.report(independent.getFirst(), Fact.STARTED);
+        assertEquals(old.revision() + 1, after.revision());
+        assertEquals(old.ordered().getLast(), after.ordered().getLast());
+        assertEquals(RUNNING, after.ordered().getFirst().state());
+        reopen();
+        var review = ok(review(key));
+        assertFalse(review.historical());
+        assertEquals(BLOCKED, review.current().step().state());
+        assertEquals(after.ordered().getFirst(), story.read().ordered().getFirst());
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS' AND basis_id='"
+                + key.id().value() + "' AND expected_revision=" + after.revision()));
+        assertNotEquals(Status.OK, await(plans.pageWrites().confirmHistory(review)).status());
+        assertEquals(1, swaps().size());
+        verify(BLOCKED, 1, 2);
+        ok(runtime.acknowledge(runtime.session(), key, Status.FAILED));
+        assertTrue(swaps().isEmpty());
+        assertEquals(AWAITING_ACCEPTANCE, ok(plans.startPage(page())).step().state());
+        verify(AWAITING_ACCEPTANCE, 1, 3);
+    }
+
+    @Tag("independent") @ParameterizedTest @ValueSource(booleans = {true, false})
+    void rejectedFeedbackHasToBeVerifiedBeforeUsingTheNewRevision(boolean admitted) throws Exception {
+        var key = failSwap(true);
+        var entered = new CompletableFuture<Write>();
+        var release = new CompletableFuture<Void>();
+        var updates = runtime.plans();
+        wire((UpdatePlanService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{UpdatePlanService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("feedback") && ((Feedback) args[1]).fact() == Fact.FAILED) {
+                        var write = (Write) args[0];
+                        entered.complete(write);
+                        if (!admitted) return CompletableFuture.completedFuture(Results.fail(Code.PENDING));
+                        return release.thenCompose(ignored -> updates.feedback(write, (Feedback) args[1]));
+                    }
+                    return method.invoke(updates, args);
+                }));
+        var reviewing = review(key);
+        var originalFeedback = new OpKey(session.project(), Action.FEEDBACK, await(entered).id());
+        var after = story.report(independent.getFirst(), Fact.STARTED);
+        release.complete(null);
+        var rejected = await(reviewing);
+        assertEquals(admitted ? Status.FAILED : Status.UNKNOWN, receipt(originalFeedback).status());
+        assertNotEquals(Status.OK, rejected.status());
+        assertEquals(1, swaps().size());
+        verify(AWAITING_ACCEPTANCE, 1, admitted ? 2 : 1);
+        reopen();
+        var failedRead = interruptReceipt(originalFeedback, "queryFailed");
+        assertNotEquals(Status.OK, await(review(key)).status());
+        assertEquals(1, swaps().size());
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        verify(AWAITING_ACCEPTANCE, 1, admitted ? 2 : 1);
+        failedRead.set(false);
+        var recovered = ok(review(key));
+        assertEquals(Status.FAILED, receipt(originalFeedback).status());
+        assertEquals(Code.STATE_CONFLICT, receipt(originalFeedback).problem().code());
+        assertFalse(recovered.historical());
+        assertEquals(after.ordered().getFirst(), recovered.current().plan().ordered().getFirst());
+        assertEquals(2, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        assertEquals(1, count("operation WHERE action='FEEDBACK' AND status='FAILED'"));
+        verify(BLOCKED, 1, 3);
+        ok(runtime.acknowledge(runtime.session(), key, Status.FAILED));
+        assertTrue(swaps().isEmpty());
+    }
+
+    @Test @Tag("independent") void ambiguousRevisionGapKeepsTheFailedWriteUndelivered() throws Exception {
+        var key = failSwap(true);
+        var before = story.read();
+        story.report(independent.getFirst(), Fact.STARTED);
+        var after = story.report(independent.getLast(), Fact.STARTED);
+        assertEquals(before.revision() + 2, after.revision());
+        assertEquals(before.ordered().getLast(), after.ordered().getLast());
+        reopen();
+        assertNotEquals(Status.OK, await(review(key)).status());
+        assertEquals(1, swaps().size());
+        assertEquals(after, story.read());
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+    }
+
+    @Test void alreadyReportedFailureBecomesHistoryWhenTheStepResumesBeforeDelivery() throws Exception {
+        var key = failSwap(true);
+        assertEquals(BLOCKED, ok(report(key)).step().state());
+        var resumed = story.report(story.replace, Fact.READY_TO_ACCEPT);
+        reopen();
+        var history = ok(review(key));
+        assertTrue(history.historical());
+        assertEquals(resumed, history.current().plan());
+        assertEquals(1, swaps().size());
+        ok(plans.pageWrites().confirmHistory(history));
+        assertTrue(swaps().isEmpty());
+        assertEquals(resumed, story.read());
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+    }
+
+    @Test void missingLegacyOriginCannotBeInferredFromAnExactPageAndDraft() throws Exception {
+        // A pre-V5 planned replacement has Write.step in Core, but no B-side origin.
+        var untracked = new Write(session, id(), null, mark, story.replace.id());
+        var key = failSwap(untracked);
+        assertEquals(0, count("gen_plan_replacement"));
+        assertEquals(1, count("operation WHERE action='REPLACE_SLOTS' AND step_id='" + story.replace.id() + "'"));
+        reopen();
+        assertNotEquals(Status.OK, await(review(key)).status());
+        assertEquals(List.of(key), swaps().stream().map(PendingOperation::key).toList());
+        verify(AWAITING_ACCEPTANCE, 1, 0);
+    }
+
+    @Test void historicalReviewRequiresEveryOriginalIdentityAndTheExactTerminalResult() throws Exception {
+        var key = failSwap(true);
+        story.report(story.replace, Fact.FAILED);
+        story.report(story.replace, Fact.READY_TO_ACCEPT);
+        reopen();
+        var writes = plans.pageWrites();
+        var failure = receipt(key);
+        var wrongKey = new OpKey(session.project(), Action.REPLACE_SLOTS, id());
+        assertNotEquals(Status.OK, await(writes.reviewFailure(page(), wrongKey, mark, failure)).status());
+        for (var wrong : List.of(new DraftMark(new DraftId(randomUUID()), mark.sequence()),
+                new DraftMark(mark.draft(), mark.sequence() + 1))) {
+            assertNotEquals(Status.OK, await(writes.reviewFailure(page(), key, wrong, failure)).status());
+        }
+        var differentVersion = new Ref(demo.page().asset(), new VersionId(randomUUID()));
+        for (var wrong : List.of(page(differentVersion, story.plan, story.replace.id()),
+                page(demo.page(), randomUUID(), story.replace.id()), page(demo.page(), story.plan, randomUUID()))) {
+            assertNotEquals(Status.OK, await(writes.reviewFailure(wrong, key, mark, failure)).status());
+        }
+        assertNotEquals(Status.OK, await(writes.reviewFailure(page(), key, mark,
+                Results.fail(failure.problem().code()))).status());
+        assertEquals(1, swaps().size());
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+    }
+
+    private AtomicBoolean interruptReceipt(OpKey key, String fault) {
+        var unavailable = new AtomicBoolean(true);
+        var commands = (AssetCommandService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{AssetCommandService.class}, (proxy, method, args) -> {
+                    if (unavailable.get() && method.getName().equals("receipt") && key.equals(args[1])) {
+                        return switch (fault) {
+                            case "unknown" -> CompletableFuture.completedFuture(
+                                    Results.ok(new Lookup(key, Results.fail(Code.PENDING))));
+                            case "queryFailed" -> CompletableFuture.completedFuture(Results.fail(Code.PERSISTENCE_ERROR));
+                            default -> CompletableFuture.failedFuture(new IllegalStateException("lookup unavailable"));
+                        };
+                    }
+                    return method.invoke(runtime.commands(), args);
+                });
+        plans = new PlanWorkflow(session, runtime.plans(), runtime.queries(), commands, runtime,
+                new GenerationRepository(), tx);
+        return unavailable;
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"unknown", "queryFailed", "exception"})
+    void inconclusiveOriginalReceiptPreventsReviewAndConfirmation(String fault) throws Exception {
+        var key = failSwap(true);
+        story.report(story.replace, Fact.FAILED);
+        story.report(story.replace, Fact.READY_TO_ACCEPT);
+        var unavailable = interruptReceipt(key, fault);
+        assertNotEquals(Status.OK, await(review(key)).status());
+        unavailable.set(false);
+        var reviewed = ok(review(key));
+        assertTrue(reviewed.historical());
+        unavailable.set(true);
+        assertNotEquals(Status.OK, await(plans.pageWrites().confirmHistory(reviewed)).status());
+        assertEquals(List.of(key), swaps().stream().map(PendingOperation::key).toList());
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+        unavailable.set(false);
+        ok(plans.pageWrites().confirmHistory(reviewed));
+        assertTrue(swaps().isEmpty());
+        verify(AWAITING_ACCEPTANCE, 1, 2);
+    }
+
+    @Test void twoReviewersOfTheSameWriteCannotDuplicateFailureFeedback() throws Exception {
+        var key = failSwap(true);
+        var terminal = receipt(key);
+        // Both workspaces enter recovery while the first pending read is delayed.
+        var gate = new CompletableFuture<Void>();
+        var projects = (ProjectService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{ProjectService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("pending")) {
+                        return runtime.pending(runtime.session()).thenCombine(gate, (items, ignored) -> items);
+                    }
+                    return method.invoke(runtime, args);
+                });
+        var first = new PlanWorkflow(session, runtime.plans(), runtime.queries(), runtime.commands(),
+                projects, new GenerationRepository(), tx);
+        var second = new PlanWorkflow(session, runtime.plans(), runtime.queries(), runtime.commands(),
+                projects, new GenerationRepository(), tx);
+        var one = first.pageWrites().reviewFailure(page(), key, mark, terminal);
+        var two = second.pageWrites().reviewFailure(page(), key, mark, terminal);
+        assertFalse(one.toCompletableFuture().isDone());
+        gate.complete(null);
+        var results = List.of(await(one), await(two));
+        assertTrue(results.stream().anyMatch(r -> r.status() == Status.OK));
+        for (var reply : results) {
+            if (reply.status() == Status.OK) {
+                assertFalse(reply.value().historical());
+                assertEquals(BLOCKED, reply.value().current().step().state());
+            }
+        }
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        assertEquals(1, swaps().size());
+        verify(BLOCKED, 1, 1);
+        ok(runtime.acknowledge(runtime.session(), key, Status.FAILED));
+        assertTrue(swaps().isEmpty());
+    }
+
+    @Test void lateReviewerMustRecheckTheOtherTabsCommittedFeedback() throws Exception {
+        var key = failSwap(true);
+        var entered = new CompletableFuture<Void>();
+        var release = new CompletableFuture<Void>();
+        var updates = runtime.plans();
+        var delayed = (UpdatePlanService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{UpdatePlanService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("get")) {
+                        entered.complete(null);
+                        return release.thenCompose(ignored -> updates.get((Query) args[0], (UUID) args[1]));
+                    }
+                    return method.invoke(updates, args);
+                });
+        var second = new PlanWorkflow(session, delayed, runtime.queries(), runtime.commands(),
+                runtime, new GenerationRepository(), tx);
+        var late = second.pageWrites().reviewFailure(page(), key, mark, receipt(key));
+        await(entered);
+        assertFalse(ok(review(key)).historical());
+        release.complete(null);
+        var reply = await(late);
+        if (reply.status() == Status.OK) {
+            assertFalse(reply.value().historical(), "Another tab reported this exact failure");
+            assertEquals(BLOCKED, reply.value().current().step().state());
+        }
+        assertEquals(1, count("gen_plan_feedback WHERE basis_action='REPLACE_SLOTS'"));
+        assertEquals(1, swaps().size());
+        verify(BLOCKED, 1, 1);
+    }
+
+    @Test void completedStepStillRoutesItsEarlierFailedWriteForDeliveryOnly() throws Exception {
+        var failed = failSwap(true);
+        var rejected = receipt(failed);
+        // An ordinary editor must not issue failure feedback for a still-active plan.
+        assertNotEquals(Status.OK, await(plans.pageWrites().reviewHistory(demo.page().asset())).status());
+        verify(AWAITING_ACCEPTANCE, 1, 0);
+        // A separate client completes the same Core step using its own confirmed draft and key.
+        var otherMark = new DraftMark(new DraftId(randomUUID()), 1);
+        var other = new Write(session, id(), null, otherMark, story.replace.id());
+        var saved = ok(runtime.commands().replaceSlots(other, swap));
+        assertNotEquals(mark.draft(), otherMark.draft());
+        assertNotEquals(failed, saved.key());
+        var completed = story.read();
+        verify(DONE, 2, 0);
+        reopen();
+        assertEquals(2, swaps().size());
+        assertEquals(Status.FAILED, await(runtime.plans().handoff(query(), story.plan, story.replace.id(),
+                completed.revision(), Work.REPLACE, null, null)).status());
+        var writes = plans.pageWrites();
+        var review = ok(writes.reviewHistory(demo.page().asset()));
+        assertEquals(failed, review.key());
+        assertEquals(mark, review.mark());
+        assertEquals(rejected, review.terminal());
+        var entry = review.current().entry();
+        assertEquals(View.PAGE, entry.view());
+        assertEquals(session, entry.session());
+        assertEquals(demo.page(), entry.exact());
+        assertEquals(story.plan, entry.plan());
+        assertEquals(story.replace.id(), entry.step());
+        assertTrue(review.historical());
+        assertEquals(DONE, review.current().step().state());
+        assertEquals(2, swaps().size());
+        ok(writes.confirmHistory(review));
+        assertEquals(List.of(saved.key()), swaps().stream().map(PendingOperation::key).toList());
+        assertEquals(completed, story.read());
+        assertEquals(rejected, receipt(failed));
+        assertEquals(saved, receipt(saved.key()).value());
+        assertNotEquals(Status.OK, await(writes.reviewHistory(demo.page().asset())).status());
+        ok(runtime.acknowledge(runtime.session(), saved.key(), Status.OK));
+        verify(DONE, 2, 0);
+    }
+
+    @Test void committedHistoricalAckCanBeVerifiedAfterItsReplyWasLost() throws Exception {
+        var key = failSwap(true);
+        story.report(story.replace, Fact.FAILED);
+        var resumed = story.report(story.replace, Fact.READY_TO_ACCEPT);
+        var otherTab = ok(review(key));
+        var lose = new AtomicBoolean(true);
+        var projects = (ProjectService) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{ProjectService.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("acknowledge") && key.equals(args[1])
+                            && lose.compareAndSet(true, false)) {
+                        return runtime.acknowledge(runtime.session(), key, (Status) args[2])
+                                .thenApply(ignored -> Results.fail(Code.PERSISTENCE_ERROR));
+                    }
+                    return method.invoke(runtime, args);
+                });
+        plans = new PlanWorkflow(session, runtime.plans(), runtime.queries(), runtime.commands(), projects,
+                new GenerationRepository(), tx);
+        var first = ok(review(key));
+        assertTrue(first.historical());
+        var attempt = await(plans.pageWrites().confirmHistory(first));
+        assertFalse(lose.get());
+        assertTrue(swaps().isEmpty(), "Core committed the ACK before its reply was lost");
+        assertNotEquals(Status.OK, attempt.status());
+        ok(plans.pageWrites().confirmHistory(first));
+        ok(plans.pageWrites().confirmHistory(otherTab));
+        assertEquals(resumed, story.read());
+        assertEquals(first.terminal(), receipt(key));
+        verify(AWAITING_ACCEPTANCE, 1, 2);
     }
 
     @Test void duplicateNameCheckAndReconfirmationPreserveBothSlotsAndHistory() {

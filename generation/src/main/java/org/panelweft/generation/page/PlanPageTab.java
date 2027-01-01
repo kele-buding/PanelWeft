@@ -13,6 +13,7 @@ import javafx.scene.image.ImageView;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.generation.plan.PlanContext;
+import org.panelweft.generation.plan.PlanPageWrites.FailureReview;
 import org.panelweft.generation.plan.PlanWorkflow;
 import org.panelweft.ui.*;
 
@@ -40,6 +41,8 @@ final class PlanPageTab implements WorkspaceTab {
     private ReplacementDraft frozen;
     private PlanContext shown;
     private Evidence evidence;
+    private FailureReview history;
+    private boolean retryHistory;
     private String summary;
 
     PlanPageTab(Location entry, PlanWorkflow plans, PageTools tools, AssetQueryService queries,
@@ -204,7 +207,9 @@ final class PlanPageTab implements WorkspaceTab {
     private void act() {
         if (busy || closed) return;
         if (delivery.pending()) {
-            if (delivery.displayed()) acknowledge();
+            if (history != null) confirmHistory();
+            else if (delivery.displayed()) acknowledge();
+            else if (delivery.terminal() != null && delivery.terminal().status() == Status.FAILED) reviewFailure();
             else receive(delivery.lookup(), true);
             return;
         }
@@ -269,10 +274,7 @@ final class PlanPageTab implements WorkspaceTab {
             if (result.status() == Status.UNKNOWN) { message(result.problem().message()); return; }
             if (result.status() == Status.FAILED) {
                 frozen = null;
-                run("换图未保存，正在核对原操作和计划反馈…", delivery.reportFailure(), blocked -> {
-                    message("换图未保存，计划步骤已受阻。请重新核对后续存。" + result.problem().message());
-                    acknowledge();
-                });
+                reviewFailure();
                 return;
             }
             if (result.status() == Status.OK) {
@@ -287,6 +289,51 @@ final class PlanPageTab implements WorkspaceTab {
                 message(problem.message());
             }
             acknowledge();
+        }, Platform::runLater);
+    }
+
+    private void reviewFailure() {
+        run("换图未保存，正在核对原操作和计划反馈…", delivery.reviewFailure(), review -> {
+            var page = review.current().target();
+            String name = page.name() + " · V" + page.info().versionNumber();
+            if (!review.historical()) {
+                message(name + " 换图未保存，计划步骤已受阻。请重新核对后续存。" + review.terminal().problem().message());
+                acknowledge();
+                return;
+            }
+            history = review;
+            retryHistory = false;
+            title.setText(name + "  /  原换图失败");
+            var explanation = new Label(failureDescription(review));
+            explanation.setId("plan-page-failure");
+            explanation.setWrapText(true);
+            previews.getChildren().setAll(explanation);
+            message("请核对原换图的失败结果。" + review.terminal().problem().message());
+        });
+    }
+
+    static String failureDescription(FailureReview review) {
+        var page = review.current().target();
+        return page.name() + " · V" + page.info().versionNumber() + " 的原换图未保存，未生成新的正式版本。\n"
+                + "原计划已变化。确认后，这次失败将不再显示为待核对，不会修改当前计划或重新换图。\n"
+                + "可返回计划查看当前步骤，或确认后重新核对页面。";
+    }
+
+    private void confirmHistory() {
+        busy = true;
+        message("正在复核原换图与计划记录…");
+        plans.pageWrites().confirmHistory(history).whenCompleteAsync((ack, error) -> {
+            if (closed) return;
+            busy = false;
+            if (error != null || ack == null || ack.status() != Status.OK) {
+                retryHistory = true;
+                message("尚未确认交付，请重试确认。" + (ack == null ? "" : ack.problem().message()));
+                return;
+            }
+            delivery.clear();
+            history = null;
+            previews.getChildren().clear();
+            message("原换图失败结果已确认，当前计划未修改。请重新核对页面。");
         }, Platform::runLater);
     }
 
@@ -318,7 +365,8 @@ final class PlanPageTab implements WorkspaceTab {
         status.setText(text);
         refresh.setDisable(busy || delivery.pending());
         action.setDisable(busy || !delivery.pending() && frozen == null);
-        action.setText(delivery.pending() ? delivery.displayed() ? "重试确认" : "核对原换图"
+        action.setText(history != null ? retryHistory ? "重试确认" : "确认失败结果"
+                : delivery.pending() ? delivery.displayed() ? "重试确认" : "核对原换图"
                 : frozen == null || shown.step().state() == READY ? "开始换图"
                 : shown.step().state() == BLOCKED ? "核对后续存"
                 : shown.step().state() == RUNNING ? "核对格位" : "保存新版本");
@@ -341,7 +389,8 @@ final class PlanPageTab implements WorkspaceTab {
     }
     @Override public CompletionStage<Result<Leave>> requestLeave() {
         if (busy) return completedFuture(PageResults.ok(Leave.CANCEL));
-        if (!delivery.pending()) return completedFuture(PageResults.ok(Leave.CLEAN));
+        // A verified historical result is durable even if another tab has already confirmed it.
+        if (!delivery.pending() || history != null) return completedFuture(PageResults.ok(Leave.CLEAN));
         busy = true;
         message(status.getText());
         return delivery.recorded().handleAsync((recorded, error) -> {

@@ -6,7 +6,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.panelweft.api.*;
-import org.panelweft.generation.plan.PlanContext;
+import org.panelweft.generation.plan.PlanPageWrites.FailureReview;
 import org.panelweft.generation.plan.PlanPageWrites;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.ReceiptDelivery;
@@ -92,8 +92,8 @@ final class PageCommandDelivery {
         command = original;
     }
 
-    CompletionStage<Result<PlanContext>> reportFailure() {
-        return writes.failed(planEntry, command.key(), command.mark(), terminal);
+    CompletionStage<Result<FailureReview>> reviewFailure() {
+        return writes.reviewFailure(planEntry, command.key(), command.mark(), terminal);
     }
 
     boolean sameDraft(Draft draft) {
