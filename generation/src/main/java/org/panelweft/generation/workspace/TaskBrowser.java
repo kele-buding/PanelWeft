@@ -104,6 +104,7 @@ final class TaskBrowser extends VBox {
     }
 
     void refresh() {
+        if (closed) return;
         int stamp = ++ticket;
         status.setText("正在读取…");
         var repository = studio.repository;
@@ -118,11 +119,11 @@ final class TaskBrowser extends VBox {
                     for (var item : operations.value()) if (item.candidate() != null) pending.add(item.candidate());
                     return captions(rows, pending);
                 })).whenCompleteAsync((rows, error) -> {
-                    if (stamp != ticket) return;
+                    if (closed || stamp != ticket) return;
                     if (error != null) { status.setText("读取失败，保留原列表，请刷新"); return; }
                     all = rows;
                     apply();
-                }, Platform::runLater);
+                }, studio::runLater);
     }
 
     private CompletionStage<List<Row>> captions(List<Row> rows, Set<CandidateId> pending) {
@@ -154,7 +155,7 @@ final class TaskBrowser extends VBox {
                 + (row.pending() ? "待核对 " : "") + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
                 .toLowerCase(Locale.ROOT).contains(fragment)).toList());
         if (selected != null) list.getItems().stream().filter(row -> row.task().taskId().equals(selected.task().taskId()))
-                .findFirst().ifPresent(list.getSelectionModel()::select);
+                .findFirst().ifPresentOrElse(list.getSelectionModel()::select, list.getSelectionModel()::clearSelection);
         status.setText(list.getItems().size() + " 条记录");
     }
 

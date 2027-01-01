@@ -40,10 +40,7 @@ public final class CandidateViewAssembler {
         if (task == null || attempt == null || storedInputs.isEmpty()) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选来源不完整");
         }
-        TaskInputRecord first = storedInputs.getFirst();
-        if (first.useKind() != org.panelweft.api.Use.SOURCE
-                || (task.planId() == null && !first.position().equals("shot"))
-                || !first.input().equals(task.shot())) {
+        if (!GenerationRepository.validInputs(task, storedInputs)) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选来源分镜不一致");
         }
         List<Link> inputs = new ArrayList<>(storedInputs.size());

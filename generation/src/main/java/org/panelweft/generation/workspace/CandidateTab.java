@@ -2,7 +2,6 @@ package org.panelweft.generation.workspace;
 
 import java.util.List;
 import java.util.concurrent.*;
-import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
@@ -45,8 +44,7 @@ final class CandidateTab extends StudioTab {
         check = null;
         actions.getItems().setAll(reload);
         message.setText("核对候选修订、原图和来源…");
-        show(studio.adoption.review(at.candidate()), current -> {
-            if (read != version) return;
+        show(studio.adoption.review(at.candidate()), () -> read == version, current -> {
             if (!at.task().equals(current.row().taskId())
                     || at.plan() != null && (!at.plan().equals(current.plan()) || !java.util.Objects.equals(at.step(), current.step()))) {
                 message.setText("候选与指定任务或计划不匹配");
@@ -57,7 +55,7 @@ final class CandidateTab extends StudioTab {
             if (review.row().retainedAt() != null) studio.received(review.row()).thenAcceptAsync(ack -> {
                 if (!closed && read == version && !ack)
                     studio.host.notifyUser("候选登记回执尚未核实，请到待核对操作查看", java.util.Optional.empty());
-            }, Platform::runLater);
+            }, studio::runLater);
         });
     }
 
@@ -155,7 +153,7 @@ final class CandidateTab extends StudioTab {
             if (error != null || result == null) message.setText("状态待核对，请重新读取");
             else if (result.status() != Status.OK) message.setText(result.problem().message());
             else { studio.refresh(); load(); }
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     private void adopt() {
@@ -181,7 +179,7 @@ final class CandidateTab extends StudioTab {
                     if (error != null || reply == null) message.setText("无法核实计划步骤，请核对原任务");
                     else if (reply.status() != Status.OK) message.setText(reply.problem().message());
                     else submit.run();
-                }, Platform::runLater);
+                }, studio::runLater);
             }
         });
     }
@@ -229,8 +227,8 @@ final class CandidateTab extends StudioTab {
                     scroll.setVvalue(1);
                 } else if (outcome.status() == Status.OK) load();
                 else actions.getItems().setAll(reload);
-            }, Platform::runLater);
-        }, Platform::runLater);
+            }, studio::runLater);
+        }, studio::runLater);
     }
 
     private void pending() {

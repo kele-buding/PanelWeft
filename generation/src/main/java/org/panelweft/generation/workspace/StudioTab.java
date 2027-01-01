@@ -5,7 +5,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
-import javafx.application.Platform;
+import java.util.function.BooleanSupplier;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
 import javafx.scene.control.*;
@@ -94,12 +94,16 @@ abstract class StudioTab implements WorkspaceTab {
     }
 
     <T> void show(CompletionStage<Result<T>> stage, Consumer<T> success) {
+        show(stage, () -> true, success);
+    }
+
+    <T> void show(CompletionStage<Result<T>> stage, BooleanSupplier current, Consumer<T> success) {
         stage.whenCompleteAsync((result, error) -> {
-            if (closed) return;
+            if (closed || !current.getAsBoolean()) return;
             if (error != null || result == null) message.setText("操作未能核实，请重新读取");
             else if (result.status() != Status.OK) message.setText(result.problem().message());
             else success.accept(result.value());
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     void busy(boolean value) {
@@ -115,7 +119,7 @@ abstract class StudioTab implements WorkspaceTab {
             if (closed) return;
             busy(false);
             if (error == null && answer != null && Boolean.TRUE.equals(answer.value())) confirmed.run();
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     @Override public Location location() { return at; }

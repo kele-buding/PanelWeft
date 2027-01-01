@@ -3,7 +3,6 @@ package org.panelweft.generation.workspace;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
-import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
@@ -14,11 +13,14 @@ import org.panelweft.ui.*;
 final class GenerationTab extends StudioTab {
     private final TextArea addition = new TextArea();
     private final TextArea base = read("", 4);
-    private final VBox sources = new VBox(6);
+    private GenerationInputs inputs;
+    private Link source;
+    private SourcePicker shotPicker;
+    private final List<SourcePicker> pickers = new ArrayList<>();
+    private Ref requestedShot;
+    private long redrawTicket;
     private final VBox previewBox = new VBox(8);
     private final VBox resultBox = new VBox(8);
-    private final Map<Link, Detail> selected = new LinkedHashMap<>();
-    private final Set<Ref> shown = new HashSet<>();
     private final ComboBox<String> size = new ComboBox<>();
     private final Button send = Ui.button("确认生成", Icon.PLAY, this::confirmGeneration);
     private final Button preview = Ui.button("预览发送内容", Icon.EYE, this::preview);
@@ -29,7 +31,7 @@ final class GenerationTab extends StudioTab {
     private Location entry;
     private boolean edited;
     private long revision;
-    private int required;
+    private boolean planSubmitted;
     private ServiceSetting setting;
     private PlanContext plan;
     private final Label model = wrap("");
@@ -51,12 +53,14 @@ final class GenerationTab extends StudioTab {
         }
         if (at.exact() == null) {
             message.setText("请从已保存的具体分镜或画格版本进入");
-            body.getChildren().add(new SourcePicker(studio, Kind.SHOT, "选择分镜",
-                    info -> studio.host.open(studio.at(View.GENERATE, info.ref()))));
+            shotPicker = new SourcePicker(studio, Kind.SHOT, "选择分镜",
+                    info -> studio.host.open(studio.at(View.GENERATE, info.ref())));
+            body.getChildren().add(shotPicker);
             return;
         }
         message.setText("正在读取来源…");
         show(studio.assets.detail(studio.query(), at.exact()), detail -> {
+            if (!detail.info().ref().equals(at.exact())) { message.setText("来源版本不匹配"); return; }
             if (at.view() == View.FRAME && detail.kind() == Kind.FRAME) frame(detail);
             else if (at.view() == View.GENERATE && detail.kind() == Kind.SHOT) open(detail, List.of());
             else message.setText("入口版本类型不匹配");
@@ -77,7 +81,10 @@ final class GenerationTab extends StudioTab {
         }
         frame = plan.originalFrame();
         frameTitle = caption(plan.target());
-        show(studio.assets.detail(studio.query(), plan.shot()), item -> open(item, plan.selectedLinks()));
+        show(studio.assets.detail(studio.query(), plan.shot()), item -> {
+            if (item.info().ref().equals(plan.shot())) open(item, plan.inputs());
+            else message.setText("计划分镜版本不匹配");
+        });
     }
 
     private void frame(Detail detail) {
@@ -92,8 +99,9 @@ final class GenerationTab extends StudioTab {
         if (original != null) body.getChildren().add(more("原生成提示词", read(original.prompt(), 4)));
         if (source == null) {
             message.setText("没有关联分镜，请为重绘选择具体版本");
-            body.getChildren().add(new SourcePicker(studio, Kind.SHOT, "使用此分镜重绘",
-                    version -> redraw(version.ref(), inputs)));
+            shotPicker = new SourcePicker(studio, Kind.SHOT, "使用此分镜重绘",
+                    version -> redraw(version.ref(), inputs));
+            body.getChildren().add(shotPicker);
         } else {
             message.setText("重新生成会保留原稿，采用后才追加版本");
             var redraw = Ui.button("重新生成", Icon.GENERATE, () -> redraw(source, inputs));
@@ -104,7 +112,17 @@ final class GenerationTab extends StudioTab {
     }
 
     private void redraw(Ref ref, List<Link> inputs) {
-        show(studio.assets.detail(studio.query(), ref), detail -> open(detail, inputs));
+        if (closed || shot != null || edited) return;
+        long request = ++redrawTicket;
+        var target = frame;
+        requestedShot = ref;
+        message.setText("正在读取所选分镜…");
+        show(studio.assets.detail(studio.query(), ref),
+                () -> request == redrawTicket && shot == null && !edited && target.equals(frame)
+                        && ref.equals(requestedShot), detail -> {
+                    if (!detail.info().ref().equals(ref)) message.setText("读取的分镜版本不匹配，请重新选择");
+                    else open(detail, inputs);
+                });
     }
 
     private FlowPane links(Ref ref) {
@@ -117,23 +135,34 @@ final class GenerationTab extends StudioTab {
             message.setText("分镜已停用、资源缺失或版本不可用，请核对后再试");
             return;
         }
+        var originals = inputs.stream().filter(link -> link.use() == Use.SOURCE).toList();
+        if (originals.size() > 1 || !originals.isEmpty() && !originals.getFirst().input().equals(detail.info().ref())) {
+            message.setText("原稿分镜来源不唯一或版本不匹配，无法恢复单分镜请求");
+            return;
+        }
+        if (shotPicker != null) shotPicker.close();
         shot = detail;
+        source = originals.isEmpty() ? new Link(shot.info().ref(), Use.SOURCE, "shot", null, null, null)
+                : originals.getFirst();
         entry = plan == null ? studio.at(View.GENERATE, detail.info().ref()) : at;
         body.getChildren().clear();
         body.getChildren().addAll(wrap(caption(shot)), links(shot.info().ref()));
         if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle, new Picture(this, frameTitle).from(frame)));
-        var context = new VBox(8, sources);
+        this.inputs = new GenerationInputs(this, plan != null);
+        var context = new VBox(8, this.inputs);
         for (var input : inputs) {
-            if (input.use() != Use.SOURCE) add(input, allowed(input));
+            if (input.use() != Use.SOURCE) this.inputs.add(input, allowed(input));
         }
-        for (var input : shot.effective()) add(input, false);
+        for (var input : shot.effective()) this.inputs.add(input, false);
         if (plan != null) body.getChildren().add(wrap("计划输入已锁定 · 确认生成后才启动步骤"));
         if (plan == null) for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
             var use = kind == Kind.CHARACTER ? Use.CHARACTER : Use.SCENE;
-            context.getChildren().add(more(kind == Kind.CHARACTER ? "添加角色文字" : "添加场景文字",
-                    new SourcePicker(studio, kind, "加入提示词", version -> add(
-                            new Link(version.ref(), use, "text-" + UUID.randomUUID(), null, null, null), true))));
+            var picker = new SourcePicker(studio, kind, "加入提示词", version -> this.inputs.pick(version.ref(), use));
+            pickers.add(picker);
+            context.getChildren().add(more(kind == Kind.CHARACTER ? "添加角色文字" : "添加场景文字", picker));
         }
+        if (frame != null && plan == null)
+            context.getChildren().addFirst(wrap("取消勾选或移除的内容不会用于本次生成，也不会写入新画格的引用。"));
         var section = Ui.section("关联资产 · 仅发送勾选的设定文字", context);
         base.setId("generation-base");
         addition.setId("generation-addition");
@@ -164,7 +193,7 @@ final class GenerationTab extends StudioTab {
         return new FlowPane(8, 6, model, size, settings);
     }
 
-    private static boolean usable(Detail detail) {
+    static boolean usable(Detail detail) {
         return detail.info().ability().selectable() && detail.info().ability().readable()
                 && detail.info().content() == Access.AVAILABLE;
     }
@@ -173,72 +202,16 @@ final class GenerationTab extends StudioTab {
         return link.use() == Use.CHARACTER || link.use() == Use.SCENE;
     }
 
-    private void add(Link input, boolean include) {
-        if (!shown.add(input.input()) && !(plan != null && include)) {
-            message.setText("此版本已在来源列表，请直接勾选");
-            return;
-        }
-        var row = new VBox(4);
-        var label = wrap("读取关联版本…");
-        row.getChildren().add(label);
-        sources.getChildren().add(row);
-        if (include) { required++; invalidate(); }
-        studio.assets.detail(studio.query(), input.input()).whenCompleteAsync((reply, error) -> {
-            if (closed) return;
-            if (include) required--;
-            if (error != null || reply.value() == null) {
-                label.setText("引用失效 · 无法读取，未加入请求");
-                row.getChildren().add(links(input.input()));
-                if (include) invalidate();
-                return;
-            }
-            var detail = reply.value();
-            var ref = input.input();
-            String role = switch (detail.kind()) {
-                case SCENE -> "场景";
-                case CHARACTER -> "角色";
-                case PROP -> "道具";
-                case SCRIPT -> "脚本";
-                case IMAGE -> "参考图";
-                default -> "关联资产";
-            };
-            var line = new FlowPane(8, 4);
-            row.getChildren().setAll(line);
-            String title = role + " · " + caption(detail);
-            if (allowed(input) && usable(detail)) {
-                var choose = new CheckBox(title);
-                choose.setWrapText(true);
-                choose.setSelected(include);
-                choose.setDisable(plan != null);
-                choose.setOnAction(event -> {
-                    if (choose.isSelected()) selected.put(input, detail);
-                    else selected.remove(input);
-                    changed();
-                    compose();
-                });
-                line.getChildren().add(choose);
-                if (include) { selected.put(input, detail); invalidate(); compose(); }
-
-            } else {
-                line.getChildren().add(wrap(title + " · 不外发"));
-            }
-            detail.effective().stream().filter(link -> link.use() == Use.REFERENCE_IMAGE
-                    || link.use() == Use.PROP).forEach(link -> add(link, false));
-            line.getChildren().addAll(go("查看", Icon.HISTORY, studio.at(View.HISTORY, ref)),
-                    go("依赖", Icon.GRAPH, studio.at(View.TRACE, ref)));
-            if (detail.content() instanceof ImageContent image)
-                row.getChildren().add(more("本地参考", new Picture(this, caption(detail)).load(image.resource())));
-        }, Platform::runLater);
-    }
-
-    private List<Link> ordered() {
-        if (plan != null) return plan.selectedLinks().stream().filter(selected::containsKey).toList();
-        return selected.keySet().stream().sorted(Comparator.comparing(Link::use)).toList();
+    void inputChanged(boolean userEdit) {
+        if (userEdit) edited = true;
+        invalidate();
+        compose();
+        preview.setDisable(planSubmitted || inputs.blocked());
     }
 
     private void compose() {
-        var links = ordered();
-        var draft = new PromptComposer().compose(shot, links, links.stream().map(selected::get).toList(), "");
+        var links = inputs.selected();
+        var draft = new PromptComposer().compose(shot, source, links, links.stream().map(inputs::detail).toList(), "");
         base.setText(draft.value() == null ? draft.problem().message() : draft.value().prompt());
     }
 
@@ -265,16 +238,16 @@ final class GenerationTab extends StudioTab {
     }
 
     private void preview() {
-        if (required != 0) { message.setText("正在读取选中的输入，请稍后再预览"); return; }
-        if (plan != null && !ordered().equals(plan.selectedLinks())) {
+        if (inputs.blocked() || planSubmitted) return;
+        if (plan != null && !inputs.selected().equals(plan.selectedLinks())) {
             message.setText("无法完整读取计划指定输入，请在计划内核对");
             return;
         }
         invalidate();
         resultBox.getChildren().clear();
         long ticket = revision;
-        var draft = new GenerationDraft(new TaskId(UUID.randomUUID()), ordered(), frame,
-                addition.getText(), parameters(), setting.endpoint().id());
+        var draft = new GenerationDraft(new TaskId(UUID.randomUUID()), inputs.selected(), frame,
+                addition.getText(), parameters(), setting.endpoint().id(), plan, source);
         message.setText("正在核对版本和模型能力…");
         var request = plan == null ? studio.local.preview(entry, draft)
                 : studio.plans.preview(studio.local, entry, draft);
@@ -291,7 +264,7 @@ final class GenerationTab extends StudioTab {
                     ? "真实网络调用 · " + endpoint.address() + "\n" + value.costNotice()
                     : "本地模拟 · 不联网，不产生真实费用。演示图为 8 × 8 色块";
             var summary = value.promptSegments().stream()
-                    .map(item -> item.title() + " V" + item.versionNumber()).collect(Collectors.joining("、"));
+                    .map(item -> item.title() + " V" + item.versionNumber() + " · " + item.position()).collect(Collectors.joining("、"));
             var full = read(value.prompt(), 6);
             full.setId("generation-final");
             previewBox.getChildren().setAll(Ui.label("发送前核对", "headline"),
@@ -300,7 +273,7 @@ final class GenerationTab extends StudioTab {
             send.setDisable(false);
             message.setText("请核对上方最终提示词、版本与费用");
             scrollToEnd();
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     private void confirmGeneration() {
@@ -345,7 +318,10 @@ final class GenerationTab extends StudioTab {
                 report(job, JobState.FAILED, reason);
             } else {
                 edited = false;
-                if (plan != null) preview.setDisable(true);
+                if (plan != null) {
+                    planSubmitted = true;
+                    preview.setDisable(true);
+                }
                 previewBox.getChildren().clear();
                 var candidate = result.value();
                 message.setText("已获得候选，采用后才写入正式画格");
@@ -357,11 +333,11 @@ final class GenerationTab extends StudioTab {
                 report(job, JobState.COMPLETED, "已登记候选");
             }
             scrollToEnd();
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     private void scrollToEnd() {
-        Platform.runLater(() -> {
+        studio.runLater(() -> {
             if (closed) return;
             root.applyCss();
             root.layout();
@@ -375,6 +351,8 @@ final class GenerationTab extends StudioTab {
     }
 
     @Override public void close() {
+        if (shotPicker != null) shotPicker.close();
+        pickers.forEach(SourcePicker::close);
         unsubscribe.run();
         super.close();
     }

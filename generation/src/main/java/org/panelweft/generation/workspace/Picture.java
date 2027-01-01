@@ -2,7 +2,6 @@ package org.panelweft.generation.workspace;
 
 import java.io.IOException;
 import java.util.concurrent.CompletionStage;
-import javafx.application.Platform;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
 import javafx.scene.image.*;
@@ -52,7 +51,7 @@ final class Picture extends VBox {
             if (failure == null && result.value() != null && result.value().content() instanceof ImageContent image)
                 load(image.resource());
             else status.setText(title + " · 原图不可读");
-        }, Platform::runLater);
+        }, owner.studio::runLater);
         return this;
     }
 
@@ -64,7 +63,7 @@ final class Picture extends VBox {
             if (owner.closed || stamp != revision) return;
             screen.setImage(image);
             status.setText(image == null ? title + " · 原图不可读或占用中，请重新读取" : title);
-        }, Platform::runLater);
+        }, owner.studio::runLater);
         return this;
     }
 

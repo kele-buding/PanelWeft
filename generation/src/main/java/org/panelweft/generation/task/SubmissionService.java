@@ -164,8 +164,7 @@ public final class SubmissionService {
     private static List<TaskInputRecord> expectedInputs(GenerationPreview preview) {
         List<TaskInputRecord> inputs = new ArrayList<>();
         inputs.add(new TaskInputRecord(preview.taskId(), 1, preview.shot(),
-                Use.SOURCE, preview.plan() == null ? "shot" : preview.plan().source().position(),
-                preview.plan() == null ? null : preview.plan().source().note()));
+                Use.SOURCE, preview.source().position(), preview.source().note()));
         int ordinal = 2;
         for (Link link : preview.selectedLinks()) {
             inputs.add(new TaskInputRecord(preview.taskId(), ordinal++, link.input(),

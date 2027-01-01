@@ -257,13 +257,7 @@ public final class SendIntentCoordinator {
     private CompletionStage<Result<Unit>> validateCurrentContext(Query query,
                                                                  AttemptContext context) {
         List<TaskInputRecord> inputs = context.inputs();
-        if (inputs.isEmpty()) {
-            return completed(TaskResults.failed(Code.INVALID_ARGUMENT, "任务缺少生成输入"));
-        }
-        TaskInputRecord first = inputs.getFirst();
-        if (first.useKind() != Use.SOURCE
-                || (context.task().planId() == null && !first.position().equals("shot"))
-                || !first.input().equals(context.task().shot())) {
+        if (!GenerationRepository.validInputs(context.task(), inputs)) {
             return completed(TaskResults.failed(Code.INVALID_ARGUMENT, "任务来源输入不一致"));
         }
         return validateInput(query, inputs, 0).thenCompose(inputsValid -> {

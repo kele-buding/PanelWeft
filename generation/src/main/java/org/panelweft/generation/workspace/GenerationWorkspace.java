@@ -119,6 +119,16 @@ public final class GenerationWorkspace implements TabProvider {
         };
     }
 
+    /** Terminal UI callbacks only. Check the live project at FX delivery, even if the read succeeded. */
+    void runLater(Runnable update) {
+        javafx.application.Platform.runLater(() -> projects.current().thenAccept(current -> {
+            if (current.status() != Status.OK || current.value().map(Context::session).filter(session::equals).isEmpty())
+                return;
+            if (javafx.application.Platform.isFxApplicationThread()) update.run();
+            else javafx.application.Platform.runLater(update);
+        }));
+    }
+
     Query query() { return new Query(session, UUID.randomUUID()); }
     Location at(View view, Ref ref) {
         return new Location(view, session, ref == null ? null : ref.asset(), ref, null,

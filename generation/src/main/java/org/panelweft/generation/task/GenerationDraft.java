@@ -15,7 +15,14 @@ import org.panelweft.api.TaskId;
  * reused by a dashboard double click; editing the draft generates a new preview identity.
  */
 public record GenerationDraft(TaskId taskId, List<Link> selectedLinks, Ref originalFrame,
-                              String userPrompt, Parameters parameters, UUID endpointId, PlanContext plan) {
+                              String userPrompt, Parameters parameters, UUID endpointId, PlanContext plan,
+                              Link source) {
+    public GenerationDraft(TaskId taskId, List<Link> selectedLinks, Ref originalFrame,
+                           String userPrompt, Parameters parameters, UUID endpointId, PlanContext plan) {
+        this(taskId, selectedLinks, originalFrame, userPrompt, parameters, endpointId, plan,
+                plan == null ? null : plan.source());
+    }
+
     public GenerationDraft(TaskId taskId, List<Link> selectedLinks, Ref originalFrame,
                            String userPrompt, Parameters parameters, UUID endpointId) {
         this(taskId, selectedLinks, originalFrame, userPrompt, parameters, endpointId, null);

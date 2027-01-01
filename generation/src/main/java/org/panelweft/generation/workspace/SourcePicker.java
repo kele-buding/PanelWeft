@@ -2,7 +2,6 @@ package org.panelweft.generation.workspace;
 
 import java.util.List;
 import java.util.function.Consumer;
-import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.util.StringConverter;
@@ -20,12 +19,17 @@ final class SourcePicker extends VBox {
     private final Kind kind;
     private int scan;
     private int detail;
+    private boolean closed;
 
     SourcePicker(GenerationWorkspace studio, Kind kind, String label, Consumer<VersionInfo> chosen) {
         super(6);
         this.studio = studio;
         this.kind = kind;
-        select = Ui.button(label, Icon.ARROW, () -> chosen.accept(version.getValue()));
+        select = Ui.button(label, Icon.ARROW, () -> {
+            var current = version.getValue();
+            if (!closed && current != null && asset.getValue() != null
+                    && current.ref().asset().equals(asset.getValue().id())) chosen.accept(current);
+        });
         search.setPromptText("按名称查找");
         search.setOnAction(event -> load());
         asset.setMaxWidth(Double.MAX_VALUE);
@@ -52,7 +56,14 @@ final class SourcePicker extends VBox {
         load();
     }
 
+    void close() {
+        closed = true;
+        ++scan;
+        ++detail;
+    }
+
     private void load() {
+        if (closed) return;
         int stamp = ++scan;
         hint.setText("正在读取…");
         asset.setValue(null);
@@ -65,10 +76,11 @@ final class SourcePicker extends VBox {
                     asset.getItems().setAll(result.value());
                     hint.setText(result.value().isEmpty() ? "没有匹配的可用资产" : "");
                     asset.getSelectionModel().selectFirst();
-                }, Platform::runLater);
+                }, studio::runLater);
     }
 
     private void versions(Summary selected) {
+        if (closed) return;
         int stamp = ++detail;
         version.setValue(null);
         version.getItems().clear();
@@ -76,12 +88,12 @@ final class SourcePicker extends VBox {
         PageBatches.collect(studio.session,
                 window -> studio.assets.versions(window, selected.id(), Purpose.GENERATE), "版本读取失败")
                 .thenAcceptAsync(result -> {
-                    if (stamp != detail) return;
+                    if (stamp != detail || !selected.equals(asset.getValue())) return;
                     if (result.status() != Status.OK) { hint.setText(result.problem().message()); return; }
                     List<VersionInfo> rows = result.value();
                     version.getItems().setAll(rows);
                     rows.stream().filter(v -> v.ref().equals(selected.current())).findFirst().ifPresent(version::setValue);
                     hint.setText(select.isDisabled() ? "请选择可用的具体版本" : "");
-                }, Platform::runLater);
+                }, studio::runLater);
     }
 }

@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -37,6 +38,19 @@ import static org.panelweft.persistence.SqliteProjectStorage.sql;
  */
 public final class GenerationRepository {
 
+    /** Positions identify business links. One version may serve multiple roles in the frame. */
+    public static boolean validInputs(TaskRecord task, List<TaskInputRecord> inputs) {
+        if (inputs.isEmpty() || !inputs.getFirst().input().equals(task.shot())) return false;
+        var positions = new HashSet<String>();
+        for (int i = 0; i < inputs.size(); i++) {
+            var input = inputs.get(i);
+            if (!task.taskId().equals(input.taskId()) || input.ordinal() != i + 1
+                    || (i == 0) != (input.useKind() == Use.SOURCE)
+                    || input.position().isBlank() || !positions.add(input.position())) return false;
+        }
+        return true;
+    }
+
     /**
      * Insert the immutable confirmation aggregate. A duplicate project/operation key (or any
      * conflicting primary key) is rejected without touching existing rows.
@@ -63,19 +77,8 @@ public final class GenerationRepository {
                 || !attempt.confirmedAt().equals(task.confirmedAt())) {
             throw new IllegalArgumentException("invalid first attempt for confirmation");
         }
-        if (inputs.isEmpty()) {
-            throw new IllegalArgumentException("at least a source input is required");
-        }
-        for (int index = 0; index < inputs.size(); index++) {
-            TaskInputRecord input = inputs.get(index);
-            if (!input.taskId().equals(task.taskId()) || input.ordinal() != index + 1) {
-                throw new IllegalArgumentException("inputs must be ordered and belong to the task");
-            }
-        }
-        TaskInputRecord first = inputs.getFirst();
-        if (first.useKind() != Use.SOURCE || !first.input().equals(task.shot())
-                || (task.planId() == null && !first.position().equals("shot"))) {
-            throw new IllegalArgumentException("the first input must be the shot source");
+        if (!validInputs(task, inputs)) {
+            throw new IllegalArgumentException("inputs must be ordered, with one source and distinct positions");
         }
 
         int insertedTask = sql().update("""
