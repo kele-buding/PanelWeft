@@ -5,13 +5,7 @@ import java.util.*;
 import java.util.concurrent.TimeUnit;
 import javax.imageio.ImageIO;
 import javafx.application.Platform;
-import javafx.scene.Node;
 import javafx.scene.control.*;
-import javafx.scene.image.ImageView;
-import javafx.scene.image.WritableImage;
-import javafx.scene.input.MouseButton;
-import javafx.scene.input.MouseEvent;
-import javafx.scene.layout.Region;
 import javafx.stage.Stage;
 import org.panelweft.api.*;
 import org.panelweft.generation.page.PageTab;
@@ -22,13 +16,7 @@ import static org.panelweft.app.LifecycleProbe.*;
 import static org.panelweft.app.RedesignProbe.change;
 
 /** Drives the production welcome and project windows. No replacement providers or direct business writes. */
-public final class Integration01Desktop {
-    private final LifecycleProbe windows;
-    private final Desktop desktop;
-    private final Path out;
-    private Desktop.ProjectWindow project;
-    private Stage stage;
-    private FxWorkbench host;
+public final class Integration01Desktop extends DesktopWalkthrough {
     private Ref shot, original, redraw, second, page;
     private Location candidate;
     private Tab generate;
@@ -37,119 +25,11 @@ public final class Integration01Desktop {
     private static final String NOTE = "清晨的海风掀起信封，远处灯塔仍亮着暖黄色的灯。";
 
     private Integration01Desktop(LifecycleProbe windows, Path out) {
-        this.windows = windows;
-        this.desktop = windows.desktop();
-        this.out = out;
-    }
-
-    private void use(Desktop.ProjectWindow window) {
-        project = window;
-        stage = window.stage();
-        host = window.host();
-    }
-
-    private Tab selectedTab() { return host.tabs().getSelectionModel().getSelectedItem(); }
-    private WorkspaceTab tab() { return active(project); }
-    private Node find(String id) { return tab().content().lookup("#" + id); }
-    private Detail detail(Ref ref) { return ok(project.runtime().queries().detail(query(project), ref)); }
-    private List<AssetId> order() { return ok(project.runtime().structures().order(query(project), OrderKind.PAGES)).members(); }
-    private void select(Tab item) throws Exception { change(() -> host.tabs().getSelectionModel().select(item)); }
-
-    private void press(String id) throws Exception {
-        until(() -> find(id) instanceof Button b && !b.isDisabled() && b.isVisible());
-        change(() -> ((Button) find(id)).fire());
-    }
-
-    private static Button button(Node root, String text) {
-        return root.lookupAll(".button").stream().filter(n -> n instanceof Button b && text.equals(b.getText())
-                && b.isVisible() && !b.isDisabled()).map(Button.class::cast).findFirst().orElse(null);
-    }
-
-    private void command(String text) throws Exception {
-        until(() -> button(tab().content(), text) != null);
-        change(() -> button(tab().content(), text).fire());
-    }
-
-    private void answer(ButtonType decision) throws Exception {
-        until(() -> owned(stage) != null && owned(stage).getScene().getRoot() instanceof DialogPane);
-        change(() -> ((Button) ((DialogPane) owned(stage).getScene().getRoot()).lookupButton(decision)).fire());
-        until(() -> owned(stage) == null);
-    }
-
-    private void panel(String id) throws Exception {
-        if (!fx(() -> selected(stage, id))) click(stage, "#nav-" + id);
-        until(() -> selected(stage, id) && stage.getScene().lookup("#side-" + id) != null);
-    }
-
-    private void picture() throws Exception {
-        until(() -> tab().content().lookupAll(".image-view").stream()
-                .anyMatch(n -> n instanceof ImageView image && image.getImage() != null));
-    }
-
-    private void capture(String name) throws Exception {
-        Thread.sleep(220); // allow the CSS transition to finish before taking the screenshot
-        save(name, fx(() -> raster(stage.getScene().snapshot(null))));
-    }
-
-    private void save(String name, java.awt.image.BufferedImage image) throws Exception {
-        check(ImageIO.write(image, "png", out.resolve(name + ".png").toFile()), "Could not save " + name);
-        System.out.println(name + " " + image.getWidth() + "x" + image.getHeight());
-    }
-
-    private void large(String name, int w, int h) throws Exception {
-        var screen = fx(() -> javafx.stage.Screen.getPrimary().getVisualBounds());
-        if (screen.getWidth() >= w && screen.getHeight() >= h + 32) {
-            size(stage, w, h);
-            capture(name);
-        } else save(name + "-layout", fx(() -> {
-            var root = (Region) host.root();
-            double width = root.getWidth(), height = root.getHeight();
-            try {
-                root.resize(w, h);
-                root.applyCss();
-                root.layout();
-                return raster(root.snapshot(null, new WritableImage(w, h)));
-            } finally {
-                root.resize(width, height);
-                root.layout();
-            }
-        }));
-        size(stage, 1200, 740);
-    }
-
-    private void captureDialog(Stage dialog, String name) throws Exception {
-        Thread.sleep(150);
-        save(name, fx(() -> raster(dialog.getScene().snapshot(null))));
-    }
-
-    private TreeCell<?> cell(String name) {
-        var tree = (TreeView<?>) node(stage, "#asset-tree");
-        return tree.isDisabled() ? null : tree.lookupAll(".tree-cell").stream()
-                .filter(n -> n instanceof TreeCell<?> c && !c.isEmpty()
-                        && c.lookup(".tree-asset") instanceof Label l && name.equals(l.getText()))
-                .map(TreeCell.class::cast).findFirst().orElse(null);
-    }
-
-    private void asset(String name) throws Exception {
-        panel("library");
-        input(stage, "asset-search", name);
-        until(() -> cell(name) != null);
-        change(() -> cell(name).fireEvent(new MouseEvent(MouseEvent.MOUSE_CLICKED, 5, 5, 5, 5,
-                MouseButton.PRIMARY, 2, false, false, false, false, false, false, false, false, false, true, null)));
+        super(windows, out);
     }
 
     private void start() throws Exception {
-        var welcome = windows.launcher();
-        click(welcome, "#sample-project");
-        until(() -> owned(welcome) != null);
-        var dialog = fx(() -> owned(welcome));
-        input(dialog, "sample-parent", windows.root().toString());
-        until(() -> !node(dialog, "#sample-submit").isDisabled()
-                && ((Label) node(dialog, "#sample-directory")).getText().startsWith(windows.root().toString()));
-        click(dialog, "#sample-submit");
-        until(() -> desktop.windows().size() == 1);
-        use(fx(() -> desktop.windows().getFirst()));
-        pictures(stage);
+        sample(false);
         change(() -> {
             for (var view : View.values()) check(host.registered(view) == (view != View.EXPORT), "Registration " + view);
             for (var id : List.of("generate", "page", "library", "graph", "impact", "plan", "jobs", "settings", "theme")) {
@@ -314,13 +194,6 @@ public final class Integration01Desktop {
         second = adopt(SECOND, false);
         check(!second.asset().equals(original.asset()), "Second frame");
         System.out.println("I01-I04 / I07 generation, rejection, adoption, redraw, reuse and trace passed");
-    }
-
-    private Stage modal(String id, String ready) throws Exception {
-        until(() -> find(id) instanceof Button b && !b.isDisabled());
-        Platform.runLater(() -> ((Button) find(id)).fire());
-        until(() -> owned(stage) != null && owned(stage).getScene().lookup("#" + ready) != null);
-        return fx(() -> owned(stage));
     }
 
     private void choose(String position, String name) throws Exception {

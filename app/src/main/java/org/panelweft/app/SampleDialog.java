@@ -29,6 +29,7 @@ final class SampleDialog {
     private final Desktop desktop;
     private final ProjectRuntime catalog;
     private final TextField parent = new TextField();
+    private final CheckBox beforeChange = new CheckBox("从林遥换装前开始，练习增量更新");
     private final Button browse = Ui.button("浏览…", Icon.FOLDER, this::browse);
     private final Label directory = Ui.label("", "muted");
     private final Label status = Ui.label("", "create-message");
@@ -78,7 +79,9 @@ final class SampleDialog {
         status.setWrapText(true);
         status.setMinWidth(0);
         status.setMaxWidth(Double.MAX_VALUE);
-        var form = new VBox(14, new VBox(5, title, summary, details),
+        beforeChange.setId("sample-before-change");
+        beforeChange.setWrapText(true);
+        var form = new VBox(14, new VBox(5, title, summary, details), beforeChange,
                 new VBox(5, caption, Ui.row(8, parent, browse)),
                 new VBox(4, Ui.label("最终项目目录", "create-caption"), directory), status);
         form.getStyleClass().add("create-form");
@@ -117,7 +120,7 @@ final class SampleDialog {
         var screens = Screen.getScreensForRectangle(owner.getX(), owner.getY(), owner.getWidth(), owner.getHeight());
         var bounds = (screens.isEmpty() ? Screen.getPrimary() : screens.getFirst()).getVisualBounds();
         window.setWidth(Math.min(540, bounds.getWidth()));
-        window.setHeight(Math.min(362, bounds.getHeight()));
+        window.setHeight(Math.min(406, bounds.getHeight()));
         window.setMinWidth(Math.min(380, bounds.getWidth()));
         window.setMinHeight(Math.min(290, bounds.getHeight()));
         window.setX(Math.clamp(owner.getX() + (owner.getWidth() - window.getWidth()) / 2,
@@ -169,6 +172,7 @@ final class SampleDialog {
         busy = value;
         parent.setDisable(value || request != null);
         browse.setDisable(value || request != null);
+        beforeChange.setDisable(value || request != null);
         submit.setDisable(value);
         cancel.setDisable(value);
     }
@@ -289,7 +293,7 @@ final class SampleDialog {
         busy(true);
         message(inspectOnly ? "正在打开已有副本…" : "正在准备示例内容…", false);
         var call = inspectOnly ? desktop.open(request.id(), request.directory())
-                : desktop.openSample(request.id(), request.directory());
+                : desktop.openSample(request.id(), request.directory(), beforeChange.isSelected());
         call.whenCompleteAsync((result, error) -> {
             busy(false);
             if (error == null && result.status() == Status.OK) {
