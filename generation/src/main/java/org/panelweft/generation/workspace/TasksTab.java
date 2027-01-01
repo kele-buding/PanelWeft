@@ -2,7 +2,6 @@ package org.panelweft.generation.workspace;
 
 import java.util.*;
 import java.util.concurrent.*;
-import javafx.application.Platform;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.generation.api.TaskState;
@@ -11,6 +10,7 @@ import org.panelweft.ui.*;
 
 final class TasksTab extends StudioTab {
     private TaskBrowser list;
+    private SourcePicker picker;
     private int stamp;
     private String notice;
     private Runnable unsubscribe = () -> {};
@@ -20,9 +20,9 @@ final class TasksTab extends StudioTab {
         if (at.task() == null) {
             list = new TaskBrowser(studio);
             list.setPrefHeight(440);
-            body.getChildren().addAll(Ui.label("生成记录", "headline"),
-                    Ui.section("从分镜开始", new SourcePicker(studio, Kind.SHOT, "选择分镜并生成",
-                            info -> studio.host.open(studio.at(View.GENERATE, info.ref())))), list);
+            picker = new SourcePicker(studio, Kind.SHOT, "选择分镜并生成",
+                    info -> studio.host.open(studio.at(View.GENERATE, info.ref())));
+            body.getChildren().addAll(Ui.label("生成记录", "headline"), Ui.section("从分镜开始", picker), list);
             actions.getItems().addAll(Ui.button("刷新", Icon.REFRESH, list::refresh),
                     Ui.button("生成设置", Icon.SETTINGS, () -> studio.settings(root.getScene().getWindow())));
         } else {
@@ -47,10 +47,11 @@ final class TasksTab extends StudioTab {
                         return;
                     }
                     display(snapshot);
-                }, Platform::runLater);
+                }, studio::runLater);
     }
 
     private void display(TaskHistory history) {
+        int token = stamp;
         var task = history.task();
         var sources = new VBox(6);
         actions.getItems().setAll(Ui.button("刷新", Icon.REFRESH, this::load),
@@ -69,10 +70,13 @@ final class TasksTab extends StudioTab {
             body.getChildren().add(state);
             studio.plans.read(new Location(View.GENERATE, at.session(), task.shot().asset(), task.shot(), null,
                     null, null, null, null, null, task.planId(), task.planStepId()))
-                    .thenAcceptAsync(reply -> state.setText(reply.status() == Status.OK ?
-                            "计划步骤 · " + reply.value().step().state() + "　" +
-                            Objects.requireNonNullElse(reply.value().step().message(), "") : reply.problem().message()),
-                            Platform::runLater);
+                    .whenCompleteAsync((reply, error) -> {
+                        if (closed || token != stamp) return;
+                        if (error != null || reply == null) state.setText("无法核实步骤，请刷新或打开关联计划");
+                        else state.setText(reply.status() == Status.OK ?
+                                "计划步骤 · " + reply.value().step().state() + "　" +
+                                Objects.requireNonNullElse(reply.value().step().message(), "") : reply.problem().message());
+                    }, studio::runLater);
         }
         for (var row : history.attempts()) {
             var attempt = row.attempt();
@@ -110,9 +114,12 @@ final class TasksTab extends StudioTab {
         var item = go("读取中…", Icon.HISTORY, studio.at(View.HISTORY, ref));
         item.setWrapText(true);
         sources.getChildren().add(item);
-        studio.assets.detail(studio.query(), ref).whenCompleteAsync((reply, error) ->
-                item.setText(role + " · " + (error != null || reply == null || reply.value() == null ?
-                        "引用失效" : caption(reply.value()))), Platform::runLater);
+        int token = stamp;
+        studio.assets.detail(studio.query(), ref).whenCompleteAsync((reply, error) -> {
+            if (closed || token != stamp) return;
+            item.setText(role + " · " + (error != null || reply == null || reply.value() == null ?
+                    "引用失效" : caption(reply.value())));
+        }, studio::runLater);
     }
 
     private void recovery(TaskRecord task, TaskHistory.Attempt row) {
@@ -120,6 +127,13 @@ final class TasksTab extends StudioTab {
         var taskId = task.taskId();
         int number = task.currentAttemptNo();
         if (task.planId() != null && task.state() == TaskState.QUEUED && row.sends().isEmpty()) {
+            if (row.attempt().phase() == AttemptRecord.Phase.PREPARED) {
+                body.getChildren().add(wrap("可先核对原任务。确认未发出后将释放执行位，核对本身不会发送请求。"));
+                actions.getItems().add(Ui.button("核对原任务", Icon.REVIEW, () ->
+                        run(local.reconcile(at.session(), taskId, number))));
+            } else if ("STARTED".equals(row.attempt().feedbackState())) {
+                body.getChildren().add(wrap("原请求未发送，执行位已释放。步骤仍有效时可继续，失效时请回到关联计划重新规划。"));
+            }
             actions.getItems().add(Ui.button("继续原任务", Icon.PLAY, () ->
                     confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
                             + "\n将按本页原提示词和版本启动步骤。"
@@ -128,6 +142,13 @@ final class TasksTab extends StudioTab {
         } else if (task.state() != TaskState.SUCCEEDED) {
             actions.getItems().add(Ui.button("核对原任务", Icon.REVIEW, () ->
                     run(local.reconcile(at.session(), taskId, number))));
+        }
+        if (task.planId() != null && !row.sends().isEmpty()
+                && (task.state() == TaskState.FAILED || task.state() == TaskState.CANCELLED)
+                && row.attempt().phase() == AttemptRecord.Phase.CLOSED
+                && Set.of(AttemptRecord.RemoteOutcome.NOT_SENT, AttemptRecord.RemoteOutcome.FAILED,
+                        AttemptRecord.RemoteOutcome.CANCELLED).contains(row.attempt().remoteOutcome())) {
+            actions.getItems().add(Ui.button("核对失败反馈", Icon.PLAN, () -> run(studio.plans.reconcileFailed(taskId))));
         }
         if (row.remote() && row.candidate().state() == CandidateRecord.State.EXPECTED
                 && task.state() == TaskState.RUNNING) {
@@ -154,12 +175,13 @@ final class TasksTab extends StudioTab {
                     : result.status() == Status.OK ? null : result.problem().message();
             // Even non-OK reconciliation can commit a recovered URL or release a send intent.
             studio.refresh();
-        }, Platform::runLater);
+        }, studio::runLater);
     }
 
     @Override public void close() {
         super.close();
         unsubscribe.run();
         if (list != null) list.close();
+        if (picker != null) picker.close();
     }
 }

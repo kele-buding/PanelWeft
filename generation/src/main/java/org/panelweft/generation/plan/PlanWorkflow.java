@@ -125,11 +125,14 @@ public final class PlanWorkflow {
             if (bound == null || !bound.unsent()) {
                 return PlanSteps.<CandidateView>reject("请核对原任务，已有发送证据或已结束，不能再次生成");
             }
-            return start(bound).thenCompose(started -> {
-                if (started.status() != Status.OK) return failure(started);
-                return reserve(bound).thenCompose(acquired -> acquired ? dispatch(local, id)
-                        : reject("其他任务正在执行，稍后请核对并继续原任务"));
-            });
+            // Reopening a previously reserved attempt must not tie up the project while
+            // STARTED or the current plan is revalidated. Only the user can request continuation.
+            var start = bound.attempt().phase() == PREPARED
+                    ? local.reconcile(session, id, bound.attempt().attemptNo()).thenCompose(parked ->
+                            parked.status() == Status.OK ? start(bound) : PlanSteps.<Unit>failure(parked))
+                    : start(bound);
+            return start.thenCompose(started -> started.status() == Status.OK
+                    ? dispatch(local, bound) : failure(started));
         }).exceptionally(TaskResults::storageFailure).whenComplete((ignored, failure) -> active.remove(id))
                 .toCompletableFuture().minimalCompletionStage();
     }
@@ -176,15 +179,6 @@ public final class PlanWorkflow {
                 });
     }
 
-    private CompletionStage<Boolean> reserve(Bound bound) {
-        return tx.write(session, () -> {
-            var current = repository.findAttempt(session, bound.task().taskId(), bound.attempt().attemptNo());
-            if (current == null) return false;
-            if (current.phase() == PREPARED) return "STARTED".equals(current.feedbackState());
-            return !repository.hasOpenAttempt(session) && PlanAttempts.prepare(session, current);
-        }, changed -> changed);
-    }
-
     /** Install as the LocalGeneration dispatch guard. It is also checked after provider preflight. */
     public CompletionStage<Result<Unit>> beforeSend(TaskId task) {
         return load(task).thenCompose(bound -> {
@@ -205,8 +199,9 @@ public final class PlanWorkflow {
         });
     }
 
-    private CompletionStage<Result<CandidateView>> dispatch(LocalGeneration local, TaskId id) {
-        return local.dispatch(id).thenCompose(result -> result.status() == Status.OK
+    private CompletionStage<Result<CandidateView>> dispatch(LocalGeneration local, Bound original) {
+        var id = original.task().taskId();
+        return local.dispatchPlan(original.attempt()).thenCompose(result -> result.status() == Status.OK
                 ? local.land(result.value()) : PlanSteps.<CandidateRecord>failure(result))
                 .thenCompose(result -> result.status() == Status.OK
                         ? local.retain(result.value().candidateId()) : PlanSteps.<CandidateView>failure(result))
@@ -216,13 +211,6 @@ public final class PlanWorkflow {
                                 ? completedFuture(result) : failure(status));
                     }
                     return load(id).thenCompose(bound -> {
-                        if (bound != null && bound.unsent() && bound.attempt().phase() == PREPARED) {
-                            return tx.write(session, () -> {
-                                if (!repository.listIntents(session, id, bound.attempt().attemptNo()).isEmpty()) return false;
-                                PlanAttempts.queue(session, bound.task());
-                                return true;
-                            }, changed -> changed).thenApply(ignored -> result);
-                        }
                         if (bound != null && bound.failedWithoutResult()) {
                             return terminal(bound, null).thenApply(ignored -> result);
                         }

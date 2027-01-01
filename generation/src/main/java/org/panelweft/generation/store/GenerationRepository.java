@@ -273,6 +273,33 @@ public final class GenerationRepository {
                 taskId.value().toString());
     }
 
+    /** Check all ordinals, including an inconsistent call not indexed by the expected intent. */
+    public boolean hasDeliveryEvidence(Session session, TaskId task, int number) {
+        return !sql().query("""
+                SELECT 1 FROM gen_task t WHERE t.project_id=? AND t.task_id=?
+                  AND (EXISTS (SELECT 1 FROM gen_call c WHERE c.task_id=t.task_id AND c.attempt_no=?)
+                    OR EXISTS (SELECT 1 FROM gen_candidate c WHERE c.task_id=t.task_id AND c.attempt_no=?))
+                """, row -> true, session.project().value().toString(), task.value().toString(),
+                number, number).isEmpty();
+    }
+
+    /** Caller owns the session dispatch lock and has re-read the evidence inside this write. */
+    public boolean releasePlanReservation(Session session, AttemptRecord attempt) {
+        return sql().update("""
+                UPDATE gen_attempt SET phase='PLAN_STARTING'
+                 WHERE task_id=? AND attempt_no=? AND operation_id=? AND start_feedback_operation_id=?
+                   AND phase='PREPARED' AND feedback_state='STARTED'
+                   AND remote_outcome='NOT_SENT' AND delivery_state='NOT_STARTED'
+                   AND started_at IS NULL AND finished_at IS NULL AND external_job_id IS NULL
+                   AND EXISTS (SELECT 1 FROM gen_task t WHERE t.project_id=? AND t.task_id=gen_attempt.task_id
+                        AND t.state='QUEUED' AND t.current_attempt_no=gen_attempt.attempt_no
+                        AND t.plan_id=gen_attempt.plan_id AND t.plan_step_id=gen_attempt.plan_step_id)
+                   AND NOT EXISTS (SELECT 1 FROM gen_send_intent i WHERE i.task_id=gen_attempt.task_id
+                        AND i.attempt_no=gen_attempt.attempt_no)
+                """, attempt.taskId().value().toString(), attempt.attemptNo(), attempt.operationId().value().toString(),
+                attempt.startFeedbackOperationId().value().toString(), session.project().value().toString()) == 1;
+    }
+
     public boolean insertIntent(Session session, SendIntentRecord intent) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(intent, "intent");

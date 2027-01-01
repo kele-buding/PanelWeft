@@ -33,7 +33,6 @@ import org.panelweft.api.Status;
 import org.panelweft.api.TaskId;
 import org.panelweft.api.TextContent;
 import org.panelweft.api.Unit;
-import org.panelweft.api.Use;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.provider.CredentialGuard;
@@ -326,6 +325,12 @@ public final class SendIntentCoordinator {
         return TaskResults.ok(Unit.DONE);
     }
 
+    private boolean unchanged(Session session, AttemptContext context) {
+        var task = context.task().taskId();
+        return context.task().equals(repository.findTask(session, task))
+                && context.attempt().equals(repository.findAttempt(session, task, context.attempt().attemptNo()));
+    }
+
     private CompletionStage<Result<DispatchOutcome>> failBeforeSend(
             Session session, AttemptContext context, Result<?> failure) {
         Instant now = clock.instant();
@@ -338,7 +343,7 @@ public final class SendIntentCoordinator {
                 SendIntentRecord.SendEvidence.TRANSPORT_NOT_CALLED, now, null, now,
                 failure.problem().code().name(), failure.problem().message());
         return transactions.write(session, () -> {
-                    if (!repository.insertIntent(session, notSent)) {
+                    if (!unchanged(session, context) || !repository.insertIntent(session, notSent)) {
                         return TaskResults.failed(Code.STATE_CONFLICT, "发送意图已存在");
                     }
                     if (!repository.updateAttemptAfterSend(session, context.task().taskId(),
@@ -439,6 +444,10 @@ public final class SendIntentCoordinator {
                 SendIntentRecord.State.PREPARED, SendIntentRecord.SendEvidence.NOT_STARTED,
                 createdAt, null, null, null, null);
         return transactions.write(session, () -> {
+                    // An asynchronous preflight cannot dispatch an attempt parked by recovery.
+                    if (!unchanged(session, context)) {
+                        return TaskResults.failed(Code.STATE_CONFLICT, "派发前任务或尝试已变化，请核对原任务");
+                    }
                     if (!repository.insertIntent(session, prepared)) {
                         return TaskResults.failed(Code.STATE_CONFLICT, "发送意图已存在");
                     }

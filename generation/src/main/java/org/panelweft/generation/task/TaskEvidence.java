@@ -29,12 +29,9 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
         var call = intent == null ? null : repository.findCallByIntent(session, intent.intentId());
         var candidate = repository.findCandidate(session, taskId, attemptNo, 1);
         if (intent == null) {
-            boolean refusedStart = task.planId() != null && task.state() == TaskState.FAILED
-                    && attempt.phase() == AttemptRecord.Phase.CLOSED
-                    && attempt.startFeedbackOperationId() != null
-                    && task.planId().equals(attempt.planId()) && task.planStepId().equals(attempt.planStepId());
-            if ((!refusedStart && task.state() != TaskState.QUEUED) || candidate != null
-                    || attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.NOT_SENT) return inconsistent();
+            if (!unclaimed(task, attempt) || repository.hasDeliveryEvidence(session, taskId, attemptNo)) {
+                return inconsistent();
+            }
         } else {
             var inputs = repository.findInputs(session, taskId);
             if (inputs.isEmpty() || !task.shot().equals(inputs.getFirst().input())
@@ -51,6 +48,11 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
                     || !call.endpointId().equals(intent.endpointId()) || !call.model().equals(intent.model())
                     || call.remoteOutcome() != attempt.remoteOutcome()
                     || call.sentEvidence() != intent.sendEvidence())) return inconsistent();
+            if (intent.state() == SendIntentRecord.State.PREPARED
+                    && (!unclaimed(task, attempt) || attempt.phase() != AttemptRecord.Phase.PREPARED
+                    || intent.sendEvidence() != SendIntentRecord.SendEvidence.NOT_STARTED
+                    || intent.dispatchStartedAt() != null || intent.confirmedAt() != null
+                    || candidate == null || candidate.state() != CandidateRecord.State.EXPECTED)) return inconsistent();
             if (task.state() == TaskState.UNCERTAIN
                     && (attempt.phase() != AttemptRecord.Phase.CLOSED
                     || (intent.state() != SendIntentRecord.State.UNKNOWN && call == null)
@@ -61,6 +63,31 @@ public record TaskEvidence(TaskRecord task, AttemptRecord attempt, SendIntentRec
         }
         boolean remote = candidate != null && repository.findRemoteImage(session, candidate.candidateId()) != null;
         return TaskResults.ok(new TaskEvidence(task, attempt, intent, call, candidate, remote));
+    }
+
+    private static boolean unclaimed(TaskRecord task, AttemptRecord attempt) {
+        if (attempt.remoteOutcome() != AttemptRecord.RemoteOutcome.NOT_SENT
+                || attempt.deliveryState() != AttemptRecord.DeliveryState.NOT_STARTED
+                || attempt.startedAt() != null || attempt.externalJobId() != null
+                || attempt.readyFeedbackOperationId() != null || task.availableCount() != 0) return false;
+        if (task.planId() == null) {
+            return task.state() == TaskState.QUEUED && attempt.phase() == AttemptRecord.Phase.PREPARED
+                    && attempt.planId() == null && attempt.finishedAt() == null;
+        }
+        if (!task.planId().equals(attempt.planId()) || !task.planStepId().equals(attempt.planStepId())
+                || task.originalFrame() == null || attempt.startFeedbackOperationId() == null
+                || (attempt.attemptNo() == 1 && !task.submitOperationId().equals(attempt.operationId()))) return false;
+        // A definitive STARTED rejection ends the attempt before any send intent was created.
+        if (task.state() == TaskState.FAILED) return attempt.phase() == AttemptRecord.Phase.CLOSED;
+        if (task.state() != TaskState.QUEUED || attempt.finishedAt() != null) return false;
+        return attempt.phase() == AttemptRecord.Phase.PLAN_STARTING
+                || attempt.phase() == AttemptRecord.Phase.PREPARED && "STARTED".equals(attempt.feedbackState());
+    }
+
+    /** No intent has been created. STARTED belongs to the plan, not to the transport. */
+    public boolean reservedPlan() {
+        return task.planId() != null && intent == null && task.state() == TaskState.QUEUED
+                && attempt.phase() == AttemptRecord.Phase.PREPARED;
     }
 
     public boolean interruptedSend() {

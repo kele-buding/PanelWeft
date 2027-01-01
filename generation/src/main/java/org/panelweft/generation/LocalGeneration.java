@@ -101,7 +101,7 @@ public final class LocalGeneration implements GenerationPort {
         sends = new SendIntentCoordinator(repository, transactions, platform, assets, connections,
                 guard, realProvider == null ? Map.of(Mode.MOCK, provider)
                         : Map.of(Mode.MOCK, provider, Mode.REAL, realProvider), clock);
-        tasks = new TaskCoordinator(submissions, sends, repository, transactions);
+        tasks = new TaskCoordinator(submissions, sends, repository, transactions, this::hasPendingResponse);
         landing = new ResponseLandingService(repository, transactions, resources,
                 new ResponseStore(responseDirectory), clock);
         downloads = fetcher == null ? null
@@ -159,7 +159,16 @@ public final class LocalGeneration implements GenerationPort {
 
     private CompletionStage<Result<DispatchOutcome>> dispatchConfirmed(TaskId task) {
         if (hasPendingResponse()) return unavailable(Code.RESOURCE_BUSY, "请先核对已收到的响应");
-        return tasks.dispatch(session, task).thenApply(result -> {
+        return remember(tasks.dispatch(session, task));
+    }
+
+    /** PlanWorkflow has verified STARTED. The dispatch guard verifies it again before any transport. */
+    public CompletionStage<Result<DispatchOutcome>> dispatchPlan(AttemptRecord attempt) {
+        return execute(() -> remember(tasks.dispatchPlan(session, attempt)));
+    }
+
+    private CompletionStage<Result<DispatchOutcome>> remember(CompletionStage<Result<DispatchOutcome>> sent) {
+        return sent.thenApply(result -> {
             if (result.status() == Status.OK) pendingResponse.set(result.value());
             return result;
         }).toCompletableFuture().minimalCompletionStage();
@@ -293,6 +302,7 @@ public final class LocalGeneration implements GenerationPort {
             if (tasks.executing(session)) return unavailable(Code.RESOURCE_BUSY, "请等待正在执行的请求返回");
             return evidence(task, attempt).thenCompose(read -> {
                 if (read.status() != Status.OK) return failure(read);
+                if (read.value().reservedPlan()) return tasks.releasePlan(session, read.value().attempt());
                 if (!read.value().interruptedSend() && !sends.hasPendingResult(session, task)) {
                     return resumeDelivery(read.value());
                 }
