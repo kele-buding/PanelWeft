@@ -60,6 +60,13 @@ public final class Integration03Desktop extends DesktopWalkthrough {
                         && l.getText().contains(ControlledImages.ROOT))), "Missing fee or receiver");
         check(wire.posts.get() == 0, "Preview bypassed confirmation");
         ui.captureDialog(dialog, "confirm");
+        check(fx(() -> {
+            var pane = (DialogPane) dialog.getScene().getRoot();
+            var rendered = ((javafx.scene.text.Text) pane.getContent().lookup(".text")).getText();
+            return rendered.contains("本次操作将调用外部 AI 服务，可能消耗服务额度或产生费用。")
+                    && rendered.contains(ControlledImages.ROOT) && rendered.contains("不上传图片。")
+                    && !rendered.contains("...");
+        }), "Rendered confirmation was clipped");
         wire.inference = new CompletableFuture<>();
         wire.download = new CompletableFuture<>();
         try {

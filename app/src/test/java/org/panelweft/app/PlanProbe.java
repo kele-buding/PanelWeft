@@ -35,11 +35,16 @@ public final class PlanProbe {
 
     private void size(int w, int h) throws Exception {
         var stage = window.stage;
+        double minimum = fx(stage::getMinHeight);
         change(() -> {
+            double frameHeight = stage.getHeight() - stage.getScene().getHeight();
+            // Avoid macOS clamping the 800 px test scene to 799 px including the title bar.
+            stage.setMinHeight(Math.max(minimum, h + frameHeight));
             stage.setWidth(w + stage.getWidth() - stage.getScene().getWidth());
-            stage.setHeight(h + stage.getHeight() - stage.getScene().getHeight());
+            stage.setHeight(h + frameHeight);
         });
         until(() -> stage.getScene().getWidth() == w && stage.getScene().getHeight() == h);
+        change(() -> stage.setMinHeight(minimum));
         System.out.println(w + "x" + h + ", scale " + fx(stage::getOutputScaleX));
     }
 

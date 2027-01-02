@@ -1,6 +1,7 @@
 package org.panelweft.generation.workspace;
 
 import java.util.*;
+import java.util.function.Consumer;
 import org.panelweft.api.*;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.plan.PlanWorkflow;
@@ -31,6 +32,7 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
     private boolean closed;
     private EventBus reviewEvents;
     private final Set<Runnable> sources = new LinkedHashSet<>();
+    private final Set<Consumer<AssetId>> inputListeners = new LinkedHashSet<>();
     private final Set<Runnable> observers = new LinkedHashSet<>();
 
     public GenerationWorkspace(LocalGeneration local, GenerationRepository repository,
@@ -191,6 +193,16 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
         return () -> observers.remove(refresh);
     }
 
+    Runnable onInputChange(Consumer<AssetId> listener) {
+        inputListeners.add(listener);
+        return () -> inputListeners.remove(listener);
+    }
+
+    /** Revoke affected previews before the coalesced refresh of lists, reviews and plans. */
+    public void inputChanged(Ref version) {
+        List.copyOf(inputListeners).forEach(listener -> listener.accept(version.asset()));
+    }
+
     Runnable onSources(Runnable refresh) {
         sources.add(refresh);
         return () -> sources.remove(refresh);
@@ -202,6 +214,7 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
         closed = true;
         observers.clear();
         sources.clear();
+        inputListeners.clear();
         configurations.clear();
     }
 

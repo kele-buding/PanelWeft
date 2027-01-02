@@ -416,6 +416,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         topics.addAll(Set.of(Topic.TASK_CHANGED, Topic.CANDIDATE_CHANGED, Topic.STEP_CHANGED));
         invalidations = runtime.events().subscribe(Optional.of(owner), topics, event -> Platform.runLater(() -> {
             if (closed || !owner.equals(event.session()) || session.get().filter(owner::equals).isEmpty()) return;
+            if (studio != null && event.version() != null) studio.inputChanged(event.version());
             changesToRead.add(event.topic());
             refreshViews.playFromStart();
         }));

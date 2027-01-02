@@ -201,8 +201,9 @@ final class TasksTab extends StudioTab {
         }
         String notice = real ? "\n接收地址　" + setting.endpoint().address()
                 + (receipt.orElseThrow().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。")
-                + "\n" + COST_NOTICE : "仅本地模拟。";
-        confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
+                : "仅本地模拟。";
+        confirm("继续已确认的原请求", (real ? COST_NOTICE + "\n" : "") + service(task.endpoint())
+                + (real ? "\n" : " · ") + output(task.parameters())
                 + "\n将按本页原提示词和版本启动步骤。" + notice, () -> {
             if (real && (!studio.selected().equals(setting) || !studio.connections().cached(setting).equals(receipt))) {
                 message.setText("服务配置或连接状态已变化，请重新核对。");

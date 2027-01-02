@@ -299,8 +299,10 @@ final class GenerationTab extends StudioTab {
             if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
                     new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
         }
-        if (plan == null) releaseSources = studio.onSources(() -> {
+        if (plan == null) releaseSources = studio.onInputChange(asset -> {
             if (closed || frozen == null && !previewing) return;
+            if (!source.input().asset().equals(asset) && (frame == null || !frame.asset().equals(asset))
+                    && this.inputs.selected().stream().noneMatch(link -> link.input().asset().equals(asset))) return;
             invalidate();
             message.setText("资产记录已变化。请确认实际输入版本并重新预览。");
         });
@@ -476,10 +478,10 @@ final class GenerationTab extends StudioTab {
         boolean real = value.endpoint().mode() == Mode.REAL;
         String notice = !real ? "\n仅运行本地模拟。" : "\n接收地址　" + value.endpoint().address()
                 + "\n只发送预览中的提示词，不上传图片。"
-                + (value.capability().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。")
-                + "\n" + COST_NOTICE;
+                + (value.capability().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。");
         confirm(real ? "确认调用外部 AI 服务" : "确认生成一张候选",
-                service(value.endpoint()) + " · " + output(value.parameters()) + notice, () -> {
+                (real ? COST_NOTICE + "\n" : "") + service(value.endpoint())
+                + (real ? "\n" : " · ") + output(value.parameters()) + notice, () -> {
             if (frozen != value) { message.setText("预览已失效，请重新核对"); return; }
             generate(value);
         });
