@@ -11,7 +11,7 @@ import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
 
 /** Project-scoped contributions. Share the running module's session, transaction gateway and provider. */
-public final class GenerationWorkspace implements TabProvider, AutoCloseable {
+public final class GenerationWorkspace implements TabProvider, ServiceSession, AutoCloseable {
     final Session session;
     final LocalGeneration local;
     final Workbench host;
@@ -25,6 +25,8 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     final ProjectService projects;
     private final AssetCommandService commands;
     private final Set<Runnable> configurations = new LinkedHashSet<>();
+    private ServiceSetting latestSaved;
+    public ServiceSetting latestSaved() { return latestSaved; }
     private ServiceSetting selected = LocalGeneration.MOCK;
     private boolean closed;
     private EventBus reviewEvents;
@@ -88,12 +90,26 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
         List.copyOf(configurations).forEach(Runnable::run);
     }
 
-    Runnable onSettings(Runnable listener) {
+    public Runnable onSettings(Runnable listener) {
         configurations.add(listener);
         return () -> configurations.remove(listener);
     }
 
-    public void settings(javafx.stage.Window owner) { ServiceSettings.show(this, owner); }
+    public ServiceConfiguration config() { return services; }
+    public boolean supportsReal() { return local.supportsReal(); }
+    public org.panelweft.generation.provider.ConnectionService connections() { return local.connections(); }
+    public void invalidate(Endpoint endpoint) { local.invalidate(endpoint); }
+    public boolean verified(ServiceSetting setting) { return local.verified(setting); }
+
+    /** An edit in another window never opts an offline workspace into a paid service. */
+    public void configurationChanged(ServiceSetting saved) {
+        runLater(() -> {
+            if (ServiceSession.newer(latestSaved, saved)) return;
+            latestSaved = saved;
+            if (selected.equals(saved) || ServiceSession.newer(selected, saved)) return;
+            settingsChanged(selected.endpoint().mode() == Mode.REAL && saved.enabled() ? saved : LocalGeneration.MOCK);
+        });
+    }
 
     /** Only after the registered candidate and source have been displayed to the user. */
     CompletionStage<Boolean> received(CandidateRecord row) {
@@ -150,7 +166,7 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     }
 
     /** Terminal UI callbacks only. Check the live project at FX delivery, even if the read succeeded. */
-    void runLater(Runnable update) {
+    public void runLater(Runnable update) {
         javafx.application.Platform.runLater(() -> projects.current().thenAccept(current -> {
             if (current.status() != Status.OK || current.value().map(Context::session).filter(session::equals).isEmpty())
                 return;

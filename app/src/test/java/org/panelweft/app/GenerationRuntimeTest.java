@@ -121,7 +121,9 @@ class GenerationRuntimeTest {
             var session = value(runtime.open(null, project, root.resolve("project"))).session();
             var module = runtime.localGeneration().orElseThrow();
             var local = value(module.execute(session, instance -> completedFuture(ok(instance))));
-            assertFalse(local.supportsReal());
+            assertTrue(local.supportsReal());
+            assertEquals(List.of(LocalGeneration.MOCK), value(local.platform().settings()));
+            assertEquals(0, local.calls());
             var asked = new AtomicInteger();
             runtime.confirmDetach(() -> completedFuture(ok(asked.incrementAndGet() == 2)));
             var changes = new LinkedBlockingQueue<Event>();

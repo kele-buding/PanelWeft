@@ -48,7 +48,9 @@ record TaskHistory(TaskRecord task, List<TaskInputRecord> inputs, List<Attempt> 
             case FAILED -> "服务明确返回失败";
             case CANCELLED -> "已取消";
             case SUCCEEDED -> switch (attempt.deliveryState()) {
-                case READY -> "服务已返回，原图已准备";
+                case READY -> attempt.phase() == AttemptRecord.Phase.CLOSED
+                        ? "服务已返回，原图已登记" : "原图已准备，仍需核对登记";
+                case RETRIEVING -> "已收到响应，正在下载生成图片";
                 case FAILED_RETRYABLE -> "已收到响应，本地交付失败，请恢复原图";
                 case UNRECOVERABLE -> "已收到响应，本地原图无法恢复";
                 default -> "已收到响应，正在交付原图";

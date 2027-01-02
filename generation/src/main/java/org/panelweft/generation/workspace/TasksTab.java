@@ -97,7 +97,7 @@ final class TasksTab extends StudioTab {
             body.getChildren().add(wrap("尝试 " + attempt.attemptNo() + " · " + TaskHistory.outcome(attempt)));
             if (row.sends().isEmpty()) body.getChildren().add(wrap("暂无发送记录，费用未提供"));
             for (var send : row.sends()) body.getChildren().add(wrap(TaskHistory.usage(send.call())));
-            if (image != null && image.resourceId() != null) {
+            if (CandidateTab.registered(image)) {
                 body.getChildren().add(new Picture(this, CandidateTab.state(image)).load(image.resourceId()));
                 boolean rejected = task.planId() != null && image.state() == CandidateRecord.State.REJECTED;
                 var view = go(rejected ? "查看拒绝记录" : "查看候选", Icon.REVIEW, studio.task(task.taskId(), image.candidateId()));
@@ -117,6 +117,7 @@ final class TasksTab extends StudioTab {
             case SOURCE -> "分镜";
             case CHARACTER -> "角色";
             case SCENE -> "场景";
+            case PROP -> "道具";
             default -> "输入";
         });
         if (task.originalFrame() != null) source(sources, task.originalFrame(), "重绘原稿");
@@ -157,11 +158,7 @@ final class TasksTab extends StudioTab {
                 body.getChildren().add(wrap("当前仅支持本地模拟，不能继续真实请求。"));
                 return;
             }
-            actions.getItems().add(Ui.button("继续原任务", Icon.PLAY, () ->
-                    confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
-                            + "\n将按本页原提示词和版本启动步骤。"
-                            + (task.endpoint().mode() == Mode.REAL ? "将联网并可能计费。" : "仅本地模拟。"),
-                            () -> run(studio.plans.resume(local, taskId)))));
+            actions.getItems().add(Ui.button("继续原任务", Icon.PLAY, () -> resume(task)));
         } else if (task.state() != TaskState.SUCCEEDED) {
             actions.getItems().add(Ui.button("核对原任务", Icon.REVIEW, () ->
                     run(local.reconcile(at.session(), taskId, number))));
@@ -175,17 +172,44 @@ final class TasksTab extends StudioTab {
         }
         if (local.supportsReal() && row.remote() && row.candidate().state() == CandidateRecord.State.EXPECTED
                 && task.state() == TaskState.RUNNING) {
-            actions.getItems().add(Ui.button("恢复下载", Icon.IMAGE, () ->
-                    confirm("恢复原图", "将联网重新下载已返回的原图，不重新推理。", () ->
-                            run(local.download(taskId, number).thenCompose(reply -> reply.status() == Status.OK
-                                    ? local.retain(reply.value().candidateId())
-                                    : CompletableFuture.completedFuture(new Result<CandidateView>(
-                                            reply.status(), null, reply.problem())))))));
+            body.getChildren().add(wrap("已获得远程结果，原图尚未登记。恢复下载仅访问原图片地址，不重新推理。"));
+            var download = Ui.button("恢复下载", Icon.IMAGE, () ->
+                    confirm("恢复原图", "将联网重新下载已返回的原图，不重新推理。", () -> {
+                        run(local.download(taskId, number).thenCompose(reply -> reply.status() == Status.OK
+                                ? local.retain(reply.value().candidateId())
+                                : CompletableFuture.completedFuture(new Result<CandidateView>(
+                                        reply.status(), null, reply.problem()))));
+                        message.setText("正在下载和登记原图，不重新生成…");
+                    }));
+            download.setId("task-resume-download");
+            actions.getItems().addFirst(download);
         }
         if (task.planId() != null && row.candidate() != null
                 && row.candidate().state() == CandidateRecord.State.AVAILABLE) {
             actions.getItems().add(Ui.button("核对步骤就绪", Icon.PLAN, () -> run(studio.plans.restoreReady(taskId, null))));
         }
+    }
+
+    private void resume(TaskRecord task) {
+        boolean real = task.endpoint().mode() == Mode.REAL;
+        var setting = studio.selected();
+        var receipt = studio.connections().cached(setting);
+        if (real && (!task.endpoint().equals(setting.endpoint()) || task.configRevision() != setting.revision()
+                || !setting.enabled() || receipt.isEmpty())) {
+            message.setText("请在服务设置中选用并测试原服务。配置已变化时请返回计划核对，不会发出旧请求。");
+            return;
+        }
+        String notice = real ? "\n接收地址　" + setting.endpoint().address()
+                + (receipt.orElseThrow().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。")
+                + "\n" + COST_NOTICE : "仅本地模拟。";
+        confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
+                + "\n将按本页原提示词和版本启动步骤。" + notice, () -> {
+            if (real && (!studio.selected().equals(setting) || !studio.connections().cached(setting).equals(receipt))) {
+                message.setText("服务配置或连接状态已变化，请重新核对。");
+                return;
+            }
+            run(studio.plans.resume(studio.local, task.taskId()));
+        });
     }
 
     private <T> void run(CompletionStage<Result<T>> call) {

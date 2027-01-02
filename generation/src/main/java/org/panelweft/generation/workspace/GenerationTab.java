@@ -23,6 +23,10 @@ final class GenerationTab extends StudioTab {
     private final VBox previewBox = new VBox(8);
     private final VBox resultBox = new VBox(8);
     private final ComboBox<String> size = new ComboBox<>();
+    private List<Parameters> sizes = List.of();
+    private boolean applyingSetting;
+    private boolean previewing;
+    private GenerationProgress progress;
     private final Button send = Ui.button("确认生成", Icon.PLAY, this::confirmGeneration);
     private final Button preview = Ui.button("预览发送内容", Icon.EYE, this::preview);
     private GenerationPreview frozen;
@@ -47,10 +51,14 @@ final class GenerationTab extends StudioTab {
         super(studio, at);
         setting = studio.selected();
         unsubscribe = studio.onSettings(() -> {
-            setting = studio.selected();
-            model.setText(service(setting.endpoint()));
+            var next = studio.selected();
+            boolean changed = !setting.equals(next);
+            setting = next;
+            if (shot == null || planSubmitted) return;
+            applySetting(changed);
             invalidate();
-            message.setText("生成设置或探测结果已变化，请重新预览");
+            if (!busy) message.setText(changed ? "已载入当前服务的默认尺寸，请核对模型与参数后重新预览"
+                    : "配置或连接验证已变化，请重新预览");
         });
         if (at.plan() != null) {
             releasePlan = studio.listen(() -> readPlan(false));
@@ -291,21 +299,26 @@ final class GenerationTab extends StudioTab {
             if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
                     new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
         }
+        if (plan == null) releaseSources = studio.onSources(() -> {
+            if (closed || frozen == null && !previewing) return;
+            invalidate();
+            message.setText("资产记录已变化。请确认实际输入版本并重新预览。");
+        });
         this.inputs = new GenerationInputs(this, plan != null);
         var context = new VBox(8, this.inputs);
         for (var input : inputs) {
-            if (input.use() != Use.SOURCE) this.inputs.add(input, allowed(input));
+            if (input.use() != Use.SOURCE) this.inputs.add(input, textKind(input.use()) != null);
         }
         for (var input : shot.effective()) {
             if (plan == null || input.use() == Use.PROP || input.use() == Use.REFERENCE_IMAGE) {
                 this.inputs.add(input, false);
             }
         }
-        if (plan == null) for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
-            var use = kind == Kind.CHARACTER ? Use.CHARACTER : Use.SCENE;
-            var picker = new SourcePicker(studio, kind, "加入提示词", version -> this.inputs.pick(version.ref(), use));
+        if (plan == null) for (var use : List.of(Use.CHARACTER, Use.SCENE, Use.PROP)) {
+            var picker = new SourcePicker(studio, textKind(use), "加入提示词", version -> this.inputs.pick(version.ref(), use));
             pickers.add(picker);
-            context.getChildren().add(more(kind == Kind.CHARACTER ? "添加角色文字" : "添加场景文字", picker));
+            context.getChildren().add(more(use == Use.CHARACTER ? "添加角色文字"
+                    : use == Use.SCENE ? "添加场景文字" : "添加道具文字", picker));
         }
         if (frame != null && plan == null)
             context.getChildren().addFirst(wrap("取消勾选或移除的内容不会用于本次生成，也不会写入新画格的引用。"));
@@ -318,10 +331,10 @@ final class GenerationTab extends StudioTab {
         addition.setPrefRowCount(3);
         addition.textProperty().addListener((o, old, value) -> changed());
         var rebuild = Ui.button("重新构建", Icon.REFRESH, () -> { invalidate(); compose(); });
-        size.getItems().setAll("默认尺寸", "1024 × 1024", "1280 × 960", "960 × 1280");
-        size.getSelectionModel().selectFirst();
         size.setId("generation-size");
-        size.valueProperty().addListener((o, old, value) -> changed());
+        size.setAccessibleText("本次图片尺寸");
+        size.valueProperty().addListener((o, old, value) -> { if (!applyingSetting) changed(); });
+        applySetting(true);
         body.getChildren().addAll(section, Ui.row(8, Ui.label("基础提示词", "section"), Ui.spacer(), rebuild),
                 base, Ui.label("我的补充", "section"), addition, options(), previewBox, resultBox);
         preview.setId("generation-preview");
@@ -341,11 +354,27 @@ final class GenerationTab extends StudioTab {
         return new Link(shot.info().ref(), Use.SOURCE, position, null, null, null);
     }
 
-    private FlowPane options() {
-        model.setText(service(setting.endpoint()));
+    private void applySetting(boolean resetSize) {
+        var endpoint = setting.endpoint();
+        boolean real = endpoint.mode() == Mode.REAL;
+        model.setId("generation-model");
+        model.setText(service(endpoint) + (!real ? " · 离线演示" :
+                studio.connections().cached(setting).isEmpty() ? " · 请先测试连接"
+                        : studio.verified(setting) ? " · 已成功生成" : " · 真实生成尚未验证"));
+        send.setText(real ? "确认真实生成" : "确认生成");
+        if (!resetSize) return;
+        applyingSetting = true;
+        var defaults = real ? studio.config().defaults(setting) : OutputSizes.AUTOMATIC;
+        sizes = OutputSizes.choices(real ? endpoint.model() : null, defaults);
+        size.getItems().setAll(sizes.stream().map(OutputSizes::label).toList());
+        size.getSelectionModel().select(Math.max(0, sizes.indexOf(defaults)));
+        applyingSetting = false;
+    }
+
+    private VBox options() {
         var settings = Ui.button("服务与模型", Icon.SETTINGS, () -> studio.settings(root.getScene().getWindow()));
         settings.setId("generation-settings");
-        return new FlowPane(8, 6, model, size, settings);
+        return new VBox(6, model, new FlowPane(8, 6, new Label("图片尺寸"), size, settings));
     }
 
     static boolean usable(Detail detail) {
@@ -353,8 +382,13 @@ final class GenerationTab extends StudioTab {
                 && detail.info().content() == Access.AVAILABLE;
     }
 
-    private static boolean allowed(Link link) {
-        return link.use() == Use.CHARACTER || link.use() == Use.SCENE;
+    static Kind textKind(Use use) {
+        return switch (use) {
+            case CHARACTER -> Kind.CHARACTER;
+            case SCENE -> Kind.SCENE;
+            case PROP -> Kind.PROP;
+            default -> null;
+        };
     }
 
     void inputChanged(boolean userEdit) {
@@ -377,6 +411,7 @@ final class GenerationTab extends StudioTab {
 
     private void invalidate() {
         revision++;
+        previewing = false;
         if (frozen != null) message.setText("输入已变化，请重新预览");
         frozen = null;
         previewBox.getChildren().clear();
@@ -384,12 +419,7 @@ final class GenerationTab extends StudioTab {
     }
 
     private Parameters parameters() {
-        return switch (size.getSelectionModel().getSelectedIndex()) {
-            case 1 -> new Parameters(1, 1024, 1024, null);
-            case 2 -> new Parameters(1, 1280, 960, null);
-            case 3 -> new Parameters(1, 960, 1280, null);
-            default -> new Parameters(1, null, null, null);
-        };
+        return sizes.get(size.getSelectionModel().getSelectedIndex());
     }
 
     private void preview() {
@@ -401,6 +431,7 @@ final class GenerationTab extends StudioTab {
         invalidate();
         resultBox.getChildren().clear();
         long ticket = revision;
+        previewing = true;
         var draft = new GenerationDraft(new TaskId(UUID.randomUUID()), inputs.selected(), frame,
                 addition.getText(), parameters(), setting.endpoint().id(), plan, source);
         message.setText("正在核对版本和模型能力…");
@@ -408,23 +439,31 @@ final class GenerationTab extends StudioTab {
                 : studio.plans.preview(studio.local, entry, draft);
         request.whenCompleteAsync((reply, error) -> {
             if (closed || ticket != revision) return;
+            previewing = false;
             if (error != null || reply == null || reply.status() != Status.OK) {
                 message.setText(reply == null ? "未能取得预览，请重新核对" : reply.problem().message());
                 return;
             }
             var value = reply.value();
-            frozen = value;
             var endpoint = value.endpoint();
+            if (!setting.endpoint().equals(endpoint) || setting.revision() != value.settingRevision()) {
+                message.setText("预览期间服务已变化，请重新选择并核实当前服务。");
+                return;
+            }
+            frozen = value;
             String network = endpoint.mode() == Mode.REAL
-                    ? "真实网络调用 · " + endpoint.address() + "\n" + value.costNotice()
+                    ? "接收地址　" + endpoint.address() + "\n" + COST_NOTICE
+                            + (value.capability().catalogVerified() ? "" : "\n该地址暂不支持模型查询，服务授权尚未核实。")
                     : "本地模拟 · 不联网，不产生真实费用。演示图为 8 × 8 色块";
             var summary = value.promptSegments().stream()
-                    .map(item -> item.title() + " V" + item.versionNumber() + " · " + item.position()).collect(Collectors.joining("、"));
+                    .map(item -> item.title() + " V" + item.versionNumber() + " · " + inputPosition(item.use(), item.position()))
+                    .collect(Collectors.joining("、"));
             var full = read(value.prompt(), 6);
             full.setId("generation-final");
             previewBox.getChildren().setAll(Ui.label("发送前核对", "headline"),
                     wrap(service(endpoint) + " · " + output(value.parameters())), wrap(network),
-                    wrap("输入文字　" + summary + "\n参考图片　无" + (frame == null ? "" : "\n重绘原稿　" + frameTitle)), full);
+                    wrap("提示词与依赖　" + summary + "\n参考图片　无，仅发送文字"
+                            + (frame == null ? "" : "\n重绘目标　" + frameTitle + "（不上传原图）")), full);
             send.setDisable(false);
             message.setText("请核对上方最终提示词、版本与费用");
             scrollToEnd();
@@ -434,8 +473,13 @@ final class GenerationTab extends StudioTab {
     private void confirmGeneration() {
         var value = frozen;
         if (value == null) return;
-        confirm("确认生成一张候选", service(value.endpoint()) + " · " + output(value.parameters())
-                + (value.endpoint().mode() == Mode.REAL ? "\n将外发预览中的文字，可能产生费用。确认发送？" : "\n仅运行本地模拟。"), () -> {
+        boolean real = value.endpoint().mode() == Mode.REAL;
+        String notice = !real ? "\n仅运行本地模拟。" : "\n接收地址　" + value.endpoint().address()
+                + "\n只发送预览中的提示词，不上传图片。"
+                + (value.capability().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。")
+                + "\n" + COST_NOTICE;
+        confirm(real ? "确认调用外部 AI 服务" : "确认生成一张候选",
+                service(value.endpoint()) + " · " + output(value.parameters()) + notice, () -> {
             if (frozen != value) { message.setText("预览已失效，请重新核对"); return; }
             generate(value);
         });
@@ -449,12 +493,15 @@ final class GenerationTab extends StudioTab {
         var job = value.taskId();
         var operation = new OperationId(UUID.randomUUID());
         message.setText("正在受理并生成候选…");
+        if (value.endpoint().mode() == Mode.REAL) progress = new GenerationProgress(this, job);
         report(job, JobState.RUNNING, message.getText());
         var submitted = plan == null ? studio.local.generate(value, operation)
                 : studio.plans.generate(studio.local, value, operation);
         submitted.whenCompleteAsync((result, failure) -> {
             if (closed) return;
+            if (progress != null) { progress.close(); progress = null; }
             busy(false);
+            applySetting(false);
             studio.refresh();
             var original = job;
             if (result != null && result.problem() != null && result.problem().code() == Code.STATE_CONFLICT) {
@@ -512,6 +559,7 @@ final class GenerationTab extends StudioTab {
     @Override public void close() {
         if (shotPicker != null) shotPicker.close();
         pickers.forEach(SourcePicker::close);
+        if (progress != null) progress.close();
         unsubscribe.run();
         releasePlan.run();
         releaseSources.run();

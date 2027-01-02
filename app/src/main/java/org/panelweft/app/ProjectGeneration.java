@@ -9,6 +9,7 @@ import org.panelweft.api.*;
 import org.panelweft.core.CandidateTransactions;
 import org.panelweft.core.WriteCoordinator;
 import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.provider.BailianImageProvider;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.candidate.CandidateParticipantImpl;
@@ -30,7 +31,19 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     private final GenerationRepository repository = new GenerationRepository();
     private final CandidateParticipant participant = new CandidateParticipantImpl(repository,
             java.time.Clock.systemUTC(), CandidateTransactions::matchesImage);
+    private final ImageServices images;
     private Services services;
+
+    ProjectGeneration() { this(ImageServices.production()); }
+
+    ProjectGeneration(ImageServices images) { this.images = images; }
+
+    /** Immediately invalidate the worker gate. The owning workspace checks its FX session again. */
+    synchronized void configurationChanged(ServiceSetting setting) {
+        if (active != null) active.configurationChanged();
+        if (workspace != null) workspace.configurationChanged(setting);
+    }
+
     private ProjectTxSupport transactions;
     private LocalGeneration active;
     private GenerationWorkspace workspace;
@@ -83,7 +96,9 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
                 if (active == null) {
                     active = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
                             repository, transactions, services.assets(), services.commands(), services.resources(),
-                            services.candidates(), services.platform(), services.credentials(), services.retainCheck());
+                            services.candidates(), services.platform(), services.credentials(), services.retainCheck(),
+                            new BailianImageProvider(images.inference()), images.catalog().apply(services.credentials()),
+                            images.download());
                     active.taskEvents(services.events());
                 }
                 return ok(Unit.DONE);

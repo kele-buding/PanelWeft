@@ -30,7 +30,7 @@ final class GenerationInputs extends VBox {
     }
 
     List<Link> selected() {
-        // Match the stable role/scene grouping used at confirmation. Each group keeps row order.
+        // Match the stable asset grouping used at confirmation. Each group keeps row order.
         return rows.values().stream().filter(row -> row.selected && row.state == State.READY)
                 .map(row -> row.link).sorted(Comparator.comparing(Link::use)).toList();
     }
@@ -89,7 +89,7 @@ final class GenerationInputs extends VBox {
         boolean retryable() { return state == State.FAILED || state == State.UNAVAILABLE; }
 
         String position() {
-            return link.position()
+            return inputPosition(link.use(), link.position())
                     + (link.note() == null || link.note().isBlank() ? "" : " · " + link.note());
         }
 
@@ -157,9 +157,10 @@ final class GenerationInputs extends VBox {
             };
             var line = new FlowPane(8, 4);
             String title = type + " · " + caption(detail);
-            if (link.use() == Use.CHARACTER || link.use() == Use.SCENE) {
+            var kind = GenerationTab.textKind(link.use());
+            if (kind != null) {
                 if (!GenerationTab.usable(detail)
-                        || detail.kind() != (link.use() == Use.CHARACTER ? Kind.CHARACTER : Kind.SCENE)
+                        || detail.kind() != kind
                         || !(detail.content() instanceof TextContent) || link.sourceNovel() != null) {
                     problem(State.UNAVAILABLE, title + " · 此位置暂不可用于文字生成");
                     return;

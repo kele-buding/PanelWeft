@@ -193,6 +193,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         studio.reviewEvents(runtime.events());
     }
 
+    GenerationWorkspace imageServices() { return studio; }
+
     PlanReview.Reader planReviews() { return new PlanReview.Reader(runtime, studio); }
 
     PlanWorkflow generationPlans() { return studio == null ? null : studio.plans(); }

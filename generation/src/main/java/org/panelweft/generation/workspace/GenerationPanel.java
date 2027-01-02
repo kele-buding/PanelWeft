@@ -21,7 +21,8 @@ final class GenerationPanel implements SidePanelHandle {
         var source = Ui.section("选择分镜", picker);
         source.setExpanded(true);
         source.setId("generation-shots");
-        var service = Ui.label(StudioTab.service(studio.selected().endpoint()), "muted");
+        var service = StudioTab.wrap(StudioTab.service(studio.selected().endpoint()));
+        service.getStyleClass().add("muted");
         unsubscribe = studio.onSettings(() -> service.setText(StudioTab.service(studio.selected().endpoint())));
         root = new VBox(8, service, source, new FlowPane(6, 4, Ui.button("全部任务", Icon.CLOCK, () ->
                 studio.host.open(studio.task(null, null))), Ui.button("设置", Icon.SETTINGS,

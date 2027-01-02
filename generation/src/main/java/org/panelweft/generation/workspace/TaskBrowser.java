@@ -53,11 +53,11 @@ final class TaskBrowser extends VBox {
                         StudioTab.wrap("创建 " + StudioTab.date(task.createdAt()) + "\n更新 " + StudioTab.date(task.updatedAt())));
                 var buttons = new FlowPane(6, 4, Ui.button("详情", Icon.FILE, () ->
                         studio.host.open(studio.task(task.taskId(), null))));
-                if (candidate != null && candidate.resourceId() != null) {
+                if (CandidateTab.registered(candidate)) {
                     buttons.getChildren().add(Ui.button("候选", Icon.IMAGE, () ->
                             studio.host.open(studio.task(task.taskId(), candidate.candidateId()))));
                 }
-                if (showImages.isSelected() && candidate != null && candidate.resourceId() != null) {
+                if (showImages.isSelected() && CandidateTab.registered(candidate)) {
                     var picture = new ImageView();
                     picture.setFitWidth(144);
                     picture.setFitHeight(100);
@@ -149,7 +149,7 @@ final class TaskBrowser extends VBox {
         var selected = list.getSelectionModel().getSelectedItem();
         var fragment = filter.getText().strip().toLowerCase(Locale.ROOT);
         list.getItems().setAll(all.stream()
-                .filter(row -> !showImages.isSelected() || row.candidate() != null && row.candidate().resourceId() != null)
+                .filter(row -> !showImages.isSelected() || CandidateTab.registered(row.candidate()))
                 .filter(row -> (row.title() + " " + state(row.task().state())
                 + " " + row.task().state() + " " + row.task().taskId().value() + " "
                 + (row.pending() ? "待核对 " : "") + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
