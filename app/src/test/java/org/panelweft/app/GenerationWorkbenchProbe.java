@@ -40,6 +40,8 @@ public final class GenerationWorkbenchProbe {
         var evidence = new EvidenceViews(runtime, host);
         studio = new GenerationWorkspace(local, module.repository, module.transactions, runtime.queries(),
                 runtime.commands(), runtime.resources(), runtime.candidates(), runtime.projects(), runtime.plans(), host);
+        studio.plans().useReadyCheck(runtime.plans()::generationReady);
+        host.bind(studio);
         var editor = new PageEditService(runtime.queries(), runtime.structures(), runtime.commands(), runtime.drafts());
         var tools = new PageTools(new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands()),
                 new PageOrderService(runtime.structures(), runtime.drafts()),
@@ -279,6 +281,58 @@ public final class GenerationWorkbenchProbe {
         change(() -> planAction(label).fire());
     }
 
+    private void activate(Session session, Ref input, boolean active) {
+        var usage = ok(runtime.dependencies().usage(new Query(session, UUID.randomUUID()), input.asset()));
+        var saved = ok(runtime.versions().setActive(new Write(session, new OperationId(UUID.randomUUID()),
+                null, null, null), input, !active, active, usage.revision()));
+        ok(runtime.acknowledge(Optional.of(session), saved.key(), Status.OK));
+    }
+
+    /** Exercise the real workbench event bridge while both forms hold uncommitted text. */
+    private void verifyBasis(SampleProject sample) throws Exception {
+        var session = sample.session();
+        var story = new UpdateStory(runtime, null,
+                new DemoProject(session, sample.role(), sample.frame(), sample.page(), sample.issue()));
+        var draw = new StepSpec(UUID.randomUUID(), sample.frame(), Work.GENERATE, List.of(), story.draw.inputs());
+        var draft = ok(runtime.plans().preview(new Query(session, UUID.randomUUID()), List.of(draw)));
+        var saved = ok(runtime.plans().create(new Write(session, new OperationId(UUID.randomUUID()),
+                null, null, null), draft));
+        ok(runtime.acknowledge(Optional.of(session), saved.key(), Status.OK));
+        var id = saved.objects().getFirst();
+        ok(fx(() -> host.open(new Location(View.PLAN, session, null, null, null, null, null, null,
+                null, null, id, draw.id()))));
+        handoff("前往生成");
+        until(() -> find("generation-base") instanceof TextArea area && area.getText().contains("菱形袖章"));
+        change(() -> ((TextArea) find("generation-addition")).setText("保留补充词"));
+        press("generation-preview");
+        until(() -> find("generation-final") != null && !find("generation-send").isDisabled());
+        activate(session, story.role, false);
+        until(() -> find("generation-final") == null && find("generation-send").isDisabled()
+                && find("generation-preview").isDisabled());
+        activate(session, story.role, true);
+        press("generation-reread");
+        press("generation-preview");
+        until(() -> find("generation-final") instanceof TextArea area && area.getText().contains("保留补充词"));
+        check(local.calls() == 0, "Re-reading a step invoked inference");
+        press("generation-send");
+        answer(ButtonType.YES);
+        press("generation-review");
+        until(() -> find("candidate-adopt") instanceof Button button && !button.isDisabled());
+        change(() -> ((TextField) find("candidate-name")).setText("保留画格名称"));
+        activate(session, story.role, false);
+        until(() -> find("candidate-adopt").isDisabled() && find("candidate-plan-basis") instanceof Label basis
+                && !basis.getText().contains("沿用"));
+        activate(session, story.role, true);
+        until(() -> !find("candidate-adopt").isDisabled());
+        check(fx(() -> ((TextField) find("candidate-name")).getText().equals("保留画格名称")), "Lost candidate edits");
+        press("candidate-adopt");
+        answer(ButtonType.NO);
+        var step = ok(runtime.plans().get(new Query(session, UUID.randomUUID()), id)).ordered().getFirst();
+        check(step.state() == StepState.AWAITING_ACCEPTANCE && step.result() == null && local.calls() == 1,
+                "Cancelled adoption progressed the step");
+        System.out.println("PASS plan input invalidation, prompt and review edits, recovery, cancelled adoption");
+    }
+
     private void verifyPlan(SampleProject sample) throws Exception {
         var session = sample.session();
         var demo = new DemoProject(session, sample.role(), sample.frame(), sample.page(), sample.issue());
@@ -370,6 +424,7 @@ public final class GenerationWorkbenchProbe {
                             null, null, null, null, null, null, null))));
                     hidden.join();
                 } else if (args.length > 1 && args[1].equals("--plan")) probe.verifyPlan(sample);
+                else if (args.length > 1 && args[1].equals("--basis")) probe.verifyBasis(sample);
                 else probe.verify(sample);
             } finally {
                 change(() -> { probe.host.close(); probe.stage.hide(); });

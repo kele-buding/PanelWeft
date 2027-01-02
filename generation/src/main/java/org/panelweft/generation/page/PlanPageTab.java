@@ -5,6 +5,7 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
 import javafx.scene.control.*;
@@ -23,12 +24,15 @@ import static org.panelweft.api.StepState.*;
 /** A fixed plan selection never borrows an independent editor's draft or mutable frame choices. */
 final class PlanPageTab implements WorkspaceTab {
     private final Location entry;
+    private Location active;
     private final PlanWorkflow plans;
     private final PageTools tools;
     private final PagePreviewLoader loader;
     private final AssetQueryService queries;
     private final Workbench host;
     private final VBox previews = new VBox(14);
+    private final ScrollPane scroll = new ScrollPane(previews);
+    private final Map<Position, Label> headings = new EnumMap<>(Position.class);
     private final Label title = Ui.label("计划换图", "section");
     private final Label status = new Label();
     private final Button action = new Button();
@@ -48,6 +52,7 @@ final class PlanPageTab implements WorkspaceTab {
     PlanPageTab(Location entry, PlanWorkflow plans, PageTools tools, AssetQueryService queries,
                 ResourceService resources, Workbench host) {
         this.entry = entry;
+        this.active = entry;
         this.plans = plans;
         this.tools = tools;
         this.queries = queries;
@@ -63,11 +68,13 @@ final class PlanPageTab implements WorkspaceTab {
         action.setOnAction(event -> act());
         var back = Ui.button("返回计划", Icon.PLAN, () -> host.open(new Location(View.PLAN, entry.session(),
                 null, null, null, null, null, null, null, null, entry.plan(), entry.step())));
+        back.setId("plan-page-back");
         var controls = new FlowPane(8, 6, action, refresh, back);
-        var body = new VBox(12, title, controls, status, previews);
-        body.setPadding(new Insets(14));
-        var scroll = new ScrollPane(body);
+        var header = new VBox(8, title, controls, status);
+        header.setPadding(new Insets(14));
+        previews.setPadding(new Insets(6, 14, 14, 14));
         scroll.setFitToWidth(true);
+        root.setTop(header);
         root.setCenter(scroll);
         load();
     }
@@ -77,6 +84,7 @@ final class PlanPageTab implements WorkspaceTab {
         frozen = null;
         shown = null;
         evidence = null;
+        headings.clear();
         previews.getChildren().clear();
         if (entry.exact() == null || entry.step() == null) {
             message("请从计划打开指定的页面版本与步骤");
@@ -90,7 +98,8 @@ final class PlanPageTab implements WorkspaceTab {
             }
             run("正在核对前置画格…", plans.read(entry), context -> {
                 title.setText(context.target().name() + " · V" + context.target().info().versionNumber()
-                        + "  /  计划换图");
+                        + "    ·    计划 " + entry.plan().toString().substring(0, 8)
+                        + "    ·    步骤 " + (context.plan().ordered().indexOf(context.step()) + 1) + "  逐格换图");
                 if (context.step().state() == DONE) {
                     message("此步骤已完成，返回计划可查看正式成果");
                 } else {
@@ -117,20 +126,26 @@ final class PlanPageTab implements WorkspaceTab {
             after = PageLayoutModel.selectFrame(after, change.position(), change.replacement());
         }
         var layout = after;
-        run("正在读取画格名称…", names(layout), labels ->
+        run("正在读取画格名称…", names(hints.layout(), layout), labels ->
                 showPair(context, selection.value(), hints, layout, labels));
     }
 
-    private CompletionStage<Result<Map<Position, String>>> names(PageLayout layout) {
-        var names = new EnumMap<Position, String>(Position.class);
-        CompletionStage<Result<Map<Position, String>>> stage = completedFuture(PageResults.ok(names));
-        for (var slot : layout.slots()) {
+    private CompletionStage<Result<Map<Ref, String>>> names(PageLayout before, PageLayout after) {
+        var refs = new LinkedHashSet<Ref>();
+        for (var layout : List.of(before, after)) layout.slots().forEach(slot -> refs.add(slot.frame()));
+        var names = new HashMap<Ref, String>();
+        CompletionStage<Result<Map<Ref, String>>> stage = completedFuture(PageResults.ok(names));
+        for (var ref : refs) {
             stage = stage.thenCompose(previous -> {
                 if (previous.status() != Status.OK) return completedFuture(previous);
-                return queries.detail(new Query(entry.session(), UUID.randomUUID()), slot.frame()).thenApply(read -> {
+                return queries.detail(new Query(entry.session(), UUID.randomUUID()), ref).thenApply(read -> {
                     if (read.status() != Status.OK) return PageResults.copyFailure(read);
-                    var source = read.value().generation();
-                    names.put(slot.position(), read.value().name() + (source != null
+                    var frame = read.value();
+                    if (frame.kind() != Kind.FRAME || !ref.equals(frame.info().ref())) {
+                        return PageResults.failed(Code.STATE_CONFLICT, "画格版本不符，请重新核对");
+                    }
+                    var source = frame.generation();
+                    names.put(ref, frame.name() + " V" + frame.info().versionNumber() + (source != null
                             && source.endpoint().mode() == Mode.MOCK ? "（模拟生成）" : ""));
                     return PageResults.ok(names);
                 });
@@ -139,32 +154,48 @@ final class PlanPageTab implements WorkspaceTab {
         return stage;
     }
 
+    private static String source(PlanContext context, Position position) {
+        for (int i = 0; i < context.inputs().size(); i++) {
+            if (!position.name().equals(context.inputs().get(i).position())) continue;
+            var predecessor = context.step().spec().inputs().get(i).predecessor();
+            if (predecessor == null) break;
+            var steps = context.plan().ordered();
+            for (int j = 0; j < steps.size(); j++) {
+                if (predecessor.equals(steps.get(j).spec().id())) return "前置步骤 " + (j + 1) + " 的正式成果";
+            }
+        }
+        return "计划指定版本";
+    }
+
     private void showPair(PlanContext context, ReplacementDraft selection, ReplacementHints hints,
-                          PageLayout layout, Map<Position, String> names) {
+                          PageLayout layout, Map<Ref, String> names) {
         run("正在预览原稿…", pictures(hints.layout()), originals ->
                 run("正在预览换图结果…", pictures(layout), replacements -> {
                     var lines = new ArrayList<String>();
                     for (Slot slot : layout.slots()) {
                         var position = slot.position();
-                        var hint = hints.at(position).orElseThrow();
-                        var old = hint.actual();
+                        var old = hints.at(position).orElseThrow().actual();
+                        boolean keep = old.equals(slot.frame());
                         String label = switch (position) {
                             case FULL -> "整页";
                             case TOP -> "上格";
                             case BOTTOM -> "下格";
                         };
-                        label += "    " + names.get(position) + "    " + version(hint, old) + (old.equals(slot.frame())
-                                ? " · 保留原图" : "  →  " + version(hint, slot.frame()) + " · 按计划替换");
-                        lines.add(label);
-                        var pair = new FlowPane(14, 8, picture("原稿", originals.get(position)),
-                                picture("换图后", replacements.get(position)));
-                        var heading = Ui.label(label, "section");
+                        String change = keep ? "保留原图" : "按计划替换    ·    " + source(context, position);
+                        lines.add(label + "    " + names.get(old) + (keep ? "  ·  保留原图" : "  →  " + names.get(slot.frame())));
+                        var id = "plan-page-" + position.name().toLowerCase(Locale.ROOT);
+                        var heading = Ui.label(label + "    ·    " + change, "section");
+                        heading.setId(id);
                         heading.setWrapText(true);
+                        headings.put(position, heading);
+                        var pair = new HBox(14, picture(id + "-before", "原稿    " + names.get(old), originals.get(position)),
+                                picture(id + "-after", "换图后    " + names.get(slot.frame()), replacements.get(position)));
                         previews.getChildren().add(new VBox(6, heading, pair));
                     }
                     summary = String.join("\n", lines);
                     shown = context;
                     frozen = selection;
+                    locateSlot();
                     message(switch (shown.step().state()) {
                         case READY -> "上游画格已就绪，开始后仍需单独确认页面保存";
                         case RUNNING, AWAITING_ACCEPTANCE -> "请核对格位与版本，保存将新增页面版本";
@@ -173,20 +204,37 @@ final class PlanPageTab implements WorkspaceTab {
                 }));
     }
 
-    private static String version(ReplacementHints.PositionHint hint, Ref ref) {
-        return hint.versions().stream().filter(v -> v.ref().equals(ref))
-                .map(v -> "V" + v.versionNumber()).findFirst().orElse("版本待核对");
+    // A second route to this exact page only moves the user's focus. Keep the frozen swap and delivery identity.
+    private void locateSlot() {
+        Position target = active.position();
+        headings.forEach((position, heading) -> heading.setStyle(position == target
+                ? "-fx-background-color: -pw-selected; -fx-border-color: -pw-accent; -fx-border-width: 0 0 0 3; -fx-padding: 4 4 4 8;"
+                : ""));
+        if (target != null && headings.containsKey(target)) {
+            Platform.runLater(() -> {
+                if (!closed && active.position() == target && headings.containsKey(target)) {
+                    scroll.setVvalue(target == Position.BOTTOM ? scroll.getVmax() : scroll.getVmin());
+                }
+            });
+        }
     }
 
-    private static Node picture(String caption, Image image) {
+    private static Node picture(String id, String caption, Image image) {
         var view = new ImageView(image);
-        view.setFitWidth(320);
-        view.setFitHeight(180);
-        view.setPreserveRatio(true);
+        view.setId(id);
         var slot = new StackPane(view);
-        slot.setMinSize(320, 180);
-        slot.setPrefSize(320, 180);
-        return new VBox(4, Ui.label(caption, "muted"), slot);
+        slot.setMinSize(0, 152);
+        slot.setPrefSize(320, 152);
+        view.fitWidthProperty().bind(Bindings.min(320, slot.widthProperty()));
+        view.setFitHeight(152);
+        view.setPreserveRatio(true);
+        var text = Ui.label(caption, "muted");
+        text.setWrapText(true);
+        var column = new VBox(4, text, slot);
+        column.setMinWidth(0);
+        column.setPrefWidth(320);
+        HBox.setHgrow(column, Priority.ALWAYS);
+        return column;
     }
 
     private CompletionStage<Result<Map<Position, Image>>> pictures(PageLayout layout) {
@@ -219,7 +267,7 @@ final class PlanPageTab implements WorkspaceTab {
             run("正在核对页面步骤…", plans.startPage(entry), this::stage);
         } else {
             run("正在复验格位…", plans.read(entry), current -> {
-                if (!matches(current) || current.step().state() != AWAITING_ACCEPTANCE) {
+                if (!matches(current) || !current.equals(shown) || current.step().state() != AWAITING_ACCEPTANCE) {
                     frozen = null;
                     message("步骤或原稿有变化，请重新核对");
                     return;
@@ -307,6 +355,7 @@ final class PlanPageTab implements WorkspaceTab {
             var explanation = new Label(failureDescription(review));
             explanation.setId("plan-page-failure");
             explanation.setWrapText(true);
+            headings.clear();
             previews.getChildren().setAll(explanation);
             message("请核对原换图的失败结果。" + review.terminal().problem().message());
         });
@@ -372,10 +421,15 @@ final class PlanPageTab implements WorkspaceTab {
                 : shown.step().state() == RUNNING ? "核对格位" : "保存新版本");
     }
 
-    @Override public Location location() { return entry; }
+    @Override public Location location() { return active; }
     @Override public Node content() { return root; }
     @Override public void activate(Location target) {
-        if (!busy && !closed && shown != null && entry.equals(target) && evidence == null) load();
+        if (closed || target.view() != View.PAGE || !entry.session().equals(target.session())
+                || !Objects.equals(entry.exact(), target.exact()) || !Objects.equals(entry.plan(), target.plan())
+                || !Objects.equals(entry.step(), target.step())) return;
+        active = target;
+        if (target.position() != null) locateSlot();
+        else if (!busy && shown != null && evidence == null) load();
     }
     @Override public void deactivate() {}
     @Override public Set<TabAction> enabled() { return Set.of(); }
@@ -403,6 +457,7 @@ final class PlanPageTab implements WorkspaceTab {
     @Override public void close() {
         closed = true;
         delivery.detach();
+        headings.clear();
         previews.getChildren().clear();
     }
 }

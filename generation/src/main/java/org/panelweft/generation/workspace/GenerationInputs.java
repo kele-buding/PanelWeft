@@ -179,7 +179,7 @@ final class GenerationInputs extends VBox {
                 state = State.LOCAL;
                 line.getChildren().add(wrap(title + " · 仅供本地查看，不发送此类内容"));
             }
-            getChildren().setAll(wrap(position()), line);
+            getChildren().setAll(owner.inputLabel(link, position()), line);
             var ref = link.input();
             line.getChildren().addAll(owner.go("查看", Icon.HISTORY, studio.at(View.HISTORY, ref)),
                     owner.go("依赖", Icon.GRAPH, studio.at(View.TRACE, ref)));

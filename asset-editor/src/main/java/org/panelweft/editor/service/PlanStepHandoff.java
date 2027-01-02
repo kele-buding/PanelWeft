@@ -20,6 +20,7 @@ import org.panelweft.api.Edit;
 import org.panelweft.api.Fact;
 import org.panelweft.api.Feedback;
 import org.panelweft.api.Kind;
+import org.panelweft.api.Link;
 import org.panelweft.api.Lookup;
 import org.panelweft.api.OpKey;
 import org.panelweft.api.OperationId;
@@ -217,6 +218,33 @@ public final class PlanStepHandoff implements AutoCloseable {
             if (!done) return false;
         }
         return true;
+    }
+
+    /** Project the immutable ordered requirements onto the original frame's exact link positions. */
+    CompletionStage<Result<List<Link>>> frameInputs(Ref base, List<Link> original) {
+        return fetchPlan().thenApply(read -> {
+            if (read.status() != Status.OK) return new Result<>(read.status(), null, read.problem());
+            var plan = read.value();
+            var owner = findStep(plan);
+            if (!live() || !plan.id().equals(planId) || owner == null || owner.spec().work() != Work.MANUAL
+                    || !base.equals(owner.spec().base()) || owner.spec().inputs().size() != original.size()
+                    || owner.state() == StepState.WAITING || owner.state() == StepState.DONE) {
+                return EditorResults.failed(Code.STATE_CONFLICT, "画格或计划依据已变化，请返回计划核对");
+            }
+            var links = new java.util.ArrayList<Link>();
+            for (int i = 0; i < original.size(); i++) {
+                var old = original.get(i);
+                var input = owner.spec().inputs().get(i);
+                var ref = input.existing() != null ? input.existing() : plan.ordered().stream()
+                        .filter(s -> s.spec().id().equals(input.predecessor()) && s.state() == StepState.DONE)
+                        .map(Step::result).filter(Objects::nonNull).findFirst().orElse(null);
+                if (ref == null || !ref.asset().equals(old.input().asset())) {
+                    return EditorResults.failed(Code.STATE_CONFLICT, "计划输入与原画格引用不符，请返回计划核对");
+                }
+                links.add(new Link(ref, old.use(), old.position(), old.note(), old.sourceNovel(), old.chapterIndex()));
+            }
+            return EditorResults.ok(List.copyOf(links));
+        });
     }
 
     private boolean targetMatches(Ref base) {

@@ -19,6 +19,7 @@ final class Picture extends VBox {
     private ResourceId resource;
     private boolean expanded;
     private int revision;
+    private boolean compact;
 
     Picture(StudioTab owner, String title) {
         super(6);
@@ -38,11 +39,18 @@ final class Picture extends VBox {
         var zoom = Ui.button("查看大图", Icon.FIT, () -> {});
         zoom.setOnAction(event -> {
             expanded = !expanded;
-            surface.setPrefHeight(expanded ? 740 : 220);
+            surface.setPrefHeight(expanded ? 740 : compact ? 128 : 220);
+            if (compact) setPrefWidth(expanded ? 320 : 168);
             zoom.setText(expanded ? "收起" : "查看大图");
             if (resource != null) load(resource);
         });
         getChildren().setAll(surface, status, zoom);
+    }
+
+    void compact() {
+        compact = true;
+        surface.setPrefHeight(128);
+        setPrefWidth(168);
     }
 
     Picture from(Ref ref) {

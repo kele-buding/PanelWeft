@@ -216,15 +216,19 @@ final class Desktop implements AutoCloseable {
         return launch(null, parent, Launch.NEW_SAMPLE);
     }
 
-    CompletionStage<Result<Unit>> openSample(ProjectId expected, Path directory) {
-        return launch(Objects.requireNonNull(expected), directory, Launch.FILL_SAMPLE);
+    CompletionStage<Result<Unit>> openSample(ProjectId expected, Path directory, boolean beforeChange) {
+        return launch(Objects.requireNonNull(expected), directory, beforeChange ? Launch.BEFORE_CHANGE : Launch.FILL_SAMPLE);
     }
 
     CompletionStage<Result<Unit>> open(ProjectId expected, Path directory) {
         return launch(expected, directory, Launch.OPEN);
     }
 
-    private enum Launch { OPEN, NEW_SAMPLE, FILL_SAMPLE }
+    private enum Launch {
+        OPEN, NEW_SAMPLE, FILL_SAMPLE, BEFORE_CHANGE;
+
+        boolean populating() { return this == FILL_SAMPLE || this == BEFORE_CHANGE; }
+    }
 
     private CompletionStage<Result<Unit>> launch(ProjectId expected, Path directory, Launch mode) {
         if (opening || quitting || stopped) return FxWorkbench.failure(Code.STATE_CONFLICT, "请等待当前项目打开");
@@ -308,7 +312,7 @@ final class Desktop implements AutoCloseable {
                     boolean samePath = original.equals(path)
                             || window.id().equals(expected) && Files.isSameFile(original, path);
                     if (samePath && window.id().equals(expected)) {
-                        if (mode == Launch.FILL_SAMPLE) return Results.fail(Code.RESOURCE_BUSY);
+                        if (mode.populating()) return Results.fail(Code.RESOURCE_BUSY);
                         return Results.ok(new Prepared(null, window.context(), null));
                     }
                     if (samePath || window.id().equals(expected)) return Results.fail(Code.STATE_CONFLICT);
@@ -326,10 +330,11 @@ final class Desktop implements AutoCloseable {
                     return Results.fail(result.problem().code());
                 }
                 context = result.value();
-                if (mode == Launch.FILL_SAMPLE) {
+                if (mode.populating()) {
                     // After this point an interrupted sample may have committed some of its writes.
                     filling = true;
-                    SampleProject.populate(runtime, context.session(), true);
+                    if (mode == Launch.BEFORE_CHANGE) SampleProject.beforeChange(runtime, context.session());
+                    else SampleProject.populate(runtime, context.session(), true);
                 }
             }
             var state = resume ? LocalState.read(WorkspaceHistory.file(home, context.project().id())) : new Properties();

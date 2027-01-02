@@ -149,9 +149,26 @@ public final class PlanPageWorkbenchProbe {
     }
 
     private void exercise(Location page, UpdateStory story, Path out, Path project, Scenario scenario) throws Exception {
-        ok(fx(() -> host.open(page)));
+        boolean locate = scenario == Scenario.STILL_BLOCKED;
+        ok(fx(() -> host.open(locate ? atSlot(page, Position.BOTTOM) : page)));
         await(() -> enabled("开始换图"));
         check(story.read().ordered().getLast().state() == StepState.READY, "Opening started a page operation");
+        check(fx(() -> ((Label) node(stage, "#plan-page-top")).getText().contains("前置步骤 1 的正式成果")
+                && ((Label) node(stage, "#plan-page-bottom")).getText().contains("保留原图")
+                && !node(stage, "#plan-page-back").isDisabled()), "Lost position or source");
+        for (var slot : List.of("top-before", "top-after", "bottom-before", "bottom-after")) {
+            check(fx(() -> node(stage, "#plan-page-" + slot) instanceof javafx.scene.image.ImageView view
+                    && view.getImage() != null && !view.getImage().isError()), "Missing image " + slot);
+        }
+        if (locate) {
+            var tab = fx(() -> host.tabs().getSelectionModel().getSelectedItem());
+            check(fx(() -> node(stage, "#plan-page-bottom").getStyle().contains("-pw-accent")), "Lost initial focus");
+            ok(fx(() -> host.open(atSlot(page, Position.TOP))));
+            check(fx(() -> tab == host.tabs().getSelectionModel().getSelectedItem()
+                    && node(stage, "#plan-page-top").getStyle().contains("-pw-accent")
+                    && node(stage, "#plan-page-bottom").getStyle().isEmpty()
+                    && enabled("开始换图")), "Switching slot must reuse the same page and draft");
+        }
         click(stage, "#plan-page-action");
         await(() -> enabled("保存新版本"));
         check(story.read().ordered().getLast().state() == StepState.AWAITING_ACCEPTANCE, "Unexpected page state");
@@ -199,6 +216,11 @@ public final class PlanPageWorkbenchProbe {
         await(() -> enabled("保存新版本"));
         save();
         check(story.read().ordered().getLast().state() == StepState.DONE, "No completed plan page");
+    }
+
+    private static Location atSlot(Location page, Position slot) {
+        return new Location(View.PAGE, page.session(), page.asset(), page.exact(), null, null, slot, null,
+                null, null, page.plan(), page.step());
     }
 
     private void save() throws Exception {
@@ -458,6 +480,9 @@ public final class PlanPageWorkbenchProbe {
             var repository = new GenerationRepository();
             var plans = new PlanWorkflow(session, runtime.plans(), runtime.queries(), runtime.commands(), runtime,
                     repository, module.tx);
+            plans.useReadyCheck(runtime.plans()::generationReady);
+            plans.pageWrites().useHistory(runtime.plans()::replacementProgress);
+            plans.pageWrites().useResumeCheck(runtime.plans()::resumeReplacement);
             var adoption = new CandidateAdoption(session, repository, module.tx, runtime.queries(), runtime.commands(),
                     runtime.resources(), runtime.candidates(), runtime);
             var draw = new Location(View.GENERATE, session, story.shot.asset(), story.shot, null, null,

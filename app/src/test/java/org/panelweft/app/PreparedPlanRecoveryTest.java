@@ -7,7 +7,10 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.panelweft.api.*;
+import org.panelweft.api.Feedback;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.*;
 import org.panelweft.generation.plan.PlanWorkflow;
@@ -62,6 +65,10 @@ class PreparedPlanRecoveryTest {
         final UpdateStory story;
 
         Project(Path root, TaskId task, boolean create) {
+            this(root, task, create, null);
+        }
+
+        Project(Path root, TaskId task, boolean create, AttemptRecord.RemoteOutcome outcome) {
             this.task = task;
             directory = root.resolve("project");
             module.real = REAL;
@@ -71,7 +78,16 @@ class PreparedPlanRecoveryTest {
                 var demo = DemoProject.seedForUpdate(runtime, directory);
                 session = demo.session();
                 story = new UpdateStory(runtime, null, demo);
-                story.create();
+                if (outcome == null) story.create();
+                else {
+                    var role = EvidenceProbe.text(runtime, session, Kind.CHARACTER, null, "船长", "独立角色");
+                    var edit = new StepSpec(randomUUID(), role, Work.MANUAL, List.of(), List.of());
+                    var preview = value(runtime.plans().preview(new Query(session, randomUUID()),
+                            List.of(story.draw, edit, story.replace)));
+                    var created = value(runtime.plans().create(new Write(session, id(), null, null, null), preview));
+                    value(runtime.acknowledge(runtime.session(), created.key(), Status.OK));
+                    story.plan = created.objects().getFirst();
+                }
             } else {
                 session = value(runtime.open(null, null, directory)).session();
                 story = null;
@@ -79,7 +95,7 @@ class PreparedPlanRecoveryTest {
             local = new LocalGeneration(session, directory.resolve(".generation-responses"),
                     module.repository, module.transactions, services.assets(), services.commands(),
                     services.resources(), services.candidates(), module, module, services.retainCheck(),
-                    new BailianImageProvider((url, secret, body) -> {
+                    outcome != null ? terminalProvider(outcome) : new BailianImageProvider((url, secret, body) -> {
                         posts.incrementAndGet();
                         entered.complete(null);
                         return response;
@@ -89,6 +105,19 @@ class PreparedPlanRecoveryTest {
                     runtime, module.repository, module.transactions);
             local.planGuard(plans::beforeSend);
             value(local.connections().probe(REAL));
+        }
+
+        /** Supply a definite provider response in memory, without reading a key or sending a request. */
+        private ImageProviderAdapter terminalProvider(AttemptRecord.RemoteOutcome outcome) {
+            return new ImageProviderAdapter() {
+                public Mode mode() { return Mode.REAL; }
+                public CompletionStage<ProviderResult> submit(ProviderRequest request, CredentialGuard guard) {
+                    posts.incrementAndGet();
+                    return completedFuture(new ProviderResult(SendIntentRecord.SendEvidence.PROVIDER_RESPONSE,
+                            outcome, List.of(), "local-terminal", null, 200, outcome.name(), null,
+                            null, null, null, 0, null, null, "UNKNOWN"));
+                }
+            };
         }
 
         public List<Migration> migrations() { return module.migrations(); }
@@ -356,6 +385,70 @@ class PreparedPlanRecoveryTest {
             assertFalse(b.occupied());
             value(b.independent());
             b.checkCounts(2, 2, 1, 1, 2);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Fact.class, names = {"FAILED", "CANCELLED"})
+    void interruptedTerminalFeedbackRecoversOriginalAttemptAfterIndependentEditStarts(Fact terminal) {
+        var remote = AttemptRecord.RemoteOutcome.valueOf(terminal.name());
+        var state = TaskState.valueOf(terminal.name());
+        OpKey original;
+        long revision;
+        TaskEvidence evidence;
+        try (var b = new Project(root, task, true, remote)) {
+            var interrupted = new CompletableFuture<Write>();
+            var updates = (UpdatePlanService) java.lang.reflect.Proxy.newProxyInstance(
+                    UpdatePlanService.class.getClassLoader(), new Class<?>[] {UpdatePlanService.class},
+                    (proxy, method, args) -> {
+                        if (method.getName().equals("feedback") && ((Feedback) args[1]).fact() == terminal) {
+                            interrupted.complete((Write) args[0]);
+                            return completedFuture(fail(Code.PENDING));
+                        }
+                        return method.invoke(b.runtime.plans(), args);
+                    });
+            var plans = new PlanWorkflow(b.session, updates, b.runtime.queries(), b.runtime.commands(),
+                    b.runtime, b.module.repository, b.module.transactions);
+            plans.useFeedbackCheck(b.runtime.plans()::checkFeedback);
+            b.local.planGuard(plans::beforeSend);
+            var result = await(plans.generate(b.local, b.preview(true), id()));
+            assertEquals(terminal == Fact.CANCELLED ? Code.CANCELLED : Code.PROVIDER_UNAVAILABLE, result.problem().code());
+            assertTrue(interrupted.isDone());
+            original = new OpKey(b.session.project(), Action.FEEDBACK, await(interrupted).id());
+            evidence = b.evidence();
+            assertEquals(state, evidence.task().state());
+            assertEquals(remote, evidence.call().remoteOutcome());
+            assertEquals(1, b.posts.get());
+            assertEquals(StepState.RUNNING, b.step().state());
+            assertEquals(1, b.count("gen_plan_feedback WHERE fact='" + terminal + "'"));
+            b.checkCounts(1, 1, 1, 0, 1);
+            var before = b.story.read();
+            revision = b.story.report(before.ordered().get(1).spec(), Fact.STARTED).revision();
+            assertEquals(before.revision() + 1, revision);
+        }
+
+        try (var reopened = new Project(root, task, false)) {
+            reopened.plans.useFeedbackCheck(reopened.runtime.plans()::checkFeedback);
+            assertEquals(StepState.RUNNING, reopened.step().state());
+            assertEquals(state, value(reopened.local.reconcile(reopened.session, task, 1)).state());
+            reopened.checkCounts(1, 1, 1, 0, 2);
+            var recovered = value(reopened.plans.reconcileFailed(task));
+            assertEquals(revision + 1, recovered.plan().revision());
+            assertEquals(List.of(StepState.BLOCKED, StepState.RUNNING, StepState.BLOCKED),
+                    recovered.plan().ordered().stream().map(Step::state).toList());
+            assertEquals(recovered, value(reopened.plans.reconcileFailed(task)));
+            assertEquals(Status.FAILED, value(reopened.runtime.commands().receipt(
+                    new Query(reopened.session, randomUUID()), original)).outcome().status());
+            assertEquals(2, reopened.count("gen_plan_feedback WHERE fact='" + terminal + "'"));
+            assertEquals(1, reopened.count("step_record WHERE fact='" + terminal + "'"));
+            assertEquals(4, reopened.count("operation WHERE action='FEEDBACK'"));
+            assertEquals(3, reopened.count("operation WHERE action='FEEDBACK' AND status='OK'"));
+            assertEquals(0, reopened.count("operation WHERE action='FEEDBACK' AND delivered=0"));
+            assertEquals(0, reopened.posts.get());
+            assertEquals(evidence, reopened.evidence());
+            assertEquals(1, reopened.count("gen_call"));
+            assertEquals(1, reopened.count("gen_attempt"));
+            assertEquals(1, reopened.count("gen_task"));
         }
     }
 }

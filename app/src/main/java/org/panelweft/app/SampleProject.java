@@ -43,11 +43,20 @@ record SampleProject(Session session, Ref role, Ref frame, Ref page, UUID issue)
 
     /** Only invoked once for a newly created, exclusively opened project. */
     static SampleProject populate(ProjectRuntime runtime, Session session, boolean forUpdate) throws IOException {
+        return populate(runtime, session, forUpdate, false);
+    }
+
+    static void beforeChange(ProjectRuntime runtime, Session session) throws IOException {
+        populate(runtime, session, false, true);
+    }
+
+    private static SampleProject populate(ProjectRuntime runtime, Session session, boolean forUpdate,
+                                          boolean beforeChange) throws IOException {
         var story = new Story(runtime, session);
         if (!value(runtime.overview().load(story.query())).counts().isEmpty()) {
             throw new IllegalStateException("项目已有内容，已保留原文件");
         }
-        return story.create(forUpdate);
+        return story.create(forUpdate, beforeChange);
     }
 
     private static <T> T value(CompletionStage<Result<T>> call) {
@@ -136,7 +145,7 @@ record SampleProject(Session session, Ref role, Ref frame, Ref page, UUID issue)
                     .findFirst().orElseThrow();
         }
 
-        SampleProject create(boolean forUpdate) throws IOException {
+        SampleProject create(boolean forUpdate, boolean beforeChange) throws IOException {
             var book = novel().versions();
             var source = new Link(book.get(2).saved(), Use.SOURCE, "第二章", null, book.getFirst().saved(), 1);
             var chart = illustration("退潮色稿", Kind.IMAGE, 0);
@@ -155,8 +164,13 @@ record SampleProject(Session session, Ref role, Ref frame, Ref page, UUID issue)
             long revision = value(runtime.structures().order(query(), OrderKind.SHOTS)).revision();
             var ordered = commit(runtime.structures().saveShots(edit(),
                     new ShotOrder(revision, shots, List.of(), null))).versions();
-            var badge = link(yao, Use.CHARACTER, forUpdate ? "左臂袖章" : "左臂圆形袖章");
-            var a = illustration("甲 · 远眺", Kind.FRAME, 1, link(ordered.get(0).saved(), Use.SOURCE, "远景"), badge);
+            var badge = link(yao, Use.CHARACTER, forUpdate || beforeChange ? "左臂袖章" : "左臂圆形袖章");
+            var distance = link(ordered.get(0).saved(), Use.SOURCE, "远景");
+            // The exercise has no outstanding impacts. The user edits the common character
+            // while keeping the scene and the other panel at their original versions.
+            var a = beforeChange
+                    ? illustration("甲 · 远眺", Kind.FRAME, 1, distance, badge, link(tower, Use.SCENE, "海湾"))
+                    : illustration("甲 · 远眺", Kind.FRAME, 1, distance, badge);
             var d = illustration("丁 · 投递", Kind.FRAME, 2, link(ordered.get(1).saved(), Use.SOURCE, "近景"), badge);
             var c = illustration("丙 · 回声", Kind.FRAME, 3, link(ordered.get(2).saved(), Use.SOURCE, "全景"),
                     link(letter, Use.PROP, "信封"));
@@ -164,6 +178,7 @@ record SampleProject(Session session, Ref role, Ref frame, Ref page, UUID issue)
                     List.of(new Slot(Position.TOP, a), new Slot(Position.BOTTOM, d))));
             page("尾声 · 暮色", new PageLayout(Layout.SINGLE, List.of(new Slot(Position.FULL, c))));
 
+            if (beforeChange) return new SampleProject(session, yao, a, b, null);
             text(Kind.CHARACTER, yao, "林遥", "海岛邮差，左臂换成菱形袖章。");
             var usage = value(runtime.dependencies().usage(query(), letter.asset()));
             commit(runtime.versions().setActive(plain(), letter, true, false, usage.revision()));

@@ -22,6 +22,7 @@ import org.panelweft.core.PlanOperations;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.spi.CandidateParticipant;
+import org.panelweft.generation.store.PlanAttempts;
 import org.panelweft.generation.workspace.GenerationWorkspace;
 import org.panelweft.core.ResourceOperations;
 import org.panelweft.core.StructureOperations;
@@ -106,7 +107,8 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         resources = new ResourceOperations(storage, () -> Optional.ofNullable(active), events, OutputFiles::identity);
         writes = new WriteCoordinator(storage, this::session, events, resources);
         candidates = new CandidateCoordinator(writes, participant);
-        plans = new PlanOperations(writes);
+        plans = module == null ? new PlanOperations(writes)
+                : new PlanOperations(writes, (write, start) -> false, PlanAttempts::confirmReady);
         assets = new AssetOperations(writes, resources);
         drafts = new DraftOperations(writes);
         structures = new StructureOperations(writes);
@@ -164,6 +166,7 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     DependencyService dependencies() { return assets; }
     PlanOperations plans() { return plans; }
     CandidateService candidates() { return candidates; }
+    boolean hasGenerationPort() { return generationPort != null; }
     Optional<GenerationPort> generation() { return generationReady ? Optional.ofNullable(generationPort) : Optional.empty(); }
     Optional<ProjectGeneration> localGeneration() {
         return generation().filter(ProjectGeneration.class::isInstance).map(ProjectGeneration.class::cast);

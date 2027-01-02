@@ -21,6 +21,8 @@ java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar a
 
 **创作和导入**　在「资产库」双击林遥进入设定编辑，或从「新建」选择角色、场景、道具。「导入」可预览 UTF-8 原文或逐项导入多张图片。「资产管理」提供完整列表、版本、受控预览和当前画格手修稿追加。关闭时选择「暂存草稿」，重开后从项目概览恢复。项目有未交付的候选登记时，在「待核对操作」核实候选号后点「我已核对」。
 
+**增量更新**　在「体验示例项目」勾选「从林遥换装前开始，练习增量更新」。修改林遥的袖章，从影响清单创建重绘甲、仅替换乙上格的联合计划。核对保留的下格后，可将两页重新导出。参见[五段连续操作](./docs/development/integration-02-manual.md)与[联合验收和截图](./docs/development/integration-02-incremental-update.md)。
+
 **离线生成与排版**　在示例项目的资产库双击分镜「回声」，点「生成画格」，选择场景、补充提示词并预览。确认后从「核对并采用」进入审核，采用后才能打开正式画格。左侧「排版」可新建漫画页面，选用画格、保存页稿、调整页序并导出 PNG。示例前两页有待处理影响，初次体验成品导出可只选自己新增且预检通过的页面。当前使用本地模拟，无需密钥。详情见[五条人工验收路径](./docs/development/integration-01-manual.md)和[正式装配与实窗记录](./docs/development/integration-01-workbench-generation.md)。
 
 - [UI-01 正式工作台与模块 A 联合验收](./docs/development/ui-01-integration.md) · [本轮双主题截图包](./docs/development/ui-01-integration/PanelWeft-UI01-A-screenshots.zip)

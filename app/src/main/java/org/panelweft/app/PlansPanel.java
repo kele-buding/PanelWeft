@@ -20,13 +20,14 @@ final class PlansPanel extends RecordPanel {
     private final Button more = Ui.button("加载更多计划", Icon.DOWN, () -> load(false));
     private final VBox current = new VBox();
     private final VBox finished = new VBox();
-    private final EvidencePages<Plan> pages;
+    private final EvidencePages<PlanReview> pages;
     private final ListChangeListener<Tab> tabs = change -> observeDraft();
     private final ChangeListener<PlanEditor> draft = (p, before, after) -> showDraft(after != null);
     private PlanTab owner;
 
     PlansPanel(ProjectRuntime runtime, FxWorkbench host, Session session) {
-        super(runtime, host, session, "计划", Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED, Topic.ISSUES_CHANGED,
+        super(runtime, host, session, "计划", Set.of(Topic.STEP_CHANGED, Topic.TASK_CHANGED,
+                Topic.CANDIDATE_CHANGED, Topic.ORDER_CHANGED, Topic.ISSUES_CHANGED,
                 Topic.VERSION_CREATED, Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED, Topic.LINKS_CHANGED));
         pages = new EvidencePages<>(session, runtime::session, Platform::runLater, runtime.display()::captions,
                 more::setDisable);
@@ -70,14 +71,14 @@ final class PlansPanel extends RecordPanel {
     @Override void read() { load(true); }
 
     private void load(boolean reset) {
-        pages.read(reset, runtime.plans()::list, plans -> plans.stream().flatMap(plan -> plan.ordered().stream())
+        pages.read(reset, host.planReviews()::list, plans -> plans.stream().flatMap(row -> row.plan().ordered().stream())
                 .map(step -> step.spec().base()).collect(Collectors.toSet()), (batch, names) -> {
             if (reset) {
                 current.getChildren().clear();
                 finished.getChildren().clear();
             }
             for (var plan : batch.items()) {
-                var rows = completed(plan) ? finished : current;
+                var rows = completed(plan.plan()) ? finished : current;
                 rows.getChildren().add(link(plan, names));
             }
             more.setVisible(pages.more());
@@ -96,13 +97,14 @@ final class PlansPanel extends RecordPanel {
         return EvidenceViews.plan(session, plan.id(), null);
     }
 
-    private Button link(Plan plan, Map<Ref, Caption> names) {
+    private Button link(PlanReview review, Map<Ref, Caption> names) {
+        var plan = review.plan();
         var targets = plan.ordered().stream().map(step -> names.get(step.spec().base()))
                 .map(c -> c == null ? "版本缺失" : c.name() + " V" + c.number()).toList();
-        String title = targets.getFirst() + "   " + PlanTab.progress(plan);
+        String title = targets.getFirst() + "   " + PlanTab.progress(plan) + "\n" + review.badge();
         var button = row("plans-" + plan.id(), title, completed(plan) ? Icon.CHECK : Icon.PLAN,
                 () -> route(destination(session, plan), tab -> {}));
-        return Ui.describe(button, String.join("、", targets) + "\n" + PlanTab.summary(plan) + "\n" + plan.id());
+        return Ui.describe(button, String.join("、", targets) + "\n" + review.summary() + "\n" + plan.id());
     }
 
     @Override public void close() {

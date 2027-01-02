@@ -39,6 +39,24 @@ public final class PlanAttempts {
                 attempt.startFeedbackOperationId().value().toString(), session.project().value().toString()) == 1;
     }
 
+    /** Called from Core's writer through the host. A retained image can outlive rejection,
+     * so its hold alone is not evidence that this exact attempt still has a usable candidate. */
+    public static boolean confirmReady(Write write, Feedback feedback) {
+        return !sql().query("""
+                SELECT 1 FROM gen_task t
+                  JOIN gen_attempt a ON a.task_id=t.task_id AND a.attempt_no=t.current_attempt_no
+                  JOIN gen_candidate c ON c.task_id=a.task_id AND c.attempt_no=a.attempt_no
+                 WHERE t.project_id=? AND t.task_id=? AND t.current_attempt_no=?
+                   AND t.plan_id=? AND t.plan_step_id=? AND t.state='SUCCEEDED'
+                   AND a.plan_id=t.plan_id AND a.plan_step_id=t.plan_step_id AND a.phase='CLOSED'
+                   AND a.remote_outcome='SUCCEEDED' AND a.delivery_state='READY'
+                   AND a.ready_feedback_operation_id=?
+                   AND c.ordinal=1 AND c.state='AVAILABLE' AND c.access='AVAILABLE'
+                """, row -> true, write.session().project().value().toString(), feedback.task().value().toString(),
+                feedback.attempt(), feedback.plan().toString(), feedback.step().toString(),
+                write.id().value().toString()).isEmpty();
+    }
+
     public static boolean recordReady(Session session, AttemptRecord attempt, OperationId op) {
         return sql().update("""
                 UPDATE gen_attempt SET ready_feedback_operation_id=?, feedback_state='READY_REQUESTED'

@@ -39,6 +39,7 @@ import org.panelweft.editor.runtime.PreviewLoader;
 import org.panelweft.editor.runtime.RequestToken;
 import org.panelweft.editor.runtime.UiScheduler;
 import org.panelweft.editor.service.EditorResults;
+import org.panelweft.editor.service.HandEditController;
 import org.panelweft.editor.service.LeaveCoordinator;
 import org.panelweft.editor.service.NovelEditorController;
 import org.panelweft.editor.service.PendingRecoveryCoordinator;
@@ -57,7 +58,7 @@ import org.panelweft.ui.WorkspaceTab;
 
 /**
  * EDIT tab container. Settings (CHARACTER/SCENE/PROP), novel (NOVEL), script (SCRIPT) and
- * shot (SHOT) editors share the tab; plan/step locations go through PlanStepHandoff so
+ * shot (SHOT) editors and manual frame edits share the tab. Plan routes go through PlanStepHandoff so
  * opening only locates and an explicit start is required before a stepped save. Draft
  * restoration scans pending operations before the tab becomes ready, and leave protection
  * keeps the workbench's save/keep/discard/cancel choices plus the editor LeaveCoordinator.
@@ -79,6 +80,9 @@ public final class EditTab implements WorkspaceTab {
     private final LeaveCoordinator leave = new LeaveCoordinator();
     private PlanStepHandoff handoff;
     private PlanContextBar planBar;
+    private HandEditController frame;
+    private HandEditPane framePane;
+    private String frameError;
 
     private SettingsEditorController controller;
     private NovelEditorController novel;
@@ -92,6 +96,7 @@ public final class EditTab implements WorkspaceTab {
     private ShotEditorPane shotPane;
     private boolean loaded;
     private boolean restoring;
+    private boolean independentDraft;
     private boolean scanFailed;
     private boolean closed;
     private Runnable changed = () -> { };
@@ -139,6 +144,7 @@ public final class EditTab implements WorkspaceTab {
                 awaitShot();
             } else {
                 restoring = true;
+                independentDraft = handoff == null;
                 dispatchDraft(target.draft());
             }
         } else {
@@ -183,6 +189,7 @@ public final class EditTab implements WorkspaceTab {
     public boolean ready() { return loaded; }
 
     public String displayTitle() {
+        if (frame != null) return frame.base() == null ? "手修画格" : "手修 · " + frame.state().name();
         if (!loaded || controller == null && novel == null && script == null && shot == null) return "编辑";
         String name;
         long version;
@@ -211,6 +218,7 @@ public final class EditTab implements WorkspaceTab {
     }
 
     public Ref baseRef() {
+        if (frame != null) return frame.base();
         if (shot != null) {
             ShotRow selected = shot.state().selectedRow();
             if (selected != null && selected.base() != null) return selected.base();
@@ -222,6 +230,7 @@ public final class EditTab implements WorkspaceTab {
     }
 
     public DraftId draftId() {
+        if (frame != null) return frame.draftId();
         if (shot != null) return shot.draftAddress() != null ? shot.draftAddress() : shot.orderDraftId();
         if (script != null) return script.draftId();
         if (novel != null) return novel.draftId();
@@ -230,6 +239,7 @@ public final class EditTab implements WorkspaceTab {
     }
 
     public long sequence() {
+        if (frame != null) return frame.sequence();
         if (script != null) return script.sequence();
         if (shot != null) return shot.leaveVersion();
         if (novel != null) return novel.sequence();
@@ -240,6 +250,8 @@ public final class EditTab implements WorkspaceTab {
     public boolean leaveBlocked() {
         if (restoring) return true;
         if (handoff != null && handoff.busy()) return true;
+        if (frame != null) return frame.saving() || frame.preparing() || frame.cleaning() || frame.releasePending()
+                || frame.hasPendingUnknown() || frame.saves().acknowledging() || frame.saves().hasPendingAck();
         if (script != null) return script.leaveBlocked();
         if (shot != null) return shot.leaveBlocked();
         if (novel != null) return novel.leaveBlocked();
@@ -266,6 +278,7 @@ public final class EditTab implements WorkspaceTab {
         if (restoring && operation.submitted() != null) {
             return initial.draft().equals(operation.submitted().draft());
         }
+        if (frame != null) return frame.saves().ownsPending(operation);
         if (script != null) return script.saves().ownsPending(operation);
         if (shot != null) return shot.saves().ownsPending(operation);
         if (novel != null) return novel.saves().ownsPending(operation);
@@ -279,7 +292,9 @@ public final class EditTab implements WorkspaceTab {
         }
         long approved = sequence();
         CompletionStage<Result<Unit>> stage;
-        if (script != null) stage = script.drafts().keepCurrent();
+        if (frame != null) stage = frame.state().prepared() != null && !frame.state().preparationReleased()
+                ? frame.cancelAndRelease() : frame.drafts().keepCurrent();
+        else if (script != null) stage = script.drafts().keepCurrent();
         else if (shot != null) stage = shot.keepCurrent();
         else if (novel != null) stage = novel.drafts().keepCurrent();
         else if (controller != null) stage = controller.drafts().keepCurrent();
@@ -345,6 +360,23 @@ public final class EditTab implements WorkspaceTab {
                         return;
                     }
                     if (edit instanceof AssetEdit assetEdit) {
+                        if (assetEdit.kind() == Kind.FRAME) {
+                            // DraftHead carries no plan/step provenance. Never infer it from a shared frame base.
+                            if (handoff != null || assetEdit.base() == null || initial.asset() != null
+                                    && !initial.asset().equals(assetEdit.base().asset()) || initial.exact() != null
+                                    && !initial.exact().equals(assetEdit.base())) {
+                                frameError = "不能将手修草稿绑定到此计划或其他画格，请从原计划重新进入";
+                                finishLoading();
+                                return;
+                            }
+                            frame = HandEditController.openDraft(session, draftId, services.resources(),
+                                    services.commands(), services.queries(), services.drafts(), services.projects(),
+                                    ui, () -> !closed, this::onControllerChanged);
+                            frame.loading().whenComplete((ignored, failure) -> ui.run(() -> {
+                                if (!closed) scanPending();
+                            }));
+                            return;
+                        }
                         if (NewDraftIntentCache.isSettings(assetEdit.kind())) {
                             controller = SettingsEditorController.openDraft(session, draftId,
                                     services.queries(), services.drafts(), services.commands(),
@@ -388,6 +420,21 @@ public final class EditTab implements WorkspaceTab {
                 Ref ref = controller.base();
                 boolean pinned = controller.readOnly();
                 Kind kind = controller.kind();
+                if (kind == Kind.FRAME && handoff != null) {
+                    controller.close();
+                    controller = null;
+                    frame = new HandEditController(session, services.resources(), services.commands(),
+                            services.queries(), services.drafts(), services.projects(), ui,
+                            () -> !closed, this::onControllerChanged);
+                    frame.openPlan(ref, handoff).whenComplete((result, failure) -> ui.run(() -> {
+                        if (closed) return;
+                        if (failure != null || result == null || result.status() != Status.OK) {
+                            frameError = result == null ? "计划画格读取失败，请返回计划核对" : result.problem().message();
+                        }
+                        finishLoading();
+                    }));
+                    return;
+                }
                 if (kind == Kind.NOVEL) {
                     controller.close();
                     controller = null;
@@ -466,7 +513,8 @@ public final class EditTab implements WorkspaceTab {
     private void onControllerChanged() {
         if (closed) return;
         if (planBar != null) planBar.refresh();
-        if (novelPane != null && novel != null) novelPane.refresh();
+        if (framePane != null) framePane.refresh();
+        else if (novelPane != null && novel != null) novelPane.refresh();
         else if (scriptPane != null && script != null) scriptPane.refresh();
         else if (shotPane != null && shot != null) shotPane.refresh();
         else if (pane != null && controller != null) pane.refresh();
@@ -483,7 +531,7 @@ public final class EditTab implements WorkspaceTab {
         }
         if (shot != null) {
             boolean relevant = shot.onExternalEvent(event.topic(), event.version());
-            if (relevant && !shot.dirty() && !shot.leaveBlocked() && !shot.state().filterActive()) {
+            if (relevant && !planBlocked() && !shot.dirty() && !shot.leaveBlocked() && !shot.state().filterActive()) {
                 shot.refreshOrder();
             }
             return;
@@ -495,7 +543,7 @@ public final class EditTab implements WorkspaceTab {
                 script.refreshPinned();
                 return;
             }
-            if (script.dirty() || leaveBlocked()) return;
+            if (planBlocked() || script.dirty() || leaveBlocked()) return;
             script.refreshFromCurrent(ownedElsewhere);
             return;
         }
@@ -516,7 +564,7 @@ public final class EditTab implements WorkspaceTab {
             controller.refreshPinned();
             return;
         }
-        if (controller.dirty() || leaveBlocked()) return;
+        if (planBlocked() || controller.dirty() || leaveBlocked()) return;
         controller.refreshFromCurrent(ownedElsewhere);
     }
 
@@ -544,6 +592,10 @@ public final class EditTab implements WorkspaceTab {
             // From then on the editor itself protects the pending operation and offers verification.
             for (var operation : result.value()) {
                 if (operation.key().action() == Action.SAVE_ASSET) {
+                    if (frame != null && frame.ownsPending(operation)) {
+                        if (!frame.hasPendingUnknown()) frame.recover(operation);
+                        break;
+                    }
                     if (controller != null && controller.ownsPending(operation)) {
                         if (!controller.hasPendingUnknown()) controller.recover(operation);
                         break;
@@ -598,6 +650,20 @@ public final class EditTab implements WorkspaceTab {
                 placeholder.getStyleClass().setAll("muted");
                 root.getChildren().setAll(placeholder);
             }
+            return;
+        }
+        if (frameError != null) {
+            placeholder.setText(frameError);
+            placeholder.getStyleClass().setAll("error");
+            root.getChildren().setAll(placeholder);
+            return;
+        }
+        if (frame != null) {
+            if (framePane == null) {
+                framePane = new HandEditPane(frame, workbench, null, saved -> changed.run());
+                show(EditorLayout.scroll(framePane));
+            }
+            framePane.refresh();
             return;
         }
         if (novel != null) {
@@ -676,6 +742,10 @@ public final class EditTab implements WorkspaceTab {
         if (planBar != null) {
             planBar.refresh();
             root.getChildren().setAll(planBar, page);
+        } else if (independentDraft) {
+            var note = EditorLayout.wrap(Ui.label("已独立恢复草稿，保存不会推进计划。需要完成计划时，请从原步骤重新进入。", "warning"));
+            note.setId("independent-draft-note");
+            root.getChildren().setAll(note, page);
         } else {
             root.getChildren().setAll(page);
         }
@@ -696,6 +766,11 @@ public final class EditTab implements WorkspaceTab {
 
     @Override
     public Location location() {
+        if (frame != null) {
+            if (initial.draft() != null && frame.savedRef() == null) return initial;
+            if (frame.base() == null) return initial;
+            return at(frame.base().asset(), frame.base(), null, null, null);
+        }
         if (script != null) {
             if (script.draftIdentity()) return at(null, null, script.draftId(), null, null);
             if (!script.loaded()) return initial;
@@ -816,6 +891,7 @@ public final class EditTab implements WorkspaceTab {
             }
         }
         if (scanFailed) retryScan();
+        else if (framePane != null) framePane.refresh();
         else if (novelPane != null) novelPane.refresh();
         else if (scriptPane != null) scriptPane.refresh();
         else if (shotPane != null) shotPane.refresh();
@@ -831,6 +907,7 @@ public final class EditTab implements WorkspaceTab {
     @Override
     public boolean dirty() {
         if (leaveBlocked()) return true;
+        if (frame != null) return frame.dirty();
         if (script != null) return script.dirty();
         if (shot != null) return shot.dirty();
         if (novel != null) return novel.dirty();
@@ -842,6 +919,7 @@ public final class EditTab implements WorkspaceTab {
     }
 
     private boolean canSaveActive() {
+        if (frame != null) return frameError == null && frame.canSave();
         if (script != null) return script.canSave();
         if (shot != null) return shot.canSave();
         if (novel != null) return novel.canSave();
@@ -864,7 +942,10 @@ public final class EditTab implements WorkspaceTab {
         }
         CompletionStage<Result<Receipt>> stage;
         org.panelweft.editor.service.SaveCoordinator saves;
-        if (script != null) {
+        if (frame != null) {
+            stage = frame.save();
+            saves = frame.saves();
+        } else if (script != null) {
             stage = script.save();
             saves = script.saves();
         } else if (shot != null) {
@@ -900,6 +981,7 @@ public final class EditTab implements WorkspaceTab {
     }
 
     private DraftId activeDraftId() {
+        if (frame != null) return frame.draftId();
         if (script != null) return script.draftId();
         if (shot != null) return shot.orderDraftId();
         if (novel != null) return novel.draftId();
@@ -935,6 +1017,7 @@ public final class EditTab implements WorkspaceTab {
         }
         Result<Unit> consent = leave.confirmDiscard(activeDraftId(), sequence());
         if (consent.status() != Status.OK) return EditorResults.completed(consent);
+        if (frame != null) return frame.discardConfirmed(frame.sequence());
         if (script != null) return script.discardConfirmed();
         if (shot != null) return shot.discardConfirmed();
         if (novel != null) return novel.discardConfirmed();
@@ -953,6 +1036,7 @@ public final class EditTab implements WorkspaceTab {
         dispatchToken.invalidate();
         router.close();
         if (planBar != null) planBar.close();
+        if (frame != null) frame.close();
         if (pane != null) pane.dispose();
         if (previews != null) previews.close();
         if (controller != null) controller.close();

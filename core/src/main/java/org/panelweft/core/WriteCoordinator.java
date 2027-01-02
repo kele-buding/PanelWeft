@@ -139,8 +139,7 @@ public final class WriteCoordinator {
         // Hash the frozen request off the FX and writer threads. Confirmation changes the full
         // digest, while the separate basis must still match the original CHECK exactly.
         return CompletableFuture.supplyAsync(() -> joint != null ? joint.prepareBasis()
-                        : "text-v1:" + OperationRepository.digest(action, asset, canonical(intent),
-                                write.submitted(), write.step()))
+                        : textBasis(action, asset, intent, write.submitted(), write.step()))
                 .thenCompose(basis -> transactions.write(session.project().value(), session.id().value(),
                         () -> joint != null ? joint.accept(basis) : accept(write, key, asset, basis, intent),
                         Acceptance::inserted))
@@ -151,6 +150,10 @@ public final class WriteCoordinator {
                                 .exceptionally(error -> fail(Code.PENDING)))
                 .exceptionally(Results::storageFailure)
                 .whenComplete((ignored, error) -> completed());
+    }
+
+    static String textBasis(Action action, AssetId asset, Object intent, DraftMark submitted, UUID step) {
+        return "text-v1:" + OperationRepository.digest(action, asset, canonical(intent), submitted, step);
     }
 
     private static Object canonical(Object intent) {

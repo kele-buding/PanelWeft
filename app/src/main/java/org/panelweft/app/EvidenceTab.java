@@ -172,6 +172,40 @@ abstract class EvidenceTab implements WorkspaceTab {
         return link;
     }
 
+    /** Page references carry the exact output version as well as the panel position. */
+    final Location pageSlot(Edge edge) {
+        return edge.link().use() == Use.PANEL ? pageSlot(edge.output(), edge.link().position()) : null;
+    }
+
+    final Location pageSlot(Ref page, String reference) {
+        if (!host.registered(View.PAGE)) return null;
+        Position position = switch (reference) {
+            case "TOP" -> Position.TOP;
+            case "BOTTOM" -> Position.BOTTOM;
+            case "FULL" -> Position.FULL;
+            default -> null;
+        };
+        return position == null ? null : new Location(View.PAGE, session, page.asset(), page,
+                null, null, position, null, null, null, null, null);
+    }
+
+    final Button slotLink(Location target) {
+        String label = EvidenceViews.position(target.position().name());
+        var link = button(label, () -> openSlot(target));
+        link.getStyleClass().addAll("flat", "asset-link");
+        link.setMinWidth(Region.USE_PREF_SIZE);
+        link.setId("locate-slot-" + target.position().name().toLowerCase(Locale.ROOT));
+        return Ui.describe(link, "打开" + name(target.exact()) + "，定位到" + label);
+    }
+
+    final void openSlot(Location target) {
+        host.open(target).thenAccept(result -> {
+            if (alive() && result.status() != Status.OK && result.problem().code() != Code.STALE_QUERY) {
+                host.notifyUser(result.problem().message(), Optional.empty());
+            }
+        });
+    }
+
     static <T> TableColumn<T, T> column(String title, double pref, double min,
                                         Function<T, Node> render, Function<T, String> description) {
         var col = new TableColumn<T, T>(title);

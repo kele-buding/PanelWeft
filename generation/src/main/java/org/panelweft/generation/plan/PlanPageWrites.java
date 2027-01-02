@@ -24,6 +24,31 @@ public final class PlanPageWrites {
     private final AssetCommandService commands;
     private final PlanSteps steps;
 
+    /** Optional host bridge to Core's step journal. No table or command access from B. */
+    @FunctionalInterface
+    public interface StepHistory {
+        CompletionStage<Result<Long>> latest(Query query, UUID plan, UUID step, long observed,
+                                             Ref page, DraftMark submitted, OpKey key, long origin);
+    }
+
+    @FunctionalInterface
+    public interface ResumeCheck {
+        CompletionStage<Result<Fact>> verify(Query query, UUID plan, UUID step, long revision);
+    }
+
+    private StepHistory history;
+    private ResumeCheck resume;
+
+    public void useHistory(StepHistory history) {
+        if (this.history != null) throw new IllegalStateException("Step history already bound");
+        this.history = Objects.requireNonNull(history);
+    }
+
+    public void useResumeCheck(ResumeCheck check) {
+        if (resume != null) throw new IllegalStateException("Resume check already bound");
+        resume = Objects.requireNonNull(check);
+    }
+
     PlanPageWrites(Session session, ProjectTxSupport tx, ProjectService projects,
                    AssetCommandService commands, PlanSteps steps) {
         this.session = session;
@@ -88,7 +113,15 @@ public final class PlanPageWrites {
                 || !current.changes().equals(swap.selected())) return reject("换图原稿、计划或格位已变化，请重新核对");
         var key = new OpKey(session.project(), Action.REPLACE_SLOTS, write.id());
         var origin = new Origin(key, write.submitted(), swap.page(), entry.plan(), entry.step(), current.plan().revision());
-        return steps.verifyPage(current).thenCompose(verified -> verified.status() == Status.OK
+        // The user may have left the confirmation dialog open while a predecessor or the
+        // target changed. Never bind a fresh operation to that stale preview.
+        return steps.read(entry).thenCompose(latest -> {
+            if (latest.status() != Status.OK) return PlanSteps.<PlanContext>failure(latest);
+            if (!current.equals(latest.value())) {
+                return PlanSteps.<PlanContext>reject("确认期间计划、原页或前置画格已变化，请返回计划核对");
+            }
+            return steps.verifyPage(latest.value());
+        }).thenCompose(verified -> verified.status() == Status.OK
                 ? clearToStart(entry) : PlanSteps.<Unit>failure(verified))
                 .thenCompose(clear -> clear.status() != Status.OK ? completedFuture(clear)
                 : tx.write(session, () -> PlanReplacements.insert(origin), inserted -> inserted)
@@ -102,6 +135,18 @@ public final class PlanPageWrites {
         return pending(entry, entry.exact().asset()).thenCompose(reply -> {
             if (reply.status() != Status.OK) return failure(reply);
             return reply.value().isEmpty() ? completedFuture(ok(Unit.DONE)) : reject("原换图提交尚未交付，请先核对");
+        });
+    }
+
+    /** A read-time invalidation can project BLOCKED without there ever having been an interrupted save. */
+    CompletionStage<Result<PlanContext>> resume(PlanContext context) {
+        if (resume == null) return steps.report(context, Fact.READY_TO_ACCEPT, null);
+        return resume.verify(new Query(session, UUID.randomUUID()), context.plan().id(), context.step().spec().id(),
+                context.plan().revision()).thenCompose(check -> {
+            if (check.status() != Status.OK || check.value() != Fact.STARTED && check.value() != Fact.READY_TO_ACCEPT) {
+                return reject("无法核实续存依据，请返回计划核对原操作及前置画格");
+            }
+            return steps.report(context, check.value(), null);
         });
     }
 
@@ -252,26 +297,38 @@ public final class PlanPageWrites {
     private CompletionStage<Result<FailureReview>> resolve(FailureEvidence evidence, PlanContext current,
                                                             Result<Receipt> terminal, boolean mayReport) {
         var origin = evidence.origin();
-        var bindings = evidence.bindings();
         long revision = current.plan().revision();
         long delta = revision - origin.revision();
         if (delta < 0) return reject("当前计划早于原换图，请重新读取");
-        var state = current.step().state();
-        // At admission the page was AWAITING_ACCEPTANCE. Leaving and returning takes at least
-        // two persisted changes. One unrelated revision can safely use a fresh conditional fact.
-        boolean eligible = state == AWAITING_ACCEPTANCE && delta <= 1;
+        if (history == null) {
+            // Standalone integrations only have the public snapshot. Leaving and returning
+            // to AWAITING takes two transitions, so retain the conservative B37 rules.
+            return resolve(evidence, current, terminal, mayReport,
+                    current.step().state() == AWAITING_ACCEPTANCE && delta <= 1, superseded(current, delta));
+        }
+        return history.latest(new Query(session, UUID.randomUUID()), origin.plan(), origin.step(), revision,
+                origin.page(), origin.mark(), origin.key(), origin.revision()).thenCompose(progress -> {
+            if (progress.status() != Status.OK || progress.value() < 0 || progress.value() > revision) {
+                return reject("原换图和步骤变更记录无法核实，请重新核对，保留原提交");
+            }
+            boolean advanced = progress.value() > origin.revision();
+            return resolve(evidence, current, terminal, mayReport,
+                    !advanced && current.step().state() == AWAITING_ACCEPTANCE, advanced);
+        });
+    }
+
+    private CompletionStage<Result<FailureReview>> resolve(FailureEvidence evidence, PlanContext current,
+            Result<Receipt> terminal, boolean mayReport, boolean eligible, boolean advanced) {
+        var origin = evidence.origin();
+        var bindings = evidence.bindings();
+        long revision = current.plan().revision();
         return feedback(evidence, current, mayReport, eligible).thenCompose(found -> {
             if (found.status() != Status.OK) return failure(found);
             if (found.value()) {
                 long expected = bindings.getLast().body().expectedRevision();
-                return steps.read(current.entry()).thenCompose(latest -> {
-                    if (latest.status() != Status.OK) return failure(latest);
-                    if (latest.value().plan().revision() <= expected) return unresolved();
-                    return completedFuture(ok(new FailureReview(latest.value(), origin.key(), origin.mark(), terminal,
-                            latest.value().step().state() != BLOCKED)));
-                });
+                return afterReport(origin, current.entry(), terminal, expected);
             }
-            if (superseded(current, delta)) {
+            if (advanced) {
                 return completedFuture(ok(new FailureReview(current, origin.key(), origin.mark(), terminal, true)));
             }
             if (!eligible || !mayReport) {
@@ -281,12 +338,29 @@ public final class PlanPageWrites {
             var previous = bindings.isEmpty() ? null : bindings.getLast();
             if (desired.equals(previous)) return reject("原失败反馈未获接受，请返回计划核对该步骤");
             return steps.bindAndSend(desired, previous, null).thenCompose(sent -> sent.status() == Status.OK
-                    ? steps.read(current.entry()) : PlanSteps.<PlanContext>failure(sent)).thenCompose(latest -> {
-                if (latest.status() != Status.OK) return failure(latest);
-                if (latest.value().step().state() != BLOCKED || latest.value().plan().revision() <= revision) {
-                    return reject("步骤已变化，请重新核对原换图和计划");
+                    ? afterReport(origin, current.entry(), terminal, revision) : failure(sent));
+        });
+    }
+
+    /** A second failure after a resume can look identical to the original BLOCKED state. */
+    private CompletionStage<Result<FailureReview>> afterReport(Origin origin, Location entry,
+                                                                Result<Receipt> terminal, long expected) {
+        return steps.read(entry).thenCompose(latest -> {
+            if (latest.status() != Status.OK) return failure(latest);
+            var current = latest.value();
+            long revision = current.plan().revision();
+            if (revision <= expected) return unresolved();
+            if (history == null || current.step().state() != BLOCKED) {
+                return completedFuture(ok(new FailureReview(current, origin.key(), origin.mark(), terminal,
+                        current.step().state() != BLOCKED)));
+            }
+            return history.latest(new Query(session, UUID.randomUUID()), origin.plan(), origin.step(), revision,
+                    origin.page(), origin.mark(), origin.key(), origin.revision()).thenCompose(progress -> {
+                if (progress.status() != Status.OK || progress.value() <= expected || progress.value() > revision) {
+                    return unresolved();
                 }
-                return completedFuture(ok(new FailureReview(latest.value(), origin.key(), origin.mark(), terminal, false)));
+                return completedFuture(ok(new FailureReview(current, origin.key(), origin.mark(), terminal,
+                        progress.value() > expected + 1)));
             });
         });
     }

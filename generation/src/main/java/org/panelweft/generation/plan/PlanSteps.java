@@ -4,7 +4,9 @@ import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Supplier;
 import org.panelweft.api.*;
+import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.store.*;
+import org.panelweft.generation.task.TaskEvidence;
 import org.panelweft.generation.task.TaskResults;
 import org.panelweft.ui.Location;
 import org.panelweft.ui.View;
@@ -21,6 +23,12 @@ final class PlanSteps {
     private final ProjectService projects;
     private final GenerationRepository repository;
     private final ProjectTxSupport tx;
+    private PlanWorkflow.FeedbackCheck feedbackCheck;
+
+    void useFeedbackCheck(PlanWorkflow.FeedbackCheck check) {
+        if (feedbackCheck != null) throw new IllegalStateException("Feedback history already bound");
+        feedbackCheck = Objects.requireNonNull(check);
+    }
 
     PlanSteps(Session session, UpdatePlanService plans, AssetQueryService assets,
               AssetCommandService commands, ProjectService projects,
@@ -112,25 +120,30 @@ final class PlanSteps {
         var step = context.step();
         var body = new Feedback(context.plan().id(), step.spec().id(), revision, fact, step.task(),
                 step.attempt(), fact == Fact.SAVED ? basis : null, null);
-        var seed = "generation/" + body.plan() + "/" + body.step() + "/" + revision + "/" + fact
-                + "/" + (basis == null ? "" : basis.id().value());
-        var id = new OperationId(UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        return new PlanFeedback(id, body, basis);
+        return PlanFeedback.first(body, basis);
     }
 
     CompletionStage<Result<PlanContext>> report(PlanContext context, Fact fact, OpKey basis) {
-        return report(context, request(context, context.plan().revision(), fact, basis), null);
+        return report(context, fact, basis, context.step().spec().work() == Work.REPLACE);
     }
 
-    CompletionStage<Result<PlanContext>> ready(PlanContext context, AttemptRecord attempt, CandidateId candidate) {
+    CompletionStage<Result<PlanContext>> report(PlanContext context, Fact fact, OpKey basis, boolean restore) {
+        return report(context, request(context, context.plan().revision(), fact, basis), null, restore);
+    }
+
+    private record Ready(AttemptRecord attempt, CandidateRecord candidate) {}
+
+    CompletionStage<Result<PlanContext>> ready(PlanContext context, AttemptRecord attempt,
+                                               CandidateRecord candidate, boolean restore) {
         var ready = request(context, context.plan().revision(), Fact.READY_TO_ACCEPT, null);
-        if (context.step().state() != BLOCKED) return report(context, ready, attempt);
+        var binding = new Ready(attempt, candidate);
+        if (context.step().state() != BLOCKED) return report(context, ready, binding, restore);
         // A second tab must not undo FAILED before the original ADOPT is delivered.
         return projects.pending(Optional.of(session)).thenCompose(inbox -> {
             if (inbox.status() != Status.OK) return unresolved();
             if (inbox.value().stream().anyMatch(item -> item.key().action() == Action.ADOPT
-                    && candidate.equals(item.candidate()))) return reject("请先在候选中核对并确认原采用结果");
-            return report(context, ready, attempt);
+                    && candidate.candidateId().equals(item.candidate()))) return reject("请先在候选中核对并确认原采用结果");
+            return report(context, ready, binding, restore);
         });
     }
 
@@ -148,18 +161,18 @@ final class PlanSteps {
     }
 
     private CompletionStage<Result<PlanContext>> report(PlanContext context, PlanFeedback desired,
-                                                         AttemptRecord ready) {
+                                                         Ready ready, boolean restore) {
         var fact = desired.body().fact();
         var state = context.step().state();
         boolean valid = desired.body().expectedRevision() == context.plan().revision() && switch (fact) {
             case READY_TO_ACCEPT -> state == RUNNING || state == BLOCKED;
             case FAILED, CANCELLED -> state == AWAITING_ACCEPTANCE || state == RUNNING;
-            case STARTED -> state == READY;
+            case STARTED -> state == READY || state == BLOCKED && context.step().spec().work() == Work.REPLACE;
             case SAVED -> state == DONE;
             default -> false;
         };
         return tx.read(session, () -> desired.latest(session)).thenCompose(previous -> {
-            var pointer = ready == null ? null : ready.readyFeedbackOperationId();
+            var pointer = ready == null ? null : ready.attempt().readyFeedbackOperationId();
             if (previous == null && pointer == null) {
                 if (!valid) return PlanSteps.<Receipt>reject("请核对原反馈和计划状态，必要时重新规划");
                 return bindAndSend(desired, null, ready);
@@ -170,31 +183,70 @@ final class PlanSteps {
                         nextAfterVerified(context, desired, null, ready, found, valid));
             }
             var original = previous == null ? desired : previous;
-            if (ready != null && !original.id().equals(pointer)
-                    || !original.equals(request(context, original.body().expectedRevision(), fact, desired.basis()))) {
-                return unresolved();
-            }
-            return recover(original.id(), original.body(), () -> valid && original.equals(desired)
-                    ? send(original.id(), original.body()) : stale()).thenCompose(found ->
-                    nextAfterVerified(context, desired, previous, ready, found, valid));
+            // latest() verified the deterministic candidate chain, including a retry at the
+            // same revision. For other facts only the original deterministic key is valid.
+            var expected = request(context, original.body().expectedRevision(), fact, desired.basis());
+            if (ready == null ? !original.equals(expected)
+                    : !original.id().equals(pointer) || !original.body().equals(expected.body())) return unresolved();
+            boolean canCheck = restore && valid && feedbackCheck != null && previous != null;
+            boolean sameRevision = original.body().expectedRevision() == desired.body().expectedRevision();
+            boolean laterRevision = original.body().expectedRevision() < desired.body().expectedRevision();
+            return recover(original.id(), original.body(), () -> {
+                if (valid && sameRevision) return send(original.id(), original.body());
+                if (!canCheck || !laterRevision) return stale();
+                // An empty receipt + empty inbox is not a failed request. Arbitrate only the
+                // immutable original command, after checking that this step did not move.
+                return verify(original, context, Status.UNKNOWN).thenCompose(proof ->
+                        proof.status() == Status.OK ? send(original.id(), original.body())
+                                : proof.status() == Status.UNKNOWN ? unresolved() : stale());
+            }).thenCompose(found -> {
+                if (canCheck && found.status() == Status.FAILED && found.problem().code() != Code.STALE_QUERY
+                        && (laterRevision || sameRevision && ready != null)) {
+                    return verify(original, context, Status.FAILED).thenCompose(proof -> {
+                        if (proof.status() != Status.OK) return proof.status() == Status.UNKNOWN ? unresolved() : stale();
+                        return bindAndSend(sameRevision ? original.retryReady() : desired, original, ready);
+                    });
+                }
+                return nextAfterVerified(context, desired, previous, ready, found, valid);
+            });
         }).thenCompose(result -> result.status() == Status.OK ? read(context.entry()) : failure(result));
+    }
+
+    private CompletionStage<Result<Unit>> verify(PlanFeedback original, PlanContext context, Status status) {
+        return feedbackCheck.verify(query(), original.id(), original.body(), context.plan().revision(), status);
     }
 
     /** A retained candidate or page may become ready again after a verified failed save. */
     private CompletionStage<Result<Receipt>> nextAfterVerified(PlanContext context, PlanFeedback desired,
-                                                                PlanFeedback previous, AttemptRecord ready,
+                                                                PlanFeedback previous, Ready ready,
                                                                 Result<Receipt> result, boolean valid) {
-        if (result.status() == Status.OK && valid && desired.body().fact() == Fact.READY_TO_ACCEPT
-                && context.step().state() == BLOCKED && !desired.equals(previous)
-                && (previous != null || ready != null && !desired.id().equals(ready.readyFeedbackOperationId()))) {
+        var fact = desired.body().fact();
+        var state = context.step().state();
+        // A cancelled page restarts from STARTED. Each new cycle must first verify the old binding.
+        boolean retry = fact == Fact.READY_TO_ACCEPT && state == BLOCKED
+                || context.step().spec().work() == Work.REPLACE
+                && (fact == Fact.STARTED && state == BLOCKED || fact == Fact.READY_TO_ACCEPT && state == RUNNING);
+        if (result.status() == Status.OK && valid && retry && !desired.equals(previous)
+                && (previous != null || ready != null && !desired.id().equals(ready.attempt().readyFeedbackOperationId()))) {
             return bindAndSend(desired, previous, ready);
         }
         return completedFuture(result);
     }
 
     CompletionStage<Result<Receipt>> bindAndSend(PlanFeedback desired, PlanFeedback prior,
-                                                   AttemptRecord ready) {
-        return tx.write(session, () -> desired.bind(session, prior, ready), bound -> bound)
+                                                   Ready ready) {
+        return tx.write(session, () -> {
+            // The review may have been rejected or adopted while Core checked the journal.
+            // Validate the exact live candidate in the same transaction as both CAS writes.
+            if (ready != null) {
+                var attempt = ready.attempt();
+                var evidence = TaskEvidence.read(repository, session, attempt.taskId(), attempt.attemptNo());
+                if (evidence.status() != Status.OK || evidence.value().task().state() != TaskState.SUCCEEDED
+                        || !attempt.equals(evidence.value().attempt())
+                        || !ready.candidate().equals(evidence.value().candidate())) return false;
+            }
+            return desired.bind(session, prior, ready == null ? null : ready.attempt());
+        }, bound -> bound)
                 .thenCompose(bound -> bound ? send(desired.id(), desired.body()) : unresolved());
     }
 
@@ -240,8 +292,16 @@ final class PlanSteps {
             if (direct == null && outcome.status() != Status.OK) {
                 return original == null ? unresolved() : send(id, original);
             }
-            return projects.acknowledge(Optional.of(session), key, outcome.status()).handle((ack, error) -> outcome);
+            if (original != null && feedbackCheck != null && outcome.status() == Status.OK) {
+                return feedbackCheck.verify(query(), id, original, original.expectedRevision(), Status.OK)
+                        .thenCompose(verified -> verified.status() == Status.OK ? acknowledge(key, outcome) : unresolved());
+            }
+            return acknowledge(key, outcome);
         }).exceptionally(error -> unknown());
+    }
+
+    private CompletionStage<Result<Receipt>> acknowledge(OpKey key, Result<Receipt> outcome) {
+        return projects.acknowledge(Optional.of(session), key, outcome.status()).handle((ack, error) -> outcome);
     }
 
     CompletionStage<Boolean> confirmedFailure(TaskId task, CandidateId candidate, OpKey key) {
@@ -263,7 +323,7 @@ final class PlanSteps {
     }
     static <T> CompletionStage<Result<T>> stale() {
         return completedFuture(new Result<>(Status.FAILED, null, new Problem(Code.STALE_QUERY,
-                "原反馈依据已变化，请返回计划核对或重新规划", null, UUID.randomUUID(),
+                "原反馈依据或本步骤进度已改变，不能自动沿用新修订。请返回计划核对或重新规划", null, UUID.randomUUID(),
                 List.of(), List.of(), List.of(), List.of(), null)));
     }
     static <T> CompletionStage<Result<T>> reject(String message) {

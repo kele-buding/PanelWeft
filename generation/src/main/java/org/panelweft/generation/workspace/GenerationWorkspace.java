@@ -27,6 +27,7 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     private final Set<Runnable> configurations = new LinkedHashSet<>();
     private ServiceSetting selected = LocalGeneration.MOCK;
     private boolean closed;
+    private EventBus reviewEvents;
     private final Set<Runnable> sources = new LinkedHashSet<>();
     private final Set<Runnable> observers = new LinkedHashSet<>();
 
@@ -51,6 +52,28 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     }
 
     public PlanWorkflow plans() { return plans; }
+
+    public CompletionStage<Map<TaskId, PlanCandidate>> planCandidates(Session scope, List<Plan> batch) {
+        if (!session.equals(scope)) return CompletableFuture.failedFuture(new IllegalStateException("计划会话已变化"));
+        if (batch.stream().flatMap(p -> p.ordered().stream()).noneMatch(s -> s.task() != null && s.result() == null)) {
+            return CompletableFuture.completedFuture(Map.of());
+        }
+        return transactions.read(session, () -> PlanCandidate.read(session, batch));
+    }
+
+    /** A local review mark has no Core command to publish its change. */
+    public void reviewEvents(EventBus events) { reviewEvents = Objects.requireNonNull(events); }
+
+    CompletionStage<Result<CandidateView>> reject(CandidateAdoption.Review review) {
+        var write = adoption.reject(review);
+        write.thenAccept(result -> {
+            if (reviewEvents == null || result.status() != Status.OK) return;
+            var source = result.value().source();
+            reviewEvents.publish(new Event(UUID.randomUUID(), session, Topic.CANDIDATE_CHANGED,
+                    java.time.Instant.now(), null, null, null, source.task(), source.candidate()));
+        });
+        return write;
+    }
 
     /** FX-side decisions and result delivery also span gaps between service calls. */
     public boolean processing(WorkspaceTab tab) {

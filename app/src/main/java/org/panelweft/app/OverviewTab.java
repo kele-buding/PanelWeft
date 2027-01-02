@@ -31,7 +31,7 @@ final class OverviewTab implements WorkspaceTab {
     private final VBox drafts = new VBox(4);
     private final VBox pending = new VBox();
     private final Label notice = Ui.label("正在读取项目…", "muted");
-    private final EvidenceRead data, recovery, draftPage, resume;
+    private final EvidenceRead data, recovery, draftPage, resume, planStatus;
     private final Subscription changes;
     private final PauseTransition reload = new PauseTransition(Duration.millis(180));
     private final Map<ThumbnailView, Ref> previews = new LinkedHashMap<>();
@@ -49,6 +49,7 @@ final class OverviewTab implements WorkspaceTab {
         recovery = reader();
         draftPage = reader();
         resume = reader();
+        planStatus = reader();
         root.getStyleClass().add("overview");
         root.getStylesheets().add(Objects.requireNonNull(getClass().getResource("overview.css")).toExternalForm());
         root.setFitToWidth(true);
@@ -73,7 +74,8 @@ final class OverviewTab implements WorkspaceTab {
         reload.setOnFinished(e -> { if (visible && alive()) refresh(); });
         changes = runtime.events().subscribe(Optional.of(session), EnumSet.of(Topic.VERSION_CREATED,
                 Topic.CURRENT_CHANGED, Topic.ASSET_STATE_CHANGED, Topic.ISSUES_CHANGED,
-                Topic.LINKS_CHANGED, Topic.ORDER_CHANGED, Topic.STEP_CHANGED), e -> Platform.runLater(() -> {
+                Topic.LINKS_CHANGED, Topic.ORDER_CHANGED, Topic.STEP_CHANGED,
+                Topic.TASK_CHANGED, Topic.CANDIDATE_CHANGED), e -> Platform.runLater(() -> {
                     if (!alive()) return;
                     stale = true;
                     if (visible) reload.playFromStart();
@@ -142,6 +144,7 @@ final class OverviewTab implements WorkspaceTab {
         stale = false;
         reload.stop();
         notice.setVisible(true);
+        planStatus.invalidate();
         data.start(runtime.overview()::load, this::render, code -> {
             notice.setVisible(false);
             releaseImages();
@@ -170,10 +173,24 @@ final class OverviewTab implements WorkspaceTab {
         }
         var work = new VBox(4, Ui.label("继续工作", "section"), drafts);
         work.setId("overview-work");
-        for (var plan : snapshot.plans()) {
-            work.getChildren().add(item(Icon.PLAN, "更新计划 · " + plan.target(), "还有 " + plan.remaining() + " 步",
-                    () -> open(EvidenceViews.plan(session, plan.plan(), plan.step()))));
-        }
+        var plans = new VBox(4);
+        plans.managedProperty().bind(Bindings.isNotEmpty(plans.getChildren()));
+        work.getChildren().add(plans);
+        var ids = snapshot.plans().stream().map(Resume::plan).toList();
+        planStatus.start(q -> host.planReviews().overview(q, ids), rows -> {
+            for (var resume : snapshot.plans()) {
+                var badge = rows.stream().filter(row -> row.plan().id().equals(resume.plan()))
+                        .map(PlanReview::badge).findFirst().orElse("请核对计划");
+                var link = item(Icon.PLAN, "更新计划 · " + resume.target(), badge + " · 还剩 " + resume.remaining() + " 步",
+                        () -> open(EvidenceViews.plan(session, resume.plan(), resume.step())));
+                link.setId("overview-plan-" + resume.plan());
+                plans.getChildren().add(link);
+            }
+            if (ids.isEmpty() && !rows.isEmpty() && PlansPanel.completed(rows.getFirst().plan())) {
+                plans.getChildren().add(item(Icon.CHECK, "更新计划", "已全部完成",
+                        () -> open(EvidenceViews.plan(session, null, null))));
+            }
+        }, code -> plans.getChildren().add(retry(code, this::refresh)));
         var recent = Ui.label("最近保存", "muted");
         var list = new VBox(2, recent);
         for (var save : snapshot.recent()) {
@@ -427,10 +444,12 @@ final class OverviewTab implements WorkspaceTab {
             }
             for (var head : batch.items()) {
                 View view = head.kind() == Kind.PAGE ? View.PAGE : View.EDIT;
-                boolean available = host.registered(view) && (view == View.PAGE || EditorRoutes.editable(head.kind()));
+                boolean available = host.registered(view)
+                        && (view == View.PAGE || head.kind() == Kind.FRAME || EditorRoutes.editable(head.kind()));
                 var entry = item(Icon.kind(head.kind()), EvidenceViews.kind(head.kind()) + " · "
                                 + DATE.format(head.savedAt()) + (head.sequence() > 0 ? " · 第 " + head.sequence() + " 次编辑" : ""),
                         available ? "恢复草稿" : "此类草稿暂不支持恢复", () -> restore(head, view));
+                entry.setId("restore-draft-" + head.id().value());
                 entry.setDisable(!available);
                 drafts.getChildren().add(entry);
             }
@@ -473,6 +492,7 @@ final class OverviewTab implements WorkspaceTab {
         deactivate();
         changes.close();
         data.invalidate();
+        planStatus.invalidate();
         releaseImages();
     }
 
