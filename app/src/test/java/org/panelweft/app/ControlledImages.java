@@ -22,6 +22,7 @@ final class ControlledImages implements NativeCredentialStore.Vault {
     final AtomicInteger posts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
     final AtomicInteger probes = new AtomicInteger();
+    final BlockingQueue<String> started = new LinkedBlockingQueue<>();
     volatile CompletableFuture<Void> inference = completedFuture(null);
     volatile CompletableFuture<Void> download = completedFuture(null);
     volatile CompletableFuture<Void> lookup = completedFuture(null);
@@ -66,6 +67,7 @@ final class ControlledImages implements NativeCredentialStore.Vault {
             throw new AssertionError("Unexpected receiver, credential or payload");
         }
         submitted = body;
+        started.add("POST");
         return inference.thenApply(ignored -> new BailianHttpResponse(200, """
                 {"request_id":"panelweft-%d","output":{"choices":[{"message":{"content":[
                 {"image":"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/p%d.png?Signature=fixture"}
@@ -76,6 +78,7 @@ final class ControlledImages implements NativeCredentialStore.Vault {
     private CompletionStage<Result<RawImage>> fetch(String address, Media media) {
         gets.incrementAndGet();
         if (!address.endsWith("?Signature=fixture") || address.contains(value)) throw new AssertionError();
+        started.add("GET");
         return download.thenApply(ignored -> {
             if (failDownload) return fail(Code.PROVIDER_UNAVAILABLE);
             try {

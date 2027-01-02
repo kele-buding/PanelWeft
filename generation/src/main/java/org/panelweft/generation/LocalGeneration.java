@@ -131,17 +131,20 @@ public final class LocalGeneration implements GenerationPort {
     }
 
     private <T> CompletionStage<Result<T>> changed(TaskId task, CompletionStage<Result<T>> work) {
-        if (events != null) work.thenAccept(reply -> {
-            if (reply.status() == Status.OK || reply.status() == Status.UNKNOWN) {
-                publishTask(task);
-            }
-        });
+        // A failed GET or reconciliation can commit new evidence, too. This signal only
+        // invalidates readers. Observer failures cannot change the original command result.
+        if (events != null) work.whenComplete((reply, error) -> publishTask(task));
         return work;
     }
 
     private void publishTask(TaskId task) {
-        if (events != null) events.publish(new Event(UUID.randomUUID(), session, Topic.TASK_CHANGED,
-                Instant.now(), null, null, null, task, null));
+        if (events == null) return;
+        try {
+            events.publish(new Event(UUID.randomUUID(), session, Topic.TASK_CHANGED,
+                    Instant.now(), null, null, null, task, null));
+        } catch (RuntimeException ignored) {
+            // A listener must never interrupt the handoff of an already confirmed response.
+        }
     }
 
     public CompletionStage<Result<GenerationPreview>> preview(Location entry, GenerationDraft draft) {
@@ -199,7 +202,8 @@ public final class LocalGeneration implements GenerationPort {
     }
 
     public CompletionStage<Result<CandidateRecord>> land(DispatchOutcome response) {
-        return execute(() -> landResponse(response));
+        return execute(() -> response == null ? landResponse(null)
+                : changed(response.view().task(), landResponse(response)));
     }
 
     private CompletionStage<Result<CandidateRecord>> landResponse(DispatchOutcome response) {
@@ -222,19 +226,21 @@ public final class LocalGeneration implements GenerationPort {
 
     /** Explicit GET of the original URL. Never calls submit or the image provider. */
     public CompletionStage<Result<CandidateRecord>> download(TaskId task, int attempt) {
-        return execute(() -> {
-            var issued = pendingResponse.get();
-            if (issued != null && !issued.remoteImages().isEmpty()
-                    && task.equals(issued.view().task()) && attempt == issued.view().attempt()) {
-                return landResponse(issued);
-            }
-            return fetch(task, attempt);
-        });
+        return execute(() -> changed(task, downloadOriginal(task, attempt)));
+    }
+
+    private CompletionStage<Result<CandidateRecord>> downloadOriginal(TaskId task, int attempt) {
+        var issued = pendingResponse.get();
+        if (issued != null && !issued.remoteImages().isEmpty()
+                && task.equals(issued.view().task()) && attempt == issued.view().attempt()) {
+            return landResponse(issued);
+        }
+        return fetch(task, attempt);
     }
 
     private CompletionStage<Result<CandidateRecord>> fetch(TaskId task, int attempt) {
         return downloads == null ? unavailable(Code.PROVIDER_UNAVAILABLE, "未安装远程图片下载服务")
-                : downloads.download(session, task, attempt);
+                : downloads.download(session, task, attempt, () -> publishTask(task));
     }
 
     private CompletionStage<Result<CandidateRecord>> handoff(DispatchOutcome response, Result<CandidateRecord> result) {
@@ -272,7 +278,7 @@ public final class LocalGeneration implements GenerationPort {
 
     /** Explicit local recovery only. An existing operation must be reconciled, never replaced. */
     public CompletionStage<Result<CandidateRecord>> recoverPreparation(TaskId task, int attempt) {
-        return execute(() -> recoverLocal(task, attempt));
+        return execute(() -> changed(task, recoverLocal(task, attempt)));
     }
 
     private CompletionStage<Result<CandidateRecord>> recoverLocal(TaskId task, int attempt) {
@@ -304,10 +310,11 @@ public final class LocalGeneration implements GenerationPort {
         return execute(() -> changed(preview.taskId(), tasks.submit(preview, confirmation).thenCompose(result -> {
             if (result.status() != Status.OK) return LocalGeneration.<CandidateView>failure(result);
             var task = result.value();
+            publishTask(task.task());
             return switch (task.state()) {
-                case QUEUED -> dispatchConfirmed(task.task())
+                case QUEUED -> changed(task.task(), dispatchConfirmed(task.task()))
                         .thenCompose(sent -> sent.status() == Status.OK
-                                ? landResponse(sent.value()) : LocalGeneration.<CandidateRecord>failure(sent))
+                                ? changed(task.task(), landResponse(sent.value())) : LocalGeneration.<CandidateRecord>failure(sent))
                         .thenCompose(saved -> saved.status() == Status.OK
                                 ? workflow.retain(session, saved.value().candidateId()) : failure(saved));
                 case SUCCEEDED -> workflow.view(session, task.task(), task.attempt(), 1);

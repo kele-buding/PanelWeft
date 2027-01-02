@@ -12,7 +12,15 @@ import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
 
 final class TaskBrowser extends VBox {
-    private record Row(TaskRecord task, CandidateRecord candidate, String title, boolean pending) {}
+    private record Row(GenerationStatus.Evidence evidence, String title, boolean pending) {
+        TaskRecord task() { return evidence.task(); }
+        CandidateRecord candidate() { return evidence.image(); }
+
+        String summary(boolean live) {
+            if (evidence.needsPlan()) return "候选已登记 · 核对计划步骤";
+            return evidence.describe(live, null).message();
+        }
+    }
     private final GenerationWorkspace studio;
     private final TextField filter = new TextField();
     private final CheckBox showImages = new CheckBox("候选图库");
@@ -47,8 +55,7 @@ final class TaskBrowser extends VBox {
                 var title = StudioTab.wrap(item.title());
                 title.getStyleClass().add("section");
                 var text = new VBox(4, title, StudioTab.wrap(StudioTab.service(task.endpoint())),
-                        StudioTab.wrap(state(task.state()) + " · 候选 " + task.availableCount()
-                                + (candidate == null ? "" : " · " + CandidateTab.state(candidate))
+                        StudioTab.wrap(item.summary(studio.jobs.running(task.taskId())) + " · 候选 " + task.availableCount()
                                 + (item.pending() ? " · 有待核对事项" : "")),
                         StudioTab.wrap("创建 " + StudioTab.date(task.createdAt()) + "\n更新 " + StudioTab.date(task.updatedAt())));
                 var buttons = new FlowPane(6, 4, Ui.button("详情", Icon.FILE, () ->
@@ -110,8 +117,9 @@ final class TaskBrowser extends VBox {
         var repository = studio.repository;
         var session = studio.session;
         studio.transactions.read(session, () -> repository.listTasks(session).stream()
-                .map(task -> new Row(task, repository.findCandidate(session, task.taskId(),
-                        task.currentAttemptNo(), 1), "", false)).toList())
+                .map(task -> new Row(new GenerationStatus.Evidence(task,
+                        repository.findAttempt(session, task.taskId(), task.currentAttemptNo()),
+                        repository.findCandidate(session, task.taskId(), task.currentAttemptNo(), 1)), "", false)).toList())
                 .thenCompose(rows -> studio.projects.pending(Optional.of(session)).thenCompose(operations -> {
                     if (operations.status() != Status.OK)
                         return CompletableFuture.failedFuture(new IllegalStateException("待核对记录不可读"));
@@ -138,7 +146,7 @@ final class TaskBrowser extends VBox {
             loading = loading.thenCompose(ignored -> studio.assets.detail(studio.query(), ref)
                     .thenAccept(result -> titles.put(ref, result.value() == null ? "版本不可用" : StudioTab.caption(result.value()))));
         }
-        return loading.thenApply(ignored -> rows.stream().map(row -> new Row(row.task(), row.candidate(),
+        return loading.thenApply(ignored -> rows.stream().map(row -> new Row(row.evidence(),
                 titles.get(row.task().shot()) + (row.task().originalFrame() == null ? "" :
                         " → " + titles.get(row.task().originalFrame())),
                 row.task().state() == TaskState.UNCERTAIN || row.candidate() != null
@@ -152,6 +160,7 @@ final class TaskBrowser extends VBox {
                 .filter(row -> !showImages.isSelected() || CandidateTab.registered(row.candidate()))
                 .filter(row -> (row.title() + " " + state(row.task().state())
                 + " " + row.task().state() + " " + row.task().taskId().value() + " "
+                + row.summary(studio.jobs.running(row.task().taskId())) + " "
                 + (row.pending() ? "待核对 " : "") + (row.candidate() == null ? "" : CandidateTab.state(row.candidate())))
                 .toLowerCase(Locale.ROOT).contains(fragment)).toList());
         if (selected != null) list.getItems().stream().filter(row -> row.task().taskId().equals(selected.task().taskId()))

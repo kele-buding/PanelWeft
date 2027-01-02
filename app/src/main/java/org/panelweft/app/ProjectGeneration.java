@@ -108,7 +108,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
         if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
-        if (recovery != null || running != 0) return completedFuture(fail(Code.STATE_CONFLICT));
+        if (recovery != null || running != 0 || workspace != null && workspace.generationRunning())
+            return completedFuture(fail(Code.STATE_CONFLICT));
         if (active == null) return completedFuture(ok(Unit.DONE));
         paused = true;
         return active.quiesce(session, detachConfirmed);
@@ -125,7 +126,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     /** Manual Core recovery keeps this session and all its preview identities. */
     synchronized boolean pauseIfIdle() {
         // Keep any unconfirmed response in memory through refresh. Closing still requires handoff.
-        if (recovery != null || running != 0 || active == null) return false;
+        if (recovery != null || running != 0 || active == null || workspace != null && workspace.generationRunning())
+            return false;
         recovery = active.pauseIfIdle().orElse(null);
         return recovery != null;
     }
@@ -179,7 +181,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
                     || !candidate.taskId().value().equals(pending.subject())) {
                 return completedFuture(org.panelweft.core.Results.<CandidateView>fail(Code.STATE_CONFLICT));
             }
-            return local.reconcileRetained(candidate.candidateId());
+            return local.reconcileRetained(candidate.candidateId()).whenComplete((reply, error) ->
+                    deliveryChanged(session, candidate.taskId()));
         })).thenApply(result -> result.status() == Status.OK
                 ? displayed.status() == Status.OK && result.value().image().equals(pending.resource())
                 : displayed.status() == Status.FAILED && displayed.problem().equals(result.problem()))
@@ -238,7 +241,19 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         });
     }
 
+    // Manual writer recovery may close an interrupted attempt without a new Core commit.
+    // In that case there is no CANDIDATE_CHANGED to invalidate the previous pending status.
+    private void deliveryChanged(Session session, TaskId task) {
+        try {
+            services.events().publish(new Event(java.util.UUID.randomUUID(), session, Topic.TASK_CHANGED,
+                    java.time.Instant.now(), null, null, null, task, null));
+        } catch (RuntimeException ignored) {
+            // A notification cannot alter a reconciled receipt.
+        }
+    }
+
     private CompletionStage<Result<Unit>> recoveryResult(Session session, CandidateRecord row, Result<?> result) {
+        deliveryChanged(session, row.taskId());
         if (result.status() == Status.OK) return completedFuture(ok(Unit.DONE));
         if (result.status() == Status.UNKNOWN) return completedFuture(fail(Code.PENDING));
         // A verified non-commit is a successful check only after B has actually closed the attempt.

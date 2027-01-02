@@ -64,6 +64,11 @@ public final class RemoteImageDownloadService {
 
     public CompletionStage<Result<CandidateRecord>> download(Session session, TaskId taskId,
                                                              int attemptNo) {
+        return download(session, taskId, attemptNo, () -> {});
+    }
+
+    public CompletionStage<Result<CandidateRecord>> download(Session session, TaskId taskId,
+                                                            int attemptNo, Runnable started) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
         return CompletableFuture.completedFuture(session)
@@ -72,14 +77,14 @@ public final class RemoteImageDownloadService {
                     if (loaded.status() != Status.OK) {
                         return completed(CandidateResults.<CandidateRecord>copyFailure(loaded));
                     }
-                    return downloadLoaded(session, loaded.value());
+                    return downloadLoaded(session, loaded.value(), started);
                 })
                 .exceptionally(TaskResults::storageFailure)
                 .minimalCompletionStage();
     }
 
     private CompletionStage<Result<CandidateRecord>> downloadLoaded(Session session,
-                                                                     DownloadContext context) {
+                                                                     DownloadContext context, Runnable started) {
         var key = new ActiveKey(session, context.candidate().candidateId());
         // Every execution gets a fresh token, even when retrying the same durable claim.
         UUID token = UUID.randomUUID();
@@ -90,7 +95,7 @@ public final class RemoteImageDownloadService {
         // Capture synchronous failures too. Only the internal operation owns cleanup.
         return CompletableFuture.completedFuture(context)
                 .thenCompose(loaded -> loaded.candidate().state() == CandidateRecord.State.EXPECTED
-                        ? startFetch(session, loaded, token) : recoverStored(session, loaded))
+                        ? startFetch(session, loaded, token, started) : recoverStored(session, loaded))
                 .whenComplete((result, failure) -> key.deactivate(token));
     }
 
@@ -115,7 +120,7 @@ public final class RemoteImageDownloadService {
     }
 
     private CompletionStage<Result<CandidateRecord>> startFetch(Session session,
-                                                                DownloadContext context, UUID claim) {
+                                                                DownloadContext context, UUID claim, Runnable onStarted) {
         String observed = context.remote().fetchClaim();
         UUID previousClaim;
         try {
@@ -169,6 +174,11 @@ public final class RemoteImageDownloadService {
                 .thenCompose(started -> {
                     if (started.status() != Status.OK) {
                         return completed(CandidateResults.copyFailure(started));
+                    }
+                    try {
+                        onStarted.run();
+                    } catch (RuntimeException ignored) {
+                        // The durable claim already belongs to this GET. Notification is best effort.
                     }
                     return fetch(session, context, claim);
                 });

@@ -12,6 +12,9 @@ import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.api.TaskState;
 import org.panelweft.generation.page.*;
 import org.panelweft.generation.provider.BailianModels;
+import org.panelweft.generation.store.AttemptRecord;
+import org.panelweft.generation.store.CandidateRecord;
+import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.task.*;
 import org.panelweft.persistence.SqliteProjectStorage;
 import org.panelweft.ui.Location;
@@ -49,6 +52,40 @@ class RealGenerationIntegrationTest {
     private int count(String table) {
         return SqliteProjectStorage.inspect(project(), () -> sql().query("SELECT count(*) FROM " + table,
                 row -> row.getInt(1)).getFirst());
+    }
+
+    private TaskEvidence evidence(TaskId task) {
+        var read = SqliteProjectStorage.inspect(project(),
+                () -> TaskEvidence.read(new GenerationRepository(), session, task, 1));
+        assertEquals(Status.OK, read.status());
+        return read.value();
+    }
+
+    private void ddl(String statement) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + project().resolve("panelweft.sqlite").toUri());
+             var command = db.createStatement()) {
+            command.execute(statement);
+        }
+    }
+
+    private void entered(String method) throws InterruptedException {
+        assertEquals(method, wire.started.poll(10, TimeUnit.SECONDS));
+    }
+
+    private void assertSingleDelivery(TaskId task, CandidateId candidate, int gets) {
+        var proof = evidence(task);
+        assertEquals(TaskState.SUCCEEDED, proof.task().state());
+        assertEquals(1, proof.task().availableCount());
+        assertEquals(AttemptRecord.Phase.CLOSED, proof.attempt().phase());
+        assertEquals(AttemptRecord.DeliveryState.READY, proof.attempt().deliveryState());
+        assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, proof.attempt().remoteOutcome());
+        assertEquals(CandidateRecord.State.AVAILABLE, proof.candidate().state());
+        assertEquals(candidate, proof.candidate().candidateId());
+        assertEquals(task, ok(local.view(candidate)).source().task());
+        for (var table : List.of("gen_task", "gen_attempt", "gen_send_intent", "gen_call", "gen_candidate",
+                "operation WHERE action='RETAIN' AND status='OK'")) assertEquals(1, count(table), table);
+        assertEquals(1, wire.posts.get());
+        assertEquals(gets, wire.gets.get());
     }
 
     private static LocalGeneration local(ProjectRuntime runtime) {
@@ -238,6 +275,119 @@ class RealGenerationIntegrationTest {
         assertEquals(1, count("gen_remote_image WHERE instr(source_url,'?')=0 AND fetched_at IS NOT NULL"));
     }
 
+    @Test void firstAndRepeatedDownloadFailuresPublishChangesThenOnlyTheOriginalCandidateIsRetained() throws Exception {
+        var preview = preview();
+        var task = preview.taskId();
+        wire.failDownload = true;
+        for (int failure = 1; failure <= 2; failure++) {
+            var gate = wire.download = new CompletableFuture<>();
+            try {
+                var operation = failure == 1 ? local.generate(preview, id()) : local.download(task, 1);
+                if (failure == 1) entered("POST");
+                entered("GET");
+                // Subscribe after GET starts. A much earlier sending event cannot satisfy this assertion.
+                var changed = new CompletableFuture<Event>();
+                try (var observer = runtime.events().subscribe(runtime.session(), Set.of(Topic.TASK_CHANGED),
+                        changed::complete)) {
+                    gate.complete(null);
+                    assertEquals(Status.FAILED, await(operation).status());
+                    assertEquals(task, changed.get(5, TimeUnit.SECONDS).task());
+                }
+            } finally {
+                gate.complete(null);
+            }
+            var proof = evidence(task);
+            assertEquals(TaskState.RUNNING, proof.task().state());
+            assertEquals(AttemptRecord.RemoteOutcome.SUCCEEDED, proof.attempt().remoteOutcome());
+            assertEquals(AttemptRecord.DeliveryState.FAILED_RETRYABLE, proof.attempt().deliveryState());
+            assertEquals(failure, proof.attempt().fetchFailures());
+            assertEquals(CandidateRecord.State.EXPECTED, proof.candidate().state());
+            assertEquals(Code.STATE_CONFLICT, await(local.reconcile(session, task, 1)).problem().code());
+            assertEquals(failure, wire.gets.get());
+        }
+        var expected = evidence(task).candidate().candidateId();
+        wire.failDownload = false;
+        assertEquals(expected, ok(local.download(task, 1)).candidateId());
+        var view = ok(local.retain(expected));
+        assertNotEquals(Status.OK, await(local.download(task, 1)).status());
+        assertEquals(view, ok(local.retain(expected)));
+        assertEquals(TaskState.SUCCEEDED, ok(local.reconcile(session, task, 1)).state());
+        assertSingleDelivery(task, expected, 3);
+    }
+
+    @Test void temporaryPreparationFailureRecoversTheStoredOriginalWithoutAnyNetworkRetry() throws Exception {
+        var preview = preview();
+        var task = preview.taskId();
+        ddl("""
+                CREATE TRIGGER stop_prepare BEFORE INSERT ON preparation
+                BEGIN SELECT RAISE(ABORT,'no storage'); END""");
+        assertEquals(Status.FAILED, await(local.generate(preview, id())).status());
+        var before = evidence(task);
+        assertEquals(CandidateRecord.State.TEMP_READY, before.candidate().state());
+        assertNotNull(before.candidate().downloadedSha256());
+        assertEquals(AttemptRecord.DeliveryState.FAILED_RETRYABLE, before.attempt().deliveryState());
+        ddl("DROP TRIGGER stop_prepare");
+        assertEquals(TaskState.SUCCEEDED, ok(local.reconcile(session, task, 1)).state());
+        assertEquals(before.candidate().downloadedSha256(), evidence(task).candidate().downloadedSha256());
+        assertSingleDelivery(task, before.candidate().candidateId(), 1);
+    }
+
+    @Test void interruptedRegistrationPublishesTheOriginalCandidateAndReusesItsOperation() throws Exception {
+        var preview = preview();
+        var task = preview.taskId();
+        ddl("""
+                CREATE TRIGGER stop_registration BEFORE INSERT ON operation
+                WHEN NEW.action='RETAIN' BEGIN SELECT RAISE(ABORT,'before acceptance'); END""");
+        assertEquals(Status.UNKNOWN, await(local.generate(preview, id())).status());
+        var original = evidence(task).candidate();
+        assertEquals(CandidateRecord.State.RETAIN_PENDING, original.state());
+        assertNotNull(original.retainOperationId());
+        assertEquals(Status.UNKNOWN, await(local.reconcile(session, task, 1)).status());
+        assertEquals(0, count("operation WHERE action='RETAIN'"));
+        ddl("DROP TRIGGER stop_registration");
+        var changed = new CompletableFuture<Event>();
+        var taskChanged = new CompletableFuture<Event>();
+        try (var observer = runtime.events().subscribe(runtime.session(), Set.of(Topic.CANDIDATE_CHANGED),
+                changed::complete);
+             var taskObserver = runtime.events().subscribe(runtime.session(), Set.of(Topic.TASK_CHANGED),
+                     taskChanged::complete)) {
+            ok(runtime.reconcile(session));
+            assertEquals(task, taskChanged.get(5, TimeUnit.SECONDS).task());
+            var event = changed.get(5, TimeUnit.SECONDS);
+            assertEquals(task, event.task());
+            assertEquals(original.candidateId(), event.candidate());
+            assertEquals(original.retainOperationId(), event.cause().id());
+        }
+        ok(runtime.reconcile(session));
+        assertEquals(original.retainOperationId(), evidence(task).candidate().retainOperationId());
+        assertSingleDelivery(task, original.candidateId(), 1);
+    }
+
+    @Test void releasingTheWaiterDoesNotReleaseTheWriterDuringInferenceOrDownload() throws Exception {
+        var preview = preview();
+        var post = wire.inference = new CompletableFuture<>();
+        var get = wire.download = new CompletableFuture<>();
+        var result = local.generate(preview, id());
+        try {
+            entered("POST");
+            assertTrue(result.toCompletableFuture().cancel(false));
+            assertNotEquals(Status.OK, await(runtime.close(session)).status());
+            assertEquals(session, runtime.session().orElseThrow());
+            assertEquals(Code.RESOURCE_BUSY, await(local.generate(preview(), id())).problem().code());
+            post.complete(null);
+            entered("GET");
+            assertNotEquals(Status.OK, await(runtime.close(session)).status());
+            assertEquals(session, runtime.session().orElseThrow());
+            assertEquals(Code.RESOURCE_BUSY, await(local.download(preview.taskId(), 1)).problem().code());
+            assertEquals(0, count("gen_candidate WHERE state='AVAILABLE'"));
+        } finally {
+            post.complete(null);
+            get.complete(null);
+        }
+        var delivered = ok(result);
+        assertSingleDelivery(preview.taskId(), delivered.source().candidate(), 1);
+    }
+
     @Test void sharedHostRequiresANewBindingAndExplicitUnverifiedFirstCall() {
         var prior = preview();
         wire.expectedReceiver = "https://dashscope.aliyuncs.com";
@@ -275,14 +425,6 @@ class RealGenerationIntegrationTest {
         }
     }
 
-    private static void waitUntil(java.util.function.BooleanSupplier ready) throws Exception {
-        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!ready.getAsBoolean()) {
-            assertTrue(System.nanoTime() < deadline, "State transition timed out");
-            Thread.sleep(10);
-        }
-    }
-
     @Test void twoProjectsCanSendAtOnceButCannotDetachWhileSendingOrSavingAnImage() throws Exception {
         try (var second = runtime.projectWindow()) {
             var demo = DemoProject.seed(second, root.resolve("另一项目"));
@@ -300,12 +442,16 @@ class RealGenerationIntegrationTest {
             var firstCall = local.generate(firstDraft, firstId);
             var secondCall = other.generate(secondDraft, id());
             try {
-                waitUntil(() -> wire.posts.get() == 2);
+                entered("POST");
+                entered("POST");
+                assertEquals(2, wire.posts.get());
                 assertNotEquals(Status.OK, await(runtime.close(session)).status());
                 assertEquals(session, runtime.session().orElseThrow());
                 assertNotEquals(Status.OK, await(local.generate(firstDraft, firstId)).status());
                 post.complete(null);
-                waitUntil(() -> wire.gets.get() == 2);
+                entered("GET");
+                entered("GET");
+                assertEquals(2, wire.gets.get());
                 assertNotEquals(Status.OK, await(second.close(demo.session())).status());
                 assertEquals(demo.session(), second.session().orElseThrow());
                 assertEquals(0, count("gen_candidate WHERE state='AVAILABLE'"));
@@ -330,15 +476,31 @@ class RealGenerationIntegrationTest {
         }
     }
 
-    @Test void lostReplyCannotStartASecondInferenceEvenAfterReopen() {
+    @Test void lostReplyCannotStartASecondInferenceEvenAfterReopen() throws Exception {
         wire.inference = CompletableFuture.failedFuture(new TimeoutException());
         var preview = preview();
         var confirmation = id();
         assertEquals(Status.UNKNOWN, await(local.generate(preview, confirmation)).status());
         assertNotEquals(Status.OK, await(local.generate(preview, confirmation)).status());
+        var uncertain = evidence(preview.taskId());
+        assertEquals(TaskState.UNCERTAIN, uncertain.task().state());
+        assertEquals(AttemptRecord.RemoteOutcome.UNKNOWN, uncertain.attempt().remoteOutcome());
+        assertNull(uncertain.call());
+        var duplicate = await(local.generate(preview(), id()));
+        assertEquals(Code.STATE_CONFLICT, duplicate.problem().code());
+        assertEquals(preview.taskId().value().toString(), duplicate.problem().location());
         runtime.confirmDetach(() -> CompletableFuture.completedFuture(org.panelweft.core.Results.ok(true)));
         restart();
-        assertEquals(TaskState.UNCERTAIN, ok(local.reconcile(session, preview.taskId(), 1)).state());
+        var changed = new CompletableFuture<Event>();
+        try (var observer = runtime.events().subscribe(runtime.session(), Set.of(Topic.TASK_CHANGED),
+                changed::complete)) {
+            assertEquals(TaskState.UNCERTAIN, ok(local.reconcile(session, preview.taskId(), 1)).state());
+            var event = changed.get(5, TimeUnit.SECONDS);
+            assertEquals(session, event.session());
+            assertEquals(preview.taskId(), event.task());
+        }
+        assertEquals(uncertain, evidence(preview.taskId()));
+        assertEquals(1, count("gen_task"));
         assertEquals(1, wire.posts.get());
         assertEquals(0, wire.gets.get());
         runtime.confirmDetach(() -> CompletableFuture.completedFuture(org.panelweft.core.Results.ok(true)));

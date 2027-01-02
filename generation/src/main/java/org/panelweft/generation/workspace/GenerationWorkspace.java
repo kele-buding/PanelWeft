@@ -16,6 +16,8 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
     final Session session;
     final LocalGeneration local;
     final Workbench host;
+    final GenerationJobs jobs;
+    private Subscription jobEvents;
     final AssetQueryService assets;
     final ResourceService resources;
     final GenerationRepository repository;
@@ -47,6 +49,13 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
         this.assets = assets;
         this.resources = resources;
         this.host = host;
+        jobs = new GenerationJobs(session, host, (id, live) -> transactions.read(session,
+                () -> GenerationStatus.Evidence.read(repository, session, id)).thenCompose(evidence -> {
+            if (evidence == null) return CompletableFuture.completedFuture(null);
+            if (!evidence.needsPlan()) return CompletableFuture.completedFuture(evidence.describe(live, null));
+            return updates.get(query(), evidence.task().planId()).handle((plan, error) ->
+                    evidence.describe(live, plan == null ? null : plan.value()));
+        }), this::runLater, this::refresh);
         this.projects = projects;
         this.commands = commands;
         plans = new PlanWorkflow(session, updates, assets, commands, projects, repository, transactions);
@@ -65,8 +74,21 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
         return transactions.read(session, () -> PlanCandidate.read(session, batch));
     }
 
-    /** A local review mark has no Core command to publish its change. */
-    public void reviewEvents(EventBus events) { reviewEvents = Objects.requireNonNull(events); }
+    /** Core delivers adoption, B publishes rejection. Both invalidate the original job. */
+    public void reviewEvents(EventBus events) {
+        reviewEvents = Objects.requireNonNull(events);
+        if (jobEvents != null) jobEvents.close();
+        jobEvents = events.subscribe(Optional.of(session),
+                Set.of(Topic.TASK_CHANGED, Topic.CANDIDATE_CHANGED, Topic.STEP_CHANGED),
+                event -> runLater(() -> jobs.changed(event)));
+    }
+
+    /** The host guards project handover even after the originating tab is gone. */
+    public boolean generationRunning() { return jobs.running(); }
+
+    public Optional<Location> jobLocation(JobView job) {
+        return jobs.owns(job) ? Optional.of(task(new TaskId(job.job()), null)) : Optional.empty();
+    }
 
     CompletionStage<Result<CandidateView>> reject(CandidateAdoption.Review review) {
         var write = adoption.reject(review);
@@ -212,6 +234,8 @@ public final class GenerationWorkspace implements TabProvider, ServiceSession, A
 
     @Override public void close() {
         closed = true;
+        if (jobEvents != null) jobEvents.close();
+        jobs.close();
         observers.clear();
         sources.clear();
         inputListeners.clear();
