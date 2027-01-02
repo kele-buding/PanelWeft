@@ -15,8 +15,8 @@ import org.panelweft.api.Support;
 
 /**
  * Connects safe capability checks, credential state and the capability cache. It never sends
- * creative content and never mutates service settings. A real service requires both current
- * credentials and a verified direct-single-image capability before dispatch can be allowed.
+ * creative content and never mutates service settings. A real service requires current
+ * credentials and documented direct-single-image support, including on catalog-less endpoints.
  */
 public final class ConnectionService {
     private final EndpointCapabilityCache capabilities;
@@ -67,9 +67,9 @@ public final class ConnectionService {
                                             Code.CREDENTIAL_UNAVAILABLE,
                                             "未设置可用凭据，无法测试连接"));
                         }
-                        CompletionStage<Result<ProviderCapabilities>> call;
+                        CompletionStage<Result<ProbeView>> call;
                         try {
-                            call = probe.probe(setting);
+                            call = probe.report(setting, clock);
                         } catch (RuntimeException failure) {
                             call = CompletableFuture.failedFuture(failure);
                         }
@@ -91,9 +91,8 @@ public final class ConnectionService {
                                 return new Result<ProbeView>(result.status(), null,
                                         result.problem());
                             }
-                            ProbeView view = new ProbeView(setting, clock.instant(),
-                                    result.value());
-                            if (!capabilities.publish(attempt, view)) {
+                            ProbeView view = result.value();
+                            if (!setting.equals(view.setting()) || !capabilities.publish(attempt, view)) {
                                 return ProviderResults.failed(Code.PROVIDER_UNAVAILABLE,
                                         "连接测试已被更新探测取代");
                             }

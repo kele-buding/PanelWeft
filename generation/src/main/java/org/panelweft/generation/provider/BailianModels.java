@@ -17,9 +17,9 @@ public final class BailianModels {
 
     private static final Map<String, BailianModelProfile> MODELS = Map.of(
             "wan2.7-image", new BailianModelProfile("wan2.7-image", CAPABILITIES,
-                    768L * 768L, 2048L * 2048L, 4, true, false, false, false, true, null),
+                    768L * 768L, 2048L * 2048L, 4, true, false, false, false, true, 9),
             "wan2.7-image-pro", new BailianModelProfile("wan2.7-image-pro", CAPABILITIES,
-                    768L * 768L, 4096L * 4096L, 4, true, false, false, false, true, null),
+                    768L * 768L, 4096L * 4096L, 4, true, false, false, false, true, 9),
             "qwen-image-3.0-pro", new BailianModelProfile("qwen-image-3.0-pro", CAPABILITIES,
                     512L * 512L, 2048L * 2048L, 6, true, true, true, true, false, 3));
 
@@ -31,6 +31,15 @@ public final class BailianModels {
 
     public static List<String> modelNames() {
         return List.of("wan2.7-image", "wan2.7-image-pro", "qwen-image-3.0-pro");
+    }
+
+    public static String displayName(String model) {
+        return switch (require(model).model()) {
+            case DEFAULT_MODEL -> "万相 2.7";
+            case "wan2.7-image-pro" -> "万相 2.7 Pro";
+            case "qwen-image-3.0-pro" -> "千问图像 3.0 Pro";
+            default -> model;
+        };
     }
 
     public static BailianModelProfile require(String model) {
