@@ -103,6 +103,8 @@
 | 回归 | GenerationMigrationTest 5、GenerationRuntimeTest 11、GenerationPlanIntegrationTest 50、CandidateAdoptionIntegrationTest 13 等。保留原有未知结果、并发采用与拒绝、过期反馈、独立步骤推进、任务复用和未决写入保护。 |
 | 架构与打包 | FrozenContractTest、ModuleBoundaryTest、Git 差异空白检查通过。`jdeps --print-module-deps core-api/target/core-api-*.jar` 仅 java.base。正式 lib 含 JNA，不含 test-support、JUnit 或 Surefire。正式 JAR 与 JDK 21 `jpackage --type app-image` 生成的 macOS 应用均通过 `--smoke`。 |
 
+[审查基线的 Windows 构建](https://github.com/kele-buding/PanelWeft/actions/runs/53264347846) 在逐文件检查测试凭据时遇到文件区域锁。现先断言项目正常关闭，再释放测试运行时，随后遍历整个临时目录，逐文件检查测试密钥。没有跳过锁文件、数据库或任何其他普通文件，也没有忽略读取异常。
+
 自审中修复了旧探测乱序、跨窗口失效、外部配置锁无限等待、损坏清理记录、原图目录符号链接和已登记图片签名参数保留。首次清理逻辑在 V1 旧库误查远程表，改为仅在真实任务成功登记后执行，保留原迁移断言。换图弹窗改为直接监听画格选择，防止首帧前选择丢失。实窗测试修正了未处理的草稿关闭确认，1280 × 800 场景按标题栏高度设置最小外框，仍严格检查实际尺寸。
 
 ## 实窗记录

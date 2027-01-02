@@ -246,6 +246,10 @@ class RealGenerationIntegrationTest {
         assertEquals(2, wire.posts.get());
         assertEquals(2, wire.gets.get());
         assertEquals(1, wire.probes.get());
+        // Windows enforces the project's exclusive file lock on readAllBytes too.
+        // Close cleanly before scanning every file, including the lock and final database.
+        ok(runtime.close(session));
+        runtime.close();
         try (var paths = Files.walk(root)) {
             for (var file : paths.filter(Files::isRegularFile).toList()) {
                 assertFalse(new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.ISO_8859_1)
