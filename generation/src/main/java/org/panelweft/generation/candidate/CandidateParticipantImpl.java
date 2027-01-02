@@ -133,6 +133,9 @@ public final class CandidateParticipantImpl
                 return CandidateResults.failed(Code.STATE_CONFLICT,
                         "候选登记时任务无法完成");
             }
+            // Only remote tasks own download records. V1/V2 local projects have no such table.
+            if (task.endpoint().mode() == org.panelweft.api.Mode.REAL)
+                repository.retireDownloadQuery(write.session(), item.candidate());
             return CandidateResults.ok(Unit.DONE);
         } catch (RuntimeException failure) {
             return CandidateResults.failed(Code.PERSISTENCE_ERROR, "候选登记核对失败");
