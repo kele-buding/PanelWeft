@@ -249,6 +249,25 @@ public final class CandidateWorkflow {
                 row.resourceId(), row.preparationId());
     }
 
+    /** Read-only proof for pre-V2 retained candidates. Never repairs, resubmits or acknowledges a receipt. */
+    public CompletionStage<Result<CandidateView>> verifyLegacyReceipt(Session session, CandidateRecord row) {
+        if (receipts == null || check == null || !committed(row) || row.resourceId() == null) {
+            return completed(CandidateResults.failed(Code.PERSISTENCE_ERROR, "旧版模拟候选缺少登记依据"));
+        }
+        var operation = row.retainOperationId();
+        var key = new OpKey(session.project(), Action.RETAIN, operation);
+        return receipts.receipt(new Query(session, UUID.randomUUID()), key).thenCompose(result -> {
+            if (result.status() != Status.OK || !key.equals(result.value().key())
+                    || result.value().outcome().status() != Status.OK
+                    || !matches(session, row.candidateId(), operation, result.value().outcome().value())) {
+                return completed(CandidateResults.unknown("旧版模拟候选登记回执待核对"));
+            }
+            return check.matches(new Write(session, operation, null, null, null), incoming(row))
+                    .thenCompose(valid -> valid ? view(session, row.candidateId())
+                            : completed(CandidateResults.unknown("旧版模拟候选与原登记请求不一致")));
+        });
+    }
+
     private CompletionStage<Result<CandidateView>> lookupRetain(Session session, CandidateRecord candidate,
             OperationId operation, Result<Receipt> expectedFailure) {
         if (receipts == null) return completed(CandidateResults.unknown("回执查询未配置，保留原操作号"));

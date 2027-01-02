@@ -221,7 +221,9 @@ final class ResourcesTree implements SidePanelHandle {
         var exact = asset.current();
         String action = switch (asset.kind()) {
             case IMAGE -> "预览图片";
-            case FRAME -> "预览与追加手修稿";
+            case FRAME -> host.registered(View.FRAME) ? "查看画格与重绘" : "预览与追加手修稿";
+            case PAGE -> host.registered(View.PAGE) ? "编辑页面" : "查看版本详情";
+            case SHOT -> "打开分镜";
             case NOVEL -> "编辑原文与章节";
             case CHARACTER, SCENE, PROP -> "编辑设定";
             default -> "查看版本详情";
@@ -232,9 +234,17 @@ final class ResourcesTree implements SidePanelHandle {
                 item("依赖追溯", Icon.STACK, () -> navigate(View.TRACE, exact)),
                 item("查看版本历史", Icon.HISTORY, () -> navigate(View.HISTORY, exact)),
                 item("查看相关变更", Icon.REVIEW, () -> navigate(View.IMPACT, exact)));
-        if (host.registered(View.LIBRARY) && asset.kind() != Kind.FRAME && asset.kind() != Kind.IMAGE) {
+        if (asset.kind() == Kind.SHOT && host.registered(View.GENERATE)) {
+            var generate = item("从此分镜生成画格 · V" + asset.currentVersionNumber(), Icon.GENERATE,
+                    () -> navigate(View.GENERATE, exact));
+            generate.setDisable(!asset.ability().selectable() || !asset.ability().readable());
+            menu.getItems().add(1, generate);
+        }
+        if (host.registered(View.LIBRARY) && asset.kind() != Kind.IMAGE
+                && (asset.kind() != Kind.FRAME || host.registered(View.FRAME))) {
             menu.getItems().addAll(new SeparatorMenuItem(),
-                    item("在资产管理中查看", Icon.FOLDER, () -> navigate(View.LIBRARY, exact)));
+                    item(asset.kind() == Kind.FRAME ? "在资产管理中追加手修稿" : "在资产管理中查看",
+                            Icon.FOLDER, () -> navigate(View.LIBRARY, exact)));
         }
         return menu;
     }

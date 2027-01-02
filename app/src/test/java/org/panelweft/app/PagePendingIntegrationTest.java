@@ -258,6 +258,11 @@ class PagePendingIntegrationTest {
         }
         var record = recorded(new OpKey(session.project(), Action.ORDER_PAGES, id), mark, Status.OK);
         assertEquals(session.project().value(), record.subject());
+        assertTrue(PendingPanel.BusinessRoute.owns(record.key().action()));
+        var target = value(PendingPanel.BusinessRoute.resolve(session, record, null));
+        assertEquals(EvidenceViews.at(org.panelweft.ui.View.PAGE, session, null), target);
+        assertNull(await(RouteChecks.check(runtime, target)));
+        assertEquals(List.of(record), pending());
         assertTrue(read(mark.draft()).isEmpty());
         var later = new PageOrder(editing.revision() + 1, editing.members());
         var newer = value(editing.drafts().store(session, later));

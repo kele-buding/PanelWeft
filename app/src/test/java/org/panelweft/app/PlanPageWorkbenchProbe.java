@@ -35,10 +35,10 @@ import static org.panelweft.app.EvidenceProbe.ok;
 import static org.panelweft.app.LifecycleProbe.*;
 import static org.panelweft.app.RedesignProbe.change;
 
-/** Desktop-only plan handoff probe. The production shell stays unchanged. */
+/** Inject interrupted replacements in isolation, then reopen in the production workbench. */
 public final class PlanPageWorkbenchProbe {
     private enum Scenario {
-        STILL_BLOCKED, BEFORE_FEEDBACK, AFTER_FEEDBACK, DONE;
+        ADOPTION, STILL_BLOCKED, BEFORE_FEEDBACK, AFTER_FEEDBACK, DONE;
 
         boolean lostReply() { return this == BEFORE_FEEDBACK || this == DONE; }
     }
@@ -86,6 +86,17 @@ public final class PlanPageWorkbenchProbe {
         var editor = new PageEditService(runtime.queries(), runtime.structures(), runtime.commands(), runtime.drafts());
         host.register(evidence.navigation(), evidence.panels(), List.of(new StartViews(runtime, host), evidence,
                 new PageTabProvider(editor, runtime.queries(), runtime.resources(), host, tools, 800, 5000, plans)));
+        show();
+    }
+
+    private PlanPageWorkbenchProbe(ProjectRuntime runtime) {
+        host = new FxWorkbench(runtime);
+        runtime.onLeave(host::prepareLeave, host::refreshSession);
+        EvidenceViews.install(runtime, host);
+        show();
+    }
+
+    private void show() {
         var scene = new Scene(host.root(), 1440, 900);
         scene.getStylesheets().add(Objects.requireNonNull(getClass().getResource("workbench.css")).toExternalForm());
         stage.setScene(scene);
@@ -352,22 +363,83 @@ public final class PlanPageWorkbenchProbe {
         verifySaved(runtime, page, prior.replacement(), prior.keep());
     }
 
+    private Button recoveryButton(OpKey key) {
+        var row = host.root().lookupAll(".pending-row").stream()
+                .filter(item -> key.equals(item.getUserData())).findFirst().orElse(null);
+        if (row == null) return null;
+        var buttons = row.lookupAll(".button");
+        check(buttons.size() == 1, "Expected one business handoff without generic ACK");
+        var open = (Button) buttons.iterator().next();
+        check((key.action() == Action.ADOPT ? "打开候选" : "打开页面").equals(open.getText()),
+                "Unexpected generic action on pending operation");
+        return open;
+    }
+
+    private Location openPending(OpKey key) throws Exception {
+        await(() -> {
+            var open = recoveryButton(key);
+            return open != null && !open.isDisabled();
+        });
+        change(() -> recoveryButton(key).fire());
+        await(() -> host.tabs().getSelectionModel().getSelectedItem() != null);
+        return fx(() -> ((WorkspaceTab) host.tabs().getSelectionModel().getSelectedItem().getUserData()).location());
+    }
+
+    private void fromInbox(ProjectRuntime runtime, Interrupted prior, Location page, Scenario scenario) throws Exception {
+        var target = openPending(prior.failure().key());
+        check(scenario == Scenario.DONE ? target.view() == View.PAGE && target.plan() == null
+                && target.exact() == null && page.asset().equals(target.asset()) : target.equals(page),
+                "Inbox opened the wrong replacement context");
+        prior.verify(runtime, false);
+    }
+
+    private Button reviewCandidate() {
+        return host.root().lookupAll(".button").stream().filter(n -> n instanceof Button b
+                && "核对原操作".equals(b.getText()) && !b.isDisabled()).map(Button.class::cast).findFirst().orElse(null);
+    }
+
+    private static void reopenAdoption(Path home, GenerationSource source, Receipt saved) throws Exception {
+        try (var runtime = ProjectRuntime.production(home.resolve("index"))) {
+            var session = ok(runtime.open(null, null, home.resolve("story"))).session();
+            var probe = fx(() -> new PlanPageWorkbenchProbe(runtime));
+            try {
+                var owner = probe.openPending(saved.key());
+                check(owner.view() == View.CANDIDATE && owner.session().equals(session)
+                        && owner.candidate().equals(source.candidate()) && owner.task().equals(source.task()),
+                        "Inbox selected a different candidate");
+                await(() -> probe.reviewCandidate() != null);
+                check(ok(runtime.pending(runtime.session())).stream().anyMatch(p -> p.key().equals(saved.key())),
+                        "Opening a candidate acknowledged adoption early");
+                change(() -> probe.reviewCandidate().fire());
+                await(() -> probe.recoveryButton(saved.key()) == null && probe.host.root().lookup("#candidate-open") != null);
+                check(ok(runtime.pending(runtime.session())).stream().noneMatch(p -> p.key().equals(saved.key())),
+                        "Original adoption still pending");
+                var version = saved.versions().getFirst();
+                var result = ok(runtime.queries().detail(new Query(session, UUID.randomUUID()), version.saved()));
+                check(result.info().current().equals(version.saved()) && result.info().versionNumber() == version.versionNumber(),
+                        "Recovery duplicated or replaced the original frame");
+                System.out.println("PASS ADOPT restart, original task and candidate, explicit business delivery");
+            } finally {
+                change(() -> { probe.host.close(); probe.stage.hide(); });
+            }
+        }
+    }
+
     private static void reopen(Path home, Interrupted prior, Path out, Scenario scenario) throws Exception {
-        var module = new Module();
         var project = home.resolve("story");
-        try (var runtime = ProjectRuntime.assemble(home.resolve("index"), module)) {
+        try (var runtime = ProjectRuntime.production(home.resolve("index"))) {
             var session = ok(runtime.open(null, null, project)).session();
             var old = prior.page();
             check(!session.equals(old.session()), "Old session reused");
             var page = new Location(View.PAGE, session, old.asset(), old.exact(), null, null,
                     null, null, null, null, old.plan(), old.step());
-            var plans = new PlanWorkflow(session, runtime.plans(), runtime.queries(), runtime.commands(), runtime,
-                    new GenerationRepository(), module.tx);
-            var probe = fx(() -> new PlanPageWorkbenchProbe(runtime, plans, runtime.commands()));
+            var probe = fx(() -> new PlanPageWorkbenchProbe(runtime));
             try {
                 change(() -> probe.host.themes().set(scenario == Scenario.BEFORE_FEEDBACK ? Theme.LIGHT : Theme.DARK));
                 var screenshot = out.resolve("plan-history-" + scenario.name() + ".png");
+                probe.fromInbox(runtime, prior, page, scenario);
                 probe.confirmHistory(runtime, prior, page, project, screenshot, scenario);
+                await(() -> probe.recoveryButton(prior.failure().key()) == null);
             } finally {
                 change(() -> { probe.host.close(); probe.stage.hide(); });
             }
@@ -409,6 +481,11 @@ public final class PlanPageWorkbenchProbe {
             ok(runtime.acknowledge(runtime.session(), retained, Status.OK));
             var saved = adoption.adopt(review, "甲 · 远眺", "更新袖章").toCompletableFuture().get(15, TimeUnit.SECONDS);
             check(saved.outcome().status() == Status.OK, "No adopted frame");
+            if (scenario == Scenario.ADOPTION) {
+                ok(runtime.close(session));
+                reopenAdoption(home, candidate.source(), saved.outcome().value());
+                return;
+            }
             check(adoption.acknowledge(saved).toCompletableFuture().get(10, TimeUnit.SECONDS), "No adoption ACK");
             var page = new Location(View.PAGE, session, demo.page().asset(), demo.page(), null, null,
                     null, null, null, null, plan, story.replace.id());

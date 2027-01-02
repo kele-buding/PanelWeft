@@ -134,6 +134,10 @@ final class TasksTab extends StudioTab {
             } else if ("STARTED".equals(row.attempt().feedbackState())) {
                 body.getChildren().add(wrap("原请求未发送，执行位已释放。步骤仍有效时可继续，失效时请回到关联计划重新规划。"));
             }
+            if (task.endpoint().mode() == Mode.REAL && !local.supportsReal()) {
+                body.getChildren().add(wrap("当前仅支持本地模拟，不能继续真实请求。"));
+                return;
+            }
             actions.getItems().add(Ui.button("继续原任务", Icon.PLAY, () ->
                     confirm("继续已确认的原请求", service(task.endpoint()) + " · " + output(task.parameters())
                             + "\n将按本页原提示词和版本启动步骤。"
@@ -150,7 +154,7 @@ final class TasksTab extends StudioTab {
                         AttemptRecord.RemoteOutcome.CANCELLED).contains(row.attempt().remoteOutcome())) {
             actions.getItems().add(Ui.button("核对失败反馈", Icon.PLAN, () -> run(studio.plans.reconcileFailed(taskId))));
         }
-        if (row.remote() && row.candidate().state() == CandidateRecord.State.EXPECTED
+        if (local.supportsReal() && row.remote() && row.candidate().state() == CandidateRecord.State.EXPECTED
                 && task.state() == TaskState.RUNNING) {
             actions.getItems().add(Ui.button("恢复下载", Icon.IMAGE, () ->
                     confirm("恢复原图", "将联网重新下载已返回的原图，不重新推理。", () ->

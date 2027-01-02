@@ -3,6 +3,8 @@ package org.panelweft.app;
 import java.util.*;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
+import org.panelweft.generation.page.*;
+import org.panelweft.generation.plan.PlanWorkflow;
 import org.panelweft.editor.app.AssetEditorModule;
 import org.panelweft.editor.ui.contribution.LibraryNavigation;
 import org.panelweft.editor.ui.contribution.ProjectToolPaneProvider;
@@ -22,12 +24,32 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
             bundle.toolPanes().stream().filter(p -> !ProjectToolPaneProvider.KEY.equals(p.key())).forEach(panels::add);
             var tabs = new ArrayList<TabProvider>(List.of(new StartViews(runtime, host), evidence));
             for (var provider : bundle.tabs()) tabs.add(withoutProjects(provider));
-            host.register(evidence.navigation(library), panels, tabs);
+            var navigation = new ArrayList<>(evidence.navigation(library));
+            runtime.workspace(host).ifPresent(studio -> {
+                navigation.replaceAll(entry -> "generation.tasks".equals(entry.key()) ? studio.navigation() : entry);
+                panels.add(studio.panel());
+                panels.add(panel("generation.layout", View.PAGE, scope -> new PagesPanel(runtime, host, scope)));
+                tabs.add(studio);
+                tabs.add(evidence.pages(studio.plans()));
+                host.bind(studio);
+            });
+            host.register(navigation, panels, tabs);
             host.onDispose(module::dispose);
         } catch (RuntimeException failure) {
             module.dispose();
             throw failure;
         }
+    }
+
+    private PageTabProvider pages(PlanWorkflow plans) {
+        var editor = new PageEditService(runtime.queries(), runtime.structures(), runtime.commands(), runtime.drafts());
+        var tools = new PageTools(
+                new ReplacementService(runtime.queries(), runtime.dependencies(), runtime.commands()),
+                new PageOrderService(runtime.structures(), runtime.drafts()),
+                new ExportPreflightService(runtime.queries(), runtime.resources()),
+                new ExportService(runtime.platform(), runtime.resources()), runtime.commands(),
+                runtime.drafts(), runtime.projects());
+        return new PageTabProvider(editor, runtime.queries(), runtime.resources(), host, tools, 800, 5000, plans);
     }
 
     private static TabProvider withoutProjects(TabProvider provider) {

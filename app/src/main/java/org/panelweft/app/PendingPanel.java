@@ -1,6 +1,7 @@
 package org.panelweft.app;
 
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -20,6 +21,9 @@ import org.panelweft.api.Receipt;
 import org.panelweft.api.Result;
 import org.panelweft.api.Session;
 import org.panelweft.api.Status;
+import org.panelweft.api.TaskId;
+import org.panelweft.core.Results;
+import org.panelweft.generation.plan.PlanWorkflow;
 import org.panelweft.ui.Icon;
 import org.panelweft.ui.Ui;
 import org.panelweft.ui.LatestRequest;
@@ -34,6 +38,7 @@ final class PendingPanel extends ScrollPane {
     private final Runnable delivered;
     private final VBox rows = new VBox(4);
     private long generation;
+    private PlanWorkflow plans;
 
     private final Consumer<Location> recover;
     private final javafx.animation.PauseTransition recheck =
@@ -70,6 +75,25 @@ final class PendingPanel extends ScrollPane {
 
     void editorChanged() {
         if (!claimed.isEmpty()) recheck.playFromStart();
+    }
+
+    void bind(PlanWorkflow plans) {
+        this.plans = plans;
+        runtime.onDelivered((owner, key) -> Platform.runLater(() -> {
+            if (this.plans != plans || runtime.session().filter(owner::equals).isEmpty()) return;
+            if (rows.getChildren().removeIf(row -> key.equals(row.getUserData()))) delivered();
+        }));
+    }
+
+    void close() {
+        if (plans != null) runtime.onDelivered((owner, key) -> {});
+        plans = null;
+        clear();
+    }
+
+    private void delivered() {
+        setVisible(!rows.getChildren().isEmpty());
+        delivered.run();
     }
 
     void clear() {
@@ -157,9 +181,17 @@ final class PendingPanel extends ScrollPane {
         button.setMinWidth(Button.USE_PREF_SIZE);
         button.setDisable(true);
         var row = Ui.row(12, title, detail, button);
+        row.setUserData(key);
         row.getStyleClass().add("pending-row");
         row.setMinWidth(0);
         rows.getChildren().add(row);
+
+        // The business owner must first bind the result, and for failed plan writes may
+        // also have to verify a durable feedback operation. Never install the generic ACK.
+        if (BusinessRoute.owns(key.action())) {
+            business(scope, operation, ticket, detail, button);
+            return;
+        }
 
         var delivery = new ReceiptDelivery(scope, key, runtime.projects(), runtime.commands(),
                 Platform::runLater, () -> valid(scope, ticket));
@@ -234,9 +266,7 @@ final class PendingPanel extends ScrollPane {
             delivery.deliver(result -> button.setText("确认中…")).thenAccept(ok -> {
                 if (!valid(scope, ticket)) return;
                 if (ok) {
-                    rows.getChildren().remove(row);
-                    setVisible(!rows.getChildren().isEmpty());
-                    delivered.run();
+                    if (rows.getChildren().remove(row)) delivered();
                 } else {
                     button.setText("重试确认");
                     button.setGraphic(Icon.REFRESH.node());
@@ -244,6 +274,57 @@ final class PendingPanel extends ScrollPane {
                 }
             });
         });
+    }
+
+    static final class BusinessRoute {
+        private BusinessRoute() {}
+
+        static boolean owns(Action action) {
+            return action == Action.ADOPT || action == Action.REPLACE_SLOTS || action == Action.ORDER_PAGES;
+        }
+
+        static CompletionStage<Result<Location>> resolve(Session session, PendingOperation item, PlanWorkflow plans) {
+            if (!session.project().equals(item.key().project())) {
+                return CompletableFuture.completedFuture(Results.fail(Code.SESSION_INVALID));
+            }
+            if (item.key().action() == Action.ADOPT) {
+                return CompletableFuture.completedFuture(Results.ok(new Location(View.CANDIDATE, session,
+                        null, null, null, null, null, null, new TaskId(item.subject()), item.candidate(), null, null)));
+            }
+            if (item.key().action() == Action.REPLACE_SLOTS && plans != null) {
+                return plans.pageWrites().recoveryPage(item);
+            }
+            if (item.key().action() == Action.ORDER_PAGES && item.asset() == null && item.submitted() != null
+                    && session.project().value().equals(item.subject())) {
+                return CompletableFuture.completedFuture(Results.ok(EvidenceViews.at(View.PAGE, session, null)));
+            }
+            return CompletableFuture.completedFuture(Results.fail(Code.STATE_CONFLICT));
+        }
+    }
+
+    private void business(Optional<Session> scope, PendingOperation item, long ticket, Label detail, Button button) {
+        boolean adoption = item.key().action() == Action.ADOPT;
+        button.setText(adoption ? "打开候选" : "打开页面");
+        button.setGraphic(Icon.ARROW.node());
+        if (scope.isEmpty() || plans == null) {
+            detail.setText("业务工作区未就绪，保留待核对。");
+            return;
+        }
+        BusinessRoute.resolve(scope.get(), item, plans).whenCompleteAsync((reply, error) -> {
+            if (!valid(scope, ticket)) return;
+            if (error != null || reply == null || reply.status() != Status.OK) {
+                detail.setText(reply == null ? "无法核实归属，保留待核对。" : reply.problem().message());
+                return;
+            }
+            var target = reply.value();
+            detail.setText(adoption ? "在候选中选择「核对原操作」"
+                    : item.key().action() == Action.ORDER_PAGES ? "在排版中选择「页序」核对结果"
+                    : target.plan() == null ? "在原页面选择「逐格换图」核对结果" : "在计划页面选择「核对原换图」");
+            button.setOnAction(e -> {
+                if (valid(scope, ticket)) recover.accept(target);
+            });
+            button.setDisable(false);
+        }, Platform::runLater);
     }
 
     private boolean claimedByEditor(PendingOperation operation, Label detail) {

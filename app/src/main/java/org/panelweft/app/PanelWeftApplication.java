@@ -67,6 +67,12 @@ public final class PanelWeftApplication extends Application {
             if (!host.registered(View.EDIT) || !host.registered(View.LIBRARY)) {
                 throw new IllegalStateException("资产编辑器未完成注册");
             }
+            for (var route : java.util.List.of(View.GENERATE, View.FRAME, View.TASK, View.CANDIDATE, View.PAGE)) {
+                if (!host.registered(route)) throw new IllegalStateException("缺少业务入口 " + route);
+            }
+            for (var id : java.util.List.of("#nav-generate", "#nav-page")) {
+                if (host.root().lookup(id).isDisabled()) throw new IllegalStateException("导航未启用 " + id);
+            }
             var tabs = host.tabs();
             if (launcher.isShowing() || tabs.getTabs().size() != 1
                     || !(tabs.getTabs().getFirst().getUserData() instanceof OverviewTab)) {

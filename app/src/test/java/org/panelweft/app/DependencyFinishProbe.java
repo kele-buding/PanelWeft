@@ -13,6 +13,7 @@ import org.panelweft.api.Write;
 import org.panelweft.api.Trace;
 import org.panelweft.editor.ui.LibraryTab;
 import org.panelweft.ui.Typography;
+import org.panelweft.ui.View;
 
 import static org.panelweft.app.EvidenceProbe.*;
 import static org.panelweft.app.LifecycleProbe.*;
@@ -139,6 +140,8 @@ public final class DependencyFinishProbe {
         check(fx(() -> Math.abs(split.getDividerPositions()[0] - resized) < .01), "Manual path height lost");
         press("#trace-edit-selected");
         var frame = first.path().getFirst().output();
+        until(() -> active(project).location().view() == View.FRAME && frame.equals(active(project).location().exact()));
+        press("#frame-library");
         until(() -> active(project) instanceof LibraryTab library && library.controller().detail().detail() != null
                 && frame.equals(library.controller().detail().detail().info().ref()));
         change(() -> project.host().tabs().getSelectionModel().select(graphTab));

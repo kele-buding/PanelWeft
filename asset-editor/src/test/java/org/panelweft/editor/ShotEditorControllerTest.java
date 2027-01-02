@@ -84,6 +84,34 @@ class ShotEditorControllerTest {
     }
 
     @Test
+    void generationUsesTheSelectedPublishedVersionAndNeverAnAutosavedDraft() {
+        var original = seedShot("进站", "闸机", "", "", List.of());
+        var second = seedShot("检票", "检票口", "", "", List.of());
+        flows.setShotOrder(List.of(original, second));
+        var controller = open(original);
+        assertEquals(original, controller.generationSource().value());
+        var row = controller.state().selectedLocal();
+        assertEquals(Status.OK, controller.onDescriptionChanged(row, "检票口特写").status());
+        ui.fireAll();
+        assertNotNull(drafts.stored(row));
+        assertTrue(controller.generationSource().problem().message().contains("先保存"));
+        controller.selectRow(controller.state().rows().getLast().local());
+        assertEquals(second, controller.generationSource().value());
+        controller.selectRow(row);
+        assertEquals(Status.OK, join(controller.save()).status());
+        var published = flows.current(original.asset());
+        assertNotEquals(original, published);
+        assertEquals(published, controller.generationSource().value());
+        assertEquals(Status.OK, controller.addShot().status());
+        assertEquals(Status.FAILED, controller.generationSource().status());
+        controller.close();
+        var history = open(original);
+        assertTrue(history.readOnly());
+        assertEquals(original, history.generationSource().value());
+        history.close();
+    }
+
+    @Test
     void newShotsEnterGlobalOrderAndSaveBindsFormalRefs() {
         Ref scriptV1 = flows.seedScript("第一话 初到", "剧情", "", "", List.of());
         Ref scriptV2 = flows.revise(scriptV1, "第一话 初到", new TextContent("剧情二", "", ""), List.of());

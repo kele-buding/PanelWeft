@@ -246,7 +246,7 @@ final class PlanTab extends EvidenceTab {
         var change = flat("影响记录", Icon.CLOCK, () -> open(View.IMPACT, step.spec().base()));
         var action = Ui.button(next(step), Icon.ARROW, () -> handoff(step));
         action.getStyleClass().add("primary");
-        action.setDisable(step.state() == StepState.WAITING);
+        action.setDisable(step.state() == StepState.WAITING || deferredGeneration(step));
         compact(690, history, graph, change);
         inspector.getChildren().add(line(asset(target), Ui.spacer(), history, graph, change, action));
         if (step.message() != null) {
@@ -277,7 +277,15 @@ final class PlanTab extends EvidenceTab {
         }
     }
 
+    // Installing the ordinary generation provider must not enable new plan dispatches.
+    // A bound task still has its original inspection and recovery routes.
+    private boolean deferredGeneration(Step step) {
+        return host.generationPlans() != null && step.spec().work() == Work.GENERATE
+                && step.task() == null && step.state() == StepState.READY;
+    }
+
     private String next(Step step) {
+        if (deferredGeneration(step)) return "计划生成暂未开放";
         if (step.state() == StepState.DONE) return "查看正式结果";
         if (step.state() == StepState.WAITING) return "等待前置";
         if (step.task() == null && step.state() == StepState.BLOCKED && step.spec().work() == Work.GENERATE) {
@@ -296,9 +304,14 @@ final class PlanTab extends EvidenceTab {
     }
 
     private void handoff(Step step) {
-        if (deliveryBusy()) return;
+        if (deliveryBusy() || deferredGeneration(step)) return;
         if (step.result() != null) { open(View.HISTORY, step.result()); return; }
-        if (step.spec().work() == Work.REPLACE) { replace(step); return; }
+        if (step.spec().work() == Work.REPLACE) {
+            // Only the page owner persists V5 origin evidence before an existing swap step.
+            if (host.generationPlans() != null) route(View.PAGE, step, step.spec().base());
+            else replace(step);
+            return;
+        }
         if (step.task() != null) { route(View.TASK, step, null); return; }
         if (step.spec().work() == Work.GENERATE && step.state() == StepState.BLOCKED) {
             open(View.IMPACT, step.spec().base());
@@ -421,6 +434,24 @@ final class PlanTab extends EvidenceTab {
                 || !shot.equals(task.shot()) || step.attempt() != task.attempt()) {
             failed(Code.STATE_CONFLICT);
             return;
+        }
+        var workflow = host.generationPlans();
+        if (workflow != null) {
+            var recovery = switch (task.state()) {
+                case SUCCEEDED -> task.available() > 0 ? workflow.ready(task.task()) : null;
+                case FAILED, CANCELLED -> workflow.reconcileFailed(task.task());
+                default -> null;
+            };
+            if (recovery != null) {
+                // B owns the durable original FEEDBACK identity. A lost reply is not a new fact.
+                recovery.whenCompleteAsync((answer, error) -> {
+                    if (!visible || !alive() || plan != seen || !step.spec().id().equals(focus)) return;
+                    if (error != null || answer == null) failed(Code.PERSISTENCE_ERROR);
+                    else if (answer.status() != Status.OK) status.setText(answer.problem().message());
+                    else refresh();
+                }, Platform::runLater);
+                return;
+            }
         }
         switch (task.state()) {
             case SUCCEEDED -> {

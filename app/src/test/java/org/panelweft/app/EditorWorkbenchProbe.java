@@ -96,7 +96,8 @@ public final class EditorWorkbenchProbe {
         pictures(project.stage());
         size(project.stage(), 1280, 800);
         check(fx(() -> selected(project.stage(), "library") && project.host().registered(View.EDIT)
-                && project.host().registered(View.LIBRARY) && !project.host().registered(View.GENERATE)
+                && project.host().registered(View.LIBRARY) && project.host().registered(View.GENERATE)
+                && project.host().registered(View.PAGE)
                 && project.stage().getScene().lookup("#nav-projects") == null), "Module assembly");
     }
 

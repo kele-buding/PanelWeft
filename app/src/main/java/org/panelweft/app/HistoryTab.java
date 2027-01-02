@@ -20,8 +20,7 @@ final class HistoryTab extends VersionTab {
     private final Button more = flat("加载更多", Icon.MORE, this::more);
     private final Button switchTo = flat("切为当前", Icon.CHECK, () -> pointer(false));
     private final Button restore = flat("恢复另存", Icon.UNDO, () -> pointer(true));
-    private final Button openVersion = flat("打开所选版本", Icon.FILE, () -> open(
-            this.detail != null && !EditorRoutes.editable(this.detail.kind()) ? View.LIBRARY : View.EDIT, this.selected));
+    private final Button openVersion = flat("打开所选版本", Icon.FILE, () -> open(versionView(), this.selected));
     private final Button trace = flat("依赖追溯", Icon.STACK, () -> open(View.TRACE, this.selected));
     private final Button compare = flat("对照", Icon.LEFT, this::compare);
     private final ComboBox<VersionInfo> left = picker("左侧版本");
@@ -278,14 +277,24 @@ final class HistoryTab extends VersionTab {
         }, this::readError);
     }
 
+    private View versionView() {
+        if (detail == null) return null;
+        return switch (detail.kind()) {
+            case FRAME -> host.registered(View.FRAME) ? View.FRAME : View.LIBRARY;
+            case PAGE -> View.PAGE;
+            case IMAGE -> View.LIBRARY;
+            default -> EditorRoutes.editable(detail.kind()) ? View.EDIT : null;
+        };
+    }
+
     private void enable() {
         boolean busy = summary == null || deliveryBusy() || checkingUsage;
         toggle.setDisable(busy || (formal.isSelected() && detail == null));
         compare.setDisable(busy || left.getValue() == null || right.getValue() == null || Objects.equals(first, second));
         trace.setDisable(detail == null);
-        boolean opens = detail != null && (EditorRoutes.editable(detail.kind())
-                || detail.kind() == Kind.IMAGE || detail.kind() == Kind.FRAME);
-        openVersion.setVisible(opens && host.registered(View.EDIT));
+        var destination = versionView();
+        boolean opens = destination != null && host.registered(destination);
+        openVersion.setVisible(opens);
         openVersion.setManaged(openVersion.isVisible());
         openVersion.setDisable(busy || !opens || !detail.info().ability().readable());
         boolean locked = busy || detail == null || selected.equals(summary.current()) || !detail.info().ability().readable();

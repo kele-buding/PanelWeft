@@ -6,6 +6,8 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -96,6 +98,59 @@ class GenerationRuntimeTest {
             assertEquals(1, b.posts.get());
             assertEquals(2, b.count("gen_task"));
             assertEquals(1, b.count("gen_call"));
+        }
+    }
+
+    @Test void i09ProductionRuntimeKeepsUncertaintyAndResumesTheOriginalPreviewOnRefusal() throws Exception {
+        // Simulate an earlier interrupted provider using a controlled transport, then reopen offline.
+        TaskId task;
+        Ref shot;
+        ProjectId project;
+        try (var source = new Binding(root)) {
+            source.post = () -> CompletableFuture.failedFuture(new TimeoutException());
+            var previous = source.preview("原远端任务", source.real);
+            task = previous.taskId();
+            shot = source.shot;
+            project = source.project;
+            assertEquals(Status.UNKNOWN, await(source.local.generate(previous, id())).status());
+            assertEquals(1, source.posts.get());
+            source.detachConsent = true;
+            value(source.runtime.close(source.session()));
+        }
+        try (var runtime = ProjectRuntime.production(root.resolve("catalog"))) {
+            var session = value(runtime.open(null, project, root.resolve("project"))).session();
+            var module = runtime.localGeneration().orElseThrow();
+            var local = value(module.execute(session, instance -> completedFuture(ok(instance))));
+            assertFalse(local.supportsReal());
+            var asked = new AtomicInteger();
+            runtime.confirmDetach(() -> completedFuture(ok(asked.incrementAndGet() == 2)));
+            var changes = new LinkedBlockingQueue<Event>();
+            try (var subscription = runtime.events().subscribe(runtime.session(),
+                    Set.of(Topic.TASK_CHANGED), changes::add)) {
+                assertEquals(TaskState.UNCERTAIN, value(module.reconcile(session, task, 1)).state());
+                assertEquals(task, changes.poll(5, TimeUnit.SECONDS).task());
+                var route = new Location(View.GENERATE, session, shot.asset(), shot, null,
+                        null, null, null, null, null, null, null);
+                var preview = value(local.preview(route, new GenerationDraft(new TaskId(randomUUID()), List.of(),
+                        null, "静海", new Parameters(1, null, null, null), MOCK.endpoint().id())));
+                assertTrue(LocalGeneration.needsDetachConfirmation(await(runtime.close(session))));
+                assertEquals(1, asked.get());
+                assertSame(local, value(module.execute(session, instance -> completedFuture(ok(instance)))));
+                var candidate = value(local.generate(preview, id()));
+                assertEquals(preview.taskId(), changes.poll(5, TimeUnit.SECONDS).task());
+                assertEquals(preview.taskId(), candidate.source().task());
+                assertEquals(1, local.calls());
+                assertEquals(TaskState.UNCERTAIN, value(local.status(task)).state());
+                value(runtime.close(session));
+                assertEquals(2, asked.get());
+            }
+            var next = value(runtime.open(null, project, root.resolve("project"))).session();
+            var reopened = value(module.execute(next, instance -> completedFuture(ok(instance))));
+            assertNotSame(local, reopened);
+            assertEquals(TaskState.UNCERTAIN, value(module.reconcile(next, task, 1)).state());
+            assertEquals(0, reopened.calls());
+            runtime.confirmDetach(() -> completedFuture(ok(true)));
+            value(runtime.close(next));
         }
     }
 

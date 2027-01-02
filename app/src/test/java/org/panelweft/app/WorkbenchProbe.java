@@ -72,6 +72,8 @@ public final class WorkbenchProbe {
                 var next = (Button) node(stage, "#nav-graph");
                 var current = (Button) node(stage, "#nav-library");
                 var disabled = (Button) node(stage, "#nav-generate");
+                check(!disabled.isDisabled(), "Generation must be available");
+                disabled.setDisable(true); // Exercise fallback styling even in the fully assembled window.
                 var hover = javafx.css.PseudoClass.getPseudoClass("hover");
                 var previous = next.getPseudoClassStates().contains(hover);
                 try {
@@ -83,6 +85,7 @@ public final class WorkbenchProbe {
                             && disabled.isDisabled() && disabled.getOpacity() < current.getOpacity(),
                             "Hover, active and disabled activity styles " + theme);
                 } finally {
+                    disabled.setDisable(false);
                     next.pseudoClassStateChanged(hover, previous);
                 }
             });
@@ -149,11 +152,11 @@ public final class WorkbenchProbe {
             var project = (Button) node(stage, "#project-home");
             check(project.getGraphic() != null && project.getText().equals(sample.context().project().name())
                     && project.getTooltip().getText().contains("返回项目概览"), "Missing project entry");
-            check(stage.getScene().lookup("#nav-overview") == null && stage.getScene().lookup("#nav-theme") == null,
+            check(stage.getScene().lookup("#nav-overview") == null && stage.getScene().lookup("#nav-theme") != null,
                     "Legacy activity");
             for (var id : List.of("generate", "page")) {
                 var b = (Button) node(stage, "#nav-" + id);
-                check(b.isDisabled() && b.getTooltip().getText().contains("未接入"), "Unregistered module " + id);
+                check(!b.isDisabled() && !b.getTooltip().getText().contains("未接入"), "Unregistered module " + id);
             }
         });
         activityStyles();
@@ -166,7 +169,7 @@ public final class WorkbenchProbe {
         asset("甲·远眺");
         var tree = fx(() -> tree("asset"));
         var row = fx(() -> tree.getSelectionModel().getSelectedItem());
-        for (String id : List.of("graph", "impact", "plan", "library")) switchTo(id);
+        for (String id : List.of("graph", "impact", "plan", "generate", "page", "library")) switchTo(id);
         check(fx(() -> selectedTab() == home && tree("asset") == tree && search("asset").equals("甲·远眺")
                 && row == tree.getSelectionModel().getSelectedItem()), "Lost tree state or overview");
         switchTo("graph");

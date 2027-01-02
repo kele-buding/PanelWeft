@@ -150,8 +150,11 @@ final class OperationRepository {
     }
 
     static List<PendingOperation> pending(ProjectId project) {
+        // A replacement without B's origin may be a legacy plan write, not an ordinary swap.
+        // Expose the existing step through the action-specific subject without rewriting history.
         return sql().query("""
-                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded,batch_id,resource_id,subject_id,candidate_id
+                SELECT action,operation_id,draft_id,edit_seq,asset_id,status,recorded,batch_id,resource_id,
+                       CASE WHEN action='REPLACE_SLOTS' THEN coalesce(subject_id,step_id) ELSE subject_id END,candidate_id
                 FROM operation WHERE delivered=0 AND action<>'CREATE_PROJECT' AND project_id=?
                 ORDER BY recorded,operation_id""", r -> {
             var key = new OpKey(project, Action.valueOf(r.getString(1)), new OperationId(uuid(r, 2)));

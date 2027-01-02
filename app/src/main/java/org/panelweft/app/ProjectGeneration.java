@@ -1,6 +1,7 @@
 package org.panelweft.app;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -18,6 +19,7 @@ import org.panelweft.generation.store.CandidateRecord;
 import org.panelweft.generation.store.GenerationRepository;
 import org.panelweft.generation.store.GenerationSchema;
 import org.panelweft.generation.store.ProjectTxSupport;
+import org.panelweft.generation.workspace.GenerationWorkspace;
 import org.panelweft.persistence.Migration;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
@@ -31,6 +33,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     private Services services;
     private ProjectTxSupport transactions;
     private LocalGeneration active;
+    private GenerationWorkspace workspace;
+    private LocalGeneration.Recovery recovery;
     private int running;
     private boolean paused;
 
@@ -44,22 +48,44 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         return this;
     }
 
-    @Override public CompletionStage<Result<Unit>> resume(Session session) {
+    synchronized Optional<GenerationWorkspace> workspace(ProjectService projects, FxWorkbench host) {
+        var context = services.context().get();
+        if (context == null || paused || recovery != null || !bound(context.session())) {
+            return Optional.empty();
+        }
+        if (workspace == null) {
+            workspace = new GenerationWorkspace(active, repository, transactions, services.assets(),
+                    services.commands(), services.resources(), services.candidates(), projects, services.plans(), host);
+        }
+        return Optional.of(workspace);
+    }
+
+    synchronized boolean bound(Session session) {
+        return active != null && active.session().equals(session);
+    }
+
+    @Override public synchronized CompletionStage<Result<Unit>> resume(Session session) {
         var context = services.context().get();
         if (context == null || !context.session().equals(session)) return completedFuture(fail(Code.SESSION_INVALID));
-        synchronized (this) {
-            // A refused handover must leave the original preview and in-flight work intact.
-            if (active != null) return completedFuture(active.session().equals(session)
-                    ? ok(Unit.DONE) : fail(Code.RESOURCE_BUSY));
+        if (active != null) {
+            if (!bound(session) || recovery != null) return completedFuture(fail(Code.RESOURCE_BUSY));
+            // Refused handover or failed storage switch. Thaw the same previews and plan guard.
+            return active.resume(session).thenApply(result -> {
+                synchronized (this) {
+                    if (bound(session) && result.status() == Status.OK) paused = false;
+                }
+                return result;
+            });
         }
         return CompletableFuture.supplyAsync(() -> {
-            var local = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
-                    repository, transactions, services.assets(), services.commands(), services.resources(),
-                    services.candidates(), services.platform(), services.credentials(),
-                    services.retainCheck());
             synchronized (this) {
                 if (services.context().get() != context) return org.panelweft.core.Results.<Unit>fail(Code.SESSION_INVALID);
-                if (active == null) active = local;
+                if (active == null) {
+                    active = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
+                            repository, transactions, services.assets(), services.commands(), services.resources(),
+                            services.candidates(), services.platform(), services.credentials(), services.retainCheck());
+                    active.taskEvents(services.events());
+                }
                 return ok(Unit.DONE);
             }
         });
@@ -67,22 +93,32 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
         if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
-        if (paused || running != 0 || active != null && active.hasPendingResponse()) {
-            return completedFuture(fail(Code.STATE_CONFLICT));
-        }
+        if (recovery != null || running != 0) return completedFuture(fail(Code.STATE_CONFLICT));
+        if (active == null) return completedFuture(ok(Unit.DONE));
+        paused = true;
+        return active.quiesce(session, detachConfirmed);
+    }
+
+    /** Only release a frozen instance once the owning storage session has actually closed. */
+    synchronized void detached(Session session) {
+        if (!bound(session)) return;
+        workspace = null;
         active = null;
-        return completedFuture(ok(Unit.DONE));
+        paused = false;
     }
 
     /** Manual Core recovery keeps this session and all its preview identities. */
     synchronized boolean pauseIfIdle() {
         // Keep any unconfirmed response in memory through refresh. Closing still requires handoff.
-        if (paused || running != 0) return false;
-        paused = true;
-        return true;
+        if (recovery != null || running != 0 || active == null) return false;
+        recovery = active.pauseIfIdle().orElse(null);
+        return recovery != null;
     }
 
-    synchronized void unpause() { paused = false; }
+    synchronized void unpause() {
+        recovery.close();
+        recovery = null;
+    }
 
     /** Cover all stages, including file I/O between short transactions. Cancelling a waiter cannot detach the writer. */
     <T> CompletionStage<Result<T>> execute(Session session, Function<LocalGeneration, CompletionStage<Result<T>>> work) {
@@ -92,7 +128,7 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
             if (local == null || !session.equals(local.session()) || services.context().get() == null) {
                 return completedFuture(fail(Code.SESSION_INVALID));
             }
-            if (paused) return completedFuture(fail(Code.RESOURCE_BUSY));
+            if (paused || recovery != null) return completedFuture(fail(Code.RESOURCE_BUSY));
             running++;
         }
         try {
@@ -143,9 +179,9 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     /** Called in one project transaction with admissions paused. Do not wait or start I/O here. */
     synchronized Result<Recovery> planRecovery(Session session, WriteCoordinator writes) {
-        var local = active;
-        if (!paused || local == null || !local.session().equals(session)) return fail(Code.SESSION_INVALID);
-        if (!local.confirmStoredResponse()) return fail(Code.RESOURCE_BUSY);
+        var local = recovery;
+        if (local == null || !bound(session)) return fail(Code.SESSION_INVALID);
+        if (!active.confirmStoredResponse()) return fail(Code.RESOURCE_BUSY);
         var row = repository.interruptedDelivery(session);
         if (row == null) return ok(Recovery.NONE);
         if (!repository.hasSuccessfulResponseEvidence(session, row.taskId(), row.attemptNo())) {
@@ -203,18 +239,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         });
     }
 
-    /** Only reconcile an existing local retain. There is no remote query, cancel or redispatch adapter here. */
+    /** OK can mean an uncertain original attempt. Leave its state and evidence intact. */
     @Override public CompletionStage<Result<TaskView>> reconcile(Session session, TaskId task, int attempt) {
-        return execute(session, local -> transactions.read(session, () -> {
-            var current = repository.findTask(session, task);
-            return current != null && current.currentAttemptNo() == attempt
-                    ? repository.findCandidate(session, task, attempt, 1) : null;
-        }).thenCompose(candidate -> {
-            if (candidate == null) return completedFuture(fail(Code.STATE_CONFLICT));
-            if (candidate.retainOperationId() == null) return completedFuture(fail(Code.PENDING));
-            return local.reconcileRetained(candidate.candidateId()).thenCompose(applied ->
-                    applied.status() == Status.OK ? local.status(task)
-                            : completedFuture(new Result<TaskView>(applied.status(), null, applied.problem())));
-        }));
+        return execute(session, local -> local.reconcile(session, task, attempt));
     }
 }
