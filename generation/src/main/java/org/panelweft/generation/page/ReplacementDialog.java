@@ -147,20 +147,23 @@ final class ReplacementDialog extends PageCommandDialog {
         var selected = replacement == null ? hint.actual() : replacement;
         asset.setValue(frames.get(selected.asset()));
         options(hint, version, selected.asset(), replacement);
-        asset.setOnAction(event -> {
+        // Selection can change before the first skin pulse. Observe the value directly,
+        // and never carry a previous asset's version into a new request.
+        asset.valueProperty().addListener((field, old, chosen) -> {
+            version.setValue(null);
             version.getItems().clear();
             invalidate();
-            if (asset.getValue() == null) return;
-            AssetId requested = asset.getValue().id();
+            if (chosen == null) return;
+            AssetId requested = chosen.id();
             run("正在读取可选版本…", service.offerFrame(session, hints, place, requested), updated -> {
                 hints = updated;
                 options(updated.at(place).orElseThrow(), version, requested, null);
                 if (version.getItems().isEmpty()) status.setText("该画格没有其他可用版本。");
             });
         });
-        version.setOnAction(event -> invalidate());
+        version.valueProperty().addListener((field, old, chosen) -> invalidate());
         var keep = Ui.button("保留", Icon.UNDO, () -> {
-            version.getSelectionModel().clearSelection();
+            version.setValue(null);
             invalidate();
         });
         var row = new VBox(4, heading, Ui.row(6, asset, version, keep));

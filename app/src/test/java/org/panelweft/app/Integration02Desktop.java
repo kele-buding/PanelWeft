@@ -26,6 +26,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
     private final boolean single;
     private final boolean jointRejection;
     private Plan originalPlan;
+    private ControlledImages wire;
     private Location rejectedCandidate;
 
     private Integration02Desktop(LifecycleProbe windows, Path out, String mode) {
@@ -192,6 +193,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         var form = fx(this::selectedTab);
         if (jointRejection && prefix.isEmpty()) originalForm = form;
         change(() -> ((TextArea) find("generation-addition")).setText("退潮的清晨，林遥在海堤上远眺，左臂为菱形袖章。"));
+        if (wire != null) Integration03Desktop.configure(this, wire);
         capture(prefix + "07-generate");
         press("generation-preview");
         until(() -> find("generation-final") != null);
@@ -212,7 +214,8 @@ public final class Integration02Desktop extends DesktopWalkthrough {
             submit.fire();
             submit.fire();
         });
-        answer(ButtonType.YES);
+        if (wire == null) answer(ButtonType.YES);
+        else Integration03Desktop.observeSubmission(this, wire);
         until(() -> find("generation-review") != null);
         var waiting = readPlan().ordered().getFirst();
         check(waiting.task() != null && waiting.state() == StepState.AWAITING_ACCEPTANCE && waiting.result() == null
@@ -383,7 +386,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         check(generated.asset().equals(frame.asset()) && data.info().versionNumber() == 2
                 && source.originalFrame().equals(frame) && source.task().equals(review.task())
                 && source.candidate().equals(review.candidate()) && source.attempt() == 1
-                && source.endpoint().mode() == Mode.MOCK && source.shot().equals(shot)
+                && source.endpoint().mode() == (wire == null ? Mode.MOCK : Mode.REAL) && source.shot().equals(shot)
                 && uses(generated, scene) && uses(generated, updated) && uses(generated, shot)
                 && !uses(generated, role) && uses(frame, role)
                 && current(lower.asset()).equals(lower) && current(page.asset()).equals(page), "Incorrect adoption");
@@ -546,6 +549,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         edit();
         createPlan("");
         generate("");
+        if (wire != null) check(wire.posts.get() == 1 && wire.gets.get() == 1, "Unexpected retry");
         if (single) rejectAndReplan();
         else resumeCandidate();
         adopt();
@@ -585,8 +589,11 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         Platform.startup(() -> Platform.setImplicitExit(false));
         var out = Path.of(args[0]);
         var windows = new LifecycleProbe(out);
-        windows.start();
-        var test = new Integration02Desktop(windows, out, args.length > 1 ? args[1] : "");
+        var mode = args.length > 1 ? args[1] : "";
+        var wire = "--controlled".equals(mode) ? new ControlledImages() : null;
+        windows.start(wire == null ? ImageServices.production() : wire.services());
+        var test = new Integration02Desktop(windows, out, mode);
+        test.wire = wire;
         try {
             test.run();
         } catch (Throwable failure) {

@@ -8,6 +8,7 @@ import javafx.application.Platform;
 import javafx.scene.control.*;
 import javafx.stage.Stage;
 import org.panelweft.api.*;
+import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.page.PageTab;
 import org.panelweft.ui.*;
 
@@ -51,8 +52,12 @@ public final class Integration01Desktop extends DesktopWalkthrough {
         until(() -> owned(stage) != null && owned(stage).getScene().lookup("#service-close") != null);
         var settings = fx(() -> owned(stage));
         change(() -> ((ComboBox<?>) node(settings, "#service-mode")).getSelectionModel().select(1));
-        check(fx(() -> node(settings, "#service-save").isDisabled() && node(settings, "#service-probe").isDisabled()
-                && node(settings, "#service-key").isDisabled()), "REAL is not connected");
+        until(() -> !node(settings, "#service-save").isDisabled());
+        check(fx(() -> node(settings, "#service-probe").isDisabled()
+                && node(settings, "#service-key") instanceof PasswordField password && password.getText().isEmpty()
+                && node(settings, "#service-set").isDisabled()), "Unconfigured endpoint cannot probe or submit a key");
+        check(ok(project.runtime().platform().settings()).equals(List.of(LocalGeneration.MOCK))
+                && count("gen_call") == 0, "Opening REAL settings must not configure or invoke it");
         click(settings, "#service-close");
         until(() -> owned(stage) == null);
         change(() -> ((TextArea) find("generation-addition")).setText(NOTE));
