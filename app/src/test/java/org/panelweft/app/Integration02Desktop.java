@@ -25,6 +25,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
     private Location review;
     private final boolean single;
     private final boolean jointRejection;
+    private final boolean controlledRecovery;
     private Plan originalPlan;
     private ControlledImages wire;
     private Location rejectedCandidate;
@@ -32,7 +33,8 @@ public final class Integration02Desktop extends DesktopWalkthrough {
     private Integration02Desktop(LifecycleProbe windows, Path out, String mode) {
         super(windows, out);
         jointRejection = "--rejected".equals(mode);
-        single = jointRejection || "--single".equals(mode);
+        controlledRecovery = "--controlled-recovery".equals(mode);
+        single = controlledRecovery || jointRejection || "--single".equals(mode);
     }
 
     private TableView<?> table() { return (TableView<?>) tab().content().lookup(".table-view"); }
@@ -216,6 +218,7 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         });
         if (wire == null) answer(ButtonType.YES);
         else Integration03Desktop.observeSubmission(this, wire);
+        if (controlledRecovery) restorePlanDownload(form);
         until(() -> find("generation-review") != null);
         var waiting = readPlan().ordered().getFirst();
         check(waiting.task() != null && waiting.state() == StepState.AWAITING_ACCEPTANCE && waiting.result() == null
@@ -245,6 +248,79 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         picture();
         capture(prefix + "10-candidate");
         System.out.println("Confirmed once, exact plan and task reused, pending candidate verified");
+    }
+
+    private boolean jobShows(TaskId task, JobState state, String progress) {
+        var rows = ((ListView<?>) node(stage, "#bottom-job-list")).getItems();
+        return rows.size() == 1 && rows.getFirst() instanceof JobView row && task.value().equals(row.job())
+                && project.context().session().equals(row.session()) && row.state() == state
+                && BottomPanel.describe(row).contains(progress);
+    }
+
+    private boolean formShows(String text) {
+        return originalForm.getContent().lookupAll(".label").stream()
+                .anyMatch(n -> n instanceof Label l && l.getText() != null && l.getText().contains(text));
+    }
+
+    private void restorePlanDownload(Tab form) throws Exception {
+        originalForm = form;
+        click(stage, "#nav-jobs");
+        var started = readPlan();
+        var first = started.ordered().getFirst();
+        var task = first.task();
+        check(task != null && first.state() == StepState.RUNNING && first.result() == null, "Lost plan binding");
+        until(() -> jobShows(task, JobState.QUEUED, "恢复下载") && formShows("恢复下载"));
+        check(fx(() -> find("generation-review") == null && find("generation-preview").isDisabled()
+                && find("generation-send").isDisabled()), "Failed delivery released an occupied step");
+        command("查看原任务");
+        until(() -> task.equals(tab().location().task()) && find("task-resume-download") != null);
+        check(wire.posts.get() == 1 && wire.gets.get() == 1 && count("gen_attempt WHERE remote_outcome='SUCCEEDED'"
+                + " AND delivery_state='FAILED_RETRYABLE'") == 1, "Not the original failed download");
+        wire.failDownload = false;
+        press("task-resume-download");
+        answer(ButtonType.YES);
+        until(() -> find("task-review") != null && find("task-plan-status") instanceof Label l
+                && l.getText().contains("计划状态尚未同步") && formShows("计划反馈待核对")
+                && jobShows(task, JobState.COMPLETED, "计划反馈待核对"));
+        check(readPlan().equals(started) && count("gen_candidate WHERE task_id=? AND state='AVAILABLE'",
+                task.value().toString()) == 1, "Download advanced the plan or lost the original candidate");
+        capture("plan-pending");
+        command("核对步骤就绪");
+        // The hidden generation tab, including its original result label, must update without reactivation.
+        until(() -> find("task-plan-status") instanceof Label l && l.getText().contains("待确认")
+                && jobShows(task, JobState.COMPLETED, "等待审核") && formShows("等待审核") && !formShows("计划反馈待核对"));
+        var ready = readPlan();
+        check(ready.revision() == started.revision() + 1 && task.equals(ready.ordered().getFirst().task())
+                && ready.ordered().getFirst().state() == StepState.AWAITING_ACCEPTANCE,
+                "Ready feedback must advance this step exactly once");
+        select(form);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("核对并采用") && !b.isDisabled());
+        check(fx(() -> find("generation-preview").isDisabled() && find("generation-send").isDisabled()
+                && find("generation-final") == null && !formShows("计划反馈待核对")), "Stale feedback or resubmission");
+        capture("plan-ready");
+        click(stage, "#toggle-bottom");
+    }
+
+    private void recovery() throws Exception {
+        sample(true);
+        edit();
+        createPlan("");
+        wire.failDownload = true;
+        generate("");
+        adopt();
+        select(originalForm);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("查看采用记录")
+                && button(tab().content(), "查看正式画格") != null);
+        check(fx(() -> find("generation-preview").isDisabled() && find("generation-send").isDisabled()
+                && button(tab().content(), "核对并采用") == null && !formShows("计划反馈待核对")),
+                "Adopted plan can still generate or accept a candidate");
+        capture("plan-adopted");
+        check(wire.posts.get() == 1 && wire.gets.get() == 2 && count("gen_call") == 1 && count("gen_task") == 1
+                && count("gen_candidate") == 1 && count("gen_candidate WHERE state='ADOPTED' AND task_id=? AND candidate_id=?",
+                review.task().value().toString(), review.candidate().value().toString()) == 1,
+                "Plan recovery repeated an inference, download, task or candidate");
+        check(close(desktop, project), "Close after plan recovery");
+        System.out.println("PASS background plan download, explicit ready feedback, original adoption, 1 POST / 2 GET");
     }
 
     private void rejectAndReplan() throws Exception {
@@ -590,12 +666,13 @@ public final class Integration02Desktop extends DesktopWalkthrough {
         var out = Path.of(args[0]);
         var windows = new LifecycleProbe(out);
         var mode = args.length > 1 ? args[1] : "";
-        var wire = "--controlled".equals(mode) ? new ControlledImages() : null;
+        var wire = "--controlled".equals(mode) || "--controlled-recovery".equals(mode) ? new ControlledImages() : null;
         windows.start(wire == null ? ImageServices.production() : wire.services());
         var test = new Integration02Desktop(windows, out, mode);
         test.wire = wire;
         try {
-            test.run();
+            if (test.controlledRecovery) test.recovery();
+            else test.run();
         } catch (Throwable failure) {
             failure.printStackTrace();
             if (test.stage != null && fx(test.stage::isShowing)) {

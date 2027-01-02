@@ -98,7 +98,7 @@ public final class Integration01Desktop extends DesktopWalkthrough {
         }
         press("generation-send");
         answer(ButtonType.YES);
-        until(() -> find("generation-review") != null);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("核对并采用"));
     }
 
     private void reuse() throws Exception {
@@ -139,9 +139,13 @@ public final class Integration01Desktop extends DesktopWalkthrough {
         answer(ButtonType.YES);
         until(() -> find("candidate-adopt") == null && button(tab().content(), "重新核对") != null);
         select(generate);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("查看拒绝记录"));
+        check(fx(() -> button(tab().content(), "重新规划") == null && !find("generation-preview").isDisabled()),
+                "A rejected ordinary candidate must leave the form available without a plan");
     }
 
     private Ref adopt(String name, boolean revision) throws Exception {
+        var form = fx(this::selectedTab);
         send(true);
         press("generation-review");
         until(() -> find("candidate-adopt") != null);
@@ -166,6 +170,14 @@ public final class Integration01Desktop extends DesktopWalkthrough {
         until(() -> find("frame-redraw") != null);
         var result = fx(() -> tab().location().exact());
         var data = detail(result);
+        var frame = fx(this::selectedTab);
+        select(form);
+        until(() -> find("generation-review") instanceof Button b && b.getText().equals("查看采用记录")
+                && tab().content().lookupAll(".label").stream().anyMatch(n -> n instanceof Label l
+                && l.getText().contains(name) && l.getText().contains("V" + data.info().versionNumber())));
+        check(fx(() -> button(tab().content(), "核对并采用") == null), "Stale candidate action");
+        command("查看正式画格");
+        until(() -> selectedTab() == frame && result.equals(tab().location().exact()));
         check(data.generation().task().equals(task.task()) && data.generation().candidate().equals(at.candidate())
                 && data.generation().shot().equals(shot) && data.generation().endpoint().mode() == Mode.MOCK
                 && data.effective().stream().anyMatch(link -> link.input().equals(shot))
