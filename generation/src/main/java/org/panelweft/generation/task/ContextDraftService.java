@@ -119,6 +119,7 @@ public final class ContextDraftService {
                             || resolved.setting().revision() != preview.settingRevision();
                     boolean capabilityChanged = !resolved.capability().setting().equals(
                             preview.capability().setting())
+                            || resolved.capability().catalogVerified() != preview.capability().catalogVerified()
                             || !resolved.capability().capabilities().equals(
                             preview.capability().capabilities());
                     if (settingChanged || capabilityChanged
@@ -199,7 +200,7 @@ public final class ContextDraftService {
             return completed(TaskResults.ok(List.copyOf(accumulated)));
         }
         Link link = links.get(index);
-        Kind expected = link.use() == Use.CHARACTER ? Kind.CHARACTER : Kind.SCENE;
+        Kind expected = Kind.valueOf(link.use().name());
         return assets.detail(query, link.input()).thenCompose(result -> {
             if (result.status() != Status.OK) {
                 return completed(TaskResults.<List<Detail>>copyFailure(result));
@@ -258,19 +259,19 @@ public final class ContextDraftService {
             if (link == null) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "生成上下文含空项");
             }
-            if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
-                return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
+            if (link.use() != Use.CHARACTER && link.use() != Use.SCENE && link.use() != Use.PROP) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色、场景或道具文本");
             }
             if (link.position().isBlank() || link.sourceNovel() != null || link.chapterIndex() != null) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "文字输入需要明确位置，不支持章节出处");
             }
             if (link.position().equals(sourcePosition) || !positions.add(link.position())) {
-                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成记录要求分镜、角色和场景的位置互不重复，请核对重名位置");
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "生成记录要求分镜、角色、场景和道具的位置互不重复，请核对重名位置");
             }
             ordered.add(link);
         }
         ordered.sort(Comparator.comparingInt(link ->
-                link.use() == Use.CHARACTER ? 0 : 1));
+                link.use() == Use.CHARACTER ? 0 : link.use() == Use.SCENE ? 1 : 2));
         return TaskResults.ok(List.copyOf(ordered));
     }
 

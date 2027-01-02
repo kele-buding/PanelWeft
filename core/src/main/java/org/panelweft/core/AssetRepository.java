@@ -63,7 +63,7 @@ final class AssetRepository {
 
     private static Ability ability(Kind kind, boolean active, Purpose purpose, Access access) {
         boolean eligible = switch (purpose) {
-            case GENERATE -> kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.SHOT;
+            case GENERATE -> kind == Kind.CHARACTER || kind == Kind.SCENE || kind == Kind.PROP || kind == Kind.SHOT;
             case LAYOUT -> kind == Kind.FRAME;
             default -> true;
         };

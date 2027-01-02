@@ -68,11 +68,12 @@ public final class PromptComposer {
             if (!link.input().equals(detail.info().ref())) {
                 return TaskResults.failed(Code.STALE_QUERY, "所选输入版本不匹配");
             }
-            if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
-                return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色或场景文本");
+            if (link.use() != Use.CHARACTER && link.use() != Use.SCENE && link.use() != Use.PROP) {
+                return TaskResults.failed(Code.INVALID_ARGUMENT, "只能选择角色、场景或道具文本");
             }
             if (link.use() == Use.CHARACTER && detail.kind() != Kind.CHARACTER
-                    || link.use() == Use.SCENE && detail.kind() != Kind.SCENE) {
+                    || link.use() == Use.SCENE && detail.kind() != Kind.SCENE
+                    || link.use() == Use.PROP && detail.kind() != Kind.PROP) {
                 return TaskResults.failed(Code.INVALID_ARGUMENT, "所选文本类型不匹配");
             }
             String text = textOf(detail);
