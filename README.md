@@ -23,7 +23,9 @@ java --module-path app/target/lib --add-modules javafx.controls,org.slf4j -jar a
 
 **增量更新**　在「体验示例项目」勾选「从林遥换装前开始，练习增量更新」。修改林遥的袖章，从影响清单创建重绘甲、仅替换乙上格的联合计划。核对保留的下格后，可将两页重新导出。参见[五段连续操作](./docs/development/integration-02-manual.md)与[联合验收和截图](./docs/development/integration-02-incremental-update.md)。
 
-**离线生成与排版**　在示例项目的资产库双击分镜「回声」，点「生成画格」，选择场景、补充提示词并预览。确认后从「核对并采用」进入审核，采用后才能打开正式画格。左侧「排版」可新建漫画页面，选用画格、保存页稿、调整页序并导出 PNG。示例前两页有待处理影响，初次体验成品导出可只选自己新增且预检通过的页面。当前使用本地模拟，无需密钥。详情见[五条人工验收路径](./docs/development/integration-01-manual.md)和[正式装配与实窗记录](./docs/development/integration-01-workbench-generation.md)。
+**离线生成与排版**　在示例项目的资产库双击分镜「回声」，点「生成画格」，选择场景、补充提示词并预览。确认后从「核对并采用」进入审核，采用后才能打开正式画格。左侧「排版」可新建漫画页面，选用画格、保存页稿、调整页序并导出 PNG。示例前两页有待处理影响，初次体验成品导出可只选自己新增且预检通过的页面。新窗口默认使用本地模拟，无需密钥。详情见[五条人工验收路径](./docs/development/integration-01-manual.md)和[正式装配与实窗记录](./docs/development/integration-01-workbench-generation.md)。
+
+**百炼单图生成**　在欢迎窗口的「应用设置」或项目「设置」点「配置 AI 服务」，选「真实服务」。保存 HTTPS 服务根地址和模型后，单独保存凭据。回到项目生成页，从「服务与模型」测试连接并选用。只发送预览里的文字，不上传参考图。每次真实生成都要单独确认，可能产生费用。详情见[两次生成的人工验收路线](./docs/development/integration-03-manual.md)和[服务协议、安全与恢复记录](./docs/development/integration-03-real-generation.md)。
 
 - [UI-01 正式工作台与模块 A 联合验收](./docs/development/ui-01-integration.md) · [本轮双主题截图包](./docs/development/ui-01-integration/PanelWeft-UI01-A-screenshots.zip)
 

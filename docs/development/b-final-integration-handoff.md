@@ -1,5 +1,7 @@
 # PanelWeft 模块 B 正式集成交接
 
+> 此文保留当时的验收结果。Integration-03 已在正式桌面接入百炼与系统凭据。新窗口仍默认离线，现行入口见[AI 服务验收指南](integration-03-manual.md)，无需启动探针。
+
 ## 合并前修订与装配注意事项
 
 [PR #37](https://github.com/kele-buding/PanelWeft/pull/37) 面向 `main`，含 [#36](https://github.com/kele-buding/PanelWeft/pull/36) 的全部提交。按一个分支集成，保留 #36 供核对。与评审基线 `4aa635b` 相比，工作区、页面、设置及 `PlanWorkflow` 构造方式均可沿用。无需新增注入服务，`GenerationPort` 不变。这一轮没有修改正式应用的装配。
