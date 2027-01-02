@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.Objects;
@@ -65,7 +66,9 @@ public final class SendIntentCoordinator {
     private final ConnectionService connections;
     private final CredentialGuard credentials;
     private final Map<Mode, ImageProviderAdapter> providers;
+    private volatile ServiceSetting successfulInference;
     private volatile Function<TaskId, CompletionStage<Result<Unit>>> planGuard;
+    private Consumer<TaskId> sending = ignored -> {};
     private record Received(Session session, AttemptContext context, UUID intent, Instant started,
                             ProviderResult result) {}
     private final AtomicReference<Received> pending = new AtomicReference<>();
@@ -94,6 +97,14 @@ public final class SendIntentCoordinator {
             if (mode != adapter.mode()) throw new IllegalArgumentException("provider mode mismatch");
         });
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    public boolean verified(ServiceSetting setting) {
+        return setting != null && setting.equals(successfulInference);
+    }
+
+    public void onSending(Consumer<TaskId> listener) {
+        sending = Objects.requireNonNull(listener);
     }
 
     public void planGuard(Function<TaskId, CompletionStage<Result<Unit>>> guard) {
@@ -277,6 +288,7 @@ public final class SendIntentCoordinator {
             case SOURCE -> Kind.SHOT;
             case CHARACTER -> Kind.CHARACTER;
             case SCENE -> Kind.SCENE;
+            case PROP -> Kind.PROP;
             default -> null;
         };
         if (expected == null) {
@@ -486,6 +498,7 @@ public final class SendIntentCoordinator {
         ProviderRequest request = new ProviderRequest(intentId, context.task().taskId(),
                 context.attempt().attemptNo(), context.task().endpoint(),
                 context.task().prompt(), context.task().parameters());
+        if (request.endpoint().mode() == Mode.REAL) sending.accept(context.task().taskId());
         CompletionStage<ProviderResult> call;
         try {
             var provider = providers.get(request.endpoint().mode());
@@ -628,13 +641,17 @@ public final class SendIntentCoordinator {
                     }
                     pending.compareAndSet(received, null);
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.SUCCEEDED) {
+                        if (context.task().endpoint().mode() == Mode.REAL) {
+                            successfulInference = new ServiceSetting(context.task().endpoint(), true,
+                                    context.task().configRevision());
+                        }
                         return completed(TaskResults.ok(new DispatchOutcome(
                                 saved.value(),
                                 result.images(), result.remoteImages())));
                     }
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.FAILED) {
                         return completed(TaskResults.failed(Code.PROVIDER_UNAVAILABLE,
-                                "服务返回失败，未产生成功候选"));
+                                taskMessage));
                     }
                     if (result.remoteOutcome() == AttemptRecord.RemoteOutcome.CANCELLED) {
                         return completed(TaskResults.failed(Code.CANCELLED,

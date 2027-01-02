@@ -1,5 +1,7 @@
 # Integration-01 · B 模块正式工作台装配与离线创作
 
+> 此文保留当时的验收结果。Integration-03 已在正式桌面接入百炼与系统凭据。新窗口仍默认离线，现行入口见[AI 服务验收指南](integration-03-manual.md)，无需启动探针。
+
 基线为 `main` 的 `1b3a100`（合并 #37）。本轮在 macOS Apple Silicon 上通过正式应用入口完成从分镜、模拟生成、采用、重绘到双格排版和 PNG 发布的流程。使用既有 `LocalGeneration.MOCK` 与 `MockImageProvider`。模拟原图为蓝色棋盘图案，经过真实的任务、尝试、候选登记和审核流程。应用使用本地项目目录，不需要网络或密钥。
 
 快速体验见[五条人工验收路径](integration-01-manual.md)。原有 [B 模块交接](b-final-integration-handoff.md) 和 [B 独立验收](b-final-verification.md) 描述接入前的状态。本轮保留模块边界，未修改 `core-api`、已发布迁移、CI 和生产依赖。

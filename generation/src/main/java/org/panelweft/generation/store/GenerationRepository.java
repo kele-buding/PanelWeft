@@ -1043,6 +1043,17 @@ public final class GenerationRepository {
                 session.project().value().toString()) == 1;
     }
 
+    /** Keep the host, path and attempt evidence. A rollback also restores the recovery URL. */
+    public void retireDownloadQuery(Session session, CandidateId candidateId) {
+        sql().update("""
+                UPDATE gen_remote_image SET source_url=substr(source_url,1,instr(source_url,'?')-1)
+                 WHERE candidate_id=? AND instr(source_url,'?')>1
+                   AND EXISTS(SELECT 1 FROM gen_candidate c JOIN gen_task t ON t.task_id=c.task_id
+                               WHERE c.candidate_id=gen_remote_image.candidate_id
+                                 AND t.project_id=? AND c.state='AVAILABLE' AND t.state='SUCCEEDED')
+                """, candidateId.value().toString(), session.project().value().toString());
+    }
+
     /**
      * Lock one AVAILABLE candidate for this adoption attempt inside the caller's transaction.
      * adopt_operation_id is only a transaction-visible marker until link moves the candidate to

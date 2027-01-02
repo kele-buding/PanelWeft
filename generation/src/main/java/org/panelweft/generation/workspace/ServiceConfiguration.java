@@ -13,17 +13,25 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 /** PI-22. Only the host persists settings and owns credentials. Never propagate platform diagnostic text. */
 final class ServiceConfiguration {
     static final String DEFAULT_ADDRESS = "https://dashscope.aliyuncs.com";
-    static final String ADDRESS_HELP = "请使用获准的百炼 HTTPS 地址及同步图像路径，地址中不能有凭据或查询参数";
+    static final String ADDRESS_HELP = "请填写受支持的百炼 HTTPS 服务根地址，去掉用户名、查询参数和片段";
     private static final String STALE = "服务配置已变化或无法核实，请重新读取";
     private static final String KEY_UNKNOWN = "凭据变更结果待核对，请重新读取并重新设置凭据";
     private final PlatformService platform;
     private final CredentialGuard credentials;
     private final ConnectionService connections;
     private final Consumer<Endpoint> invalidate;
-    private final UUID freshId = UUID.randomUUID();
     private volatile boolean uncertain;
+    private long probeOrder;
 
-    record Binding(ServiceSetting setting, CredentialState credential) {}
+    record Binding(ServiceSetting setting, CredentialState credential, Parameters parameters, String warning) {}
+
+    Parameters defaults(ServiceSetting setting) {
+        return platform instanceof ServicePreferences prefs ? prefs.defaults(setting) : ServicePreferences.DEFAULTS;
+    }
+
+    private String warning() {
+        return platform instanceof ServicePreferences prefs ? prefs.settingsWarning() : "";
+    }
 
     ServiceConfiguration(PlatformService platform, CredentialGuard credentials, ConnectionService connections,
                          Consumer<Endpoint> invalidate) {
@@ -44,7 +52,10 @@ final class ServiceConfiguration {
         if (BailianModels.find(model).isEmpty()) return failed("请选择列表中的百炼模型");
         if (address == null || address.isBlank()) return failed(ADDRESS_HELP);
         if (saved != null && !allowed(saved.endpoint())) return failed(STALE);
-        var endpoint = new Endpoint(saved == null ? freshId : saved.endpoint().id(), Mode.REAL, address.strip(), model);
+        String normalized;
+        try { normalized = BailianImageProvider.normalizeBaseUrl(address); }
+        catch (IllegalArgumentException invalid) { return failed(ADDRESS_HELP); }
+        var endpoint = new Endpoint(saved == null ? UUID.randomUUID() : saved.endpoint().id(), Mode.REAL, normalized, model);
         if (!allowed(endpoint)) return failed(ADDRESS_HELP);
         return ok(new ServiceSetting(endpoint, enabled, saved == null ? 0 : saved.revision()));
     }
@@ -69,28 +80,47 @@ final class ServiceConfiguration {
         return real().thenCompose(result -> {
             if (result.status() != Status.OK) return completedFuture(failed(result.problem().message()));
             var saved = result.value().orElse(null);
-            return saved == null ? completedFuture(ok(new Binding(null, CredentialState.ABSENT))) : status(saved);
+            if (saved != null) return status(saved);
+            if (!(platform instanceof ServicePreferences))
+                return completedFuture(ok(new Binding(null, CredentialState.ABSENT, defaults(null), warning())));
+            return call(platform::capabilities, KEY_UNKNOWN).thenApply(capabilities -> {
+                var state = capabilities.status() == Status.OK && capabilities.value().credentialAvailable()
+                        ? CredentialState.ABSENT : CredentialState.UNREADABLE;
+                return ok(new Binding(null, state, defaults(null), warning()));
+            });
         });
     }
 
     private CompletionStage<Result<Binding>> status(ServiceSetting saved) {
-        return call(() -> credentials.status(saved.endpoint()), KEY_UNKNOWN).thenApply(reply -> {
+        return call(() -> credentials.status(saved.endpoint()), KEY_UNKNOWN).thenCompose(reply -> {
             var state = reply.status() == Status.OK ? reply.value() : CredentialState.UNREADABLE;
             if (state != CredentialState.PRESENT) invalidate.accept(saved.endpoint());
-            return ok(new Binding(saved, state));
+            return current(saved).thenApply(matches -> matches
+                    ? ok(new Binding(saved, state, defaults(saved), warning())) : failed(STALE));
         });
     }
 
     CompletionStage<Result<Binding>> save(ServiceSetting previous, ServiceSetting requested) {
+        return save(previous, requested, defaults(previous));
+    }
+
+    CompletionStage<Result<Binding>> save(ServiceSetting previous, ServiceSetting requested, Parameters parameters) {
         if (!allowed(requested.endpoint()) || (previous == null ? requested.revision() != 0
                 : !requested.endpoint().id().equals(previous.endpoint().id())
                 || previous.revision() != requested.revision())) return completedFuture(failed(STALE));
+        if (parameters == null) return completedFuture(failed("请检查默认生成参数"));
+        try {
+            BailianImageProvider.validateOutput(BailianModels.require(requested.endpoint().model()), parameters);
+        } catch (ProviderCallException invalid) {
+            return completedFuture(failed(invalid.getMessage()));
+        }
         if (previous != null) invalidate.accept(previous.endpoint());
         invalidate.accept(requested.endpoint());
         return current(previous).thenCompose(matches -> {
             if (!matches) return completedFuture(ServiceConfiguration.<Binding>failed(STALE));
-            if (requested.equals(previous)) return status(previous);
-            return configure(requested).thenCompose(result -> result.status() == Status.OK
+            if (requested.equals(previous) && defaults(previous).equals(parameters) && warning().isEmpty())
+                return status(previous);
+            return configure(requested, parameters).thenCompose(result -> result.status() == Status.OK
                     ? status(result.value()) : completedFuture(failed(result.problem().message())));
         }).whenComplete((result, error) -> {
             if (previous != null) invalidate.accept(previous.endpoint());
@@ -99,8 +129,9 @@ final class ServiceConfiguration {
     }
 
     /** CAS on the original revision. Verify both the returned and the persisted endpoint. */
-    private CompletionStage<Result<ServiceSetting>> configure(ServiceSetting requested) {
-        return call(() -> platform.configure(requested), STALE).thenCompose(reply -> {
+    private CompletionStage<Result<ServiceSetting>> configure(ServiceSetting requested, Parameters parameters) {
+        return call(() -> platform instanceof ServicePreferences prefs
+                ? prefs.configure(requested, parameters) : platform.configure(requested), STALE).thenCompose(reply -> {
             if (reply.status() != Status.OK || !advanced(requested, reply.value())) {
                 return completedFuture(failed(STALE));
             }
@@ -109,7 +140,7 @@ final class ServiceConfiguration {
     }
 
     private static boolean advanced(ServiceSetting before, ServiceSetting after) {
-        return after != null && after.revision() > before.revision()
+        return after != null && after.revision() == before.revision() + 1
                 && before.endpoint().equals(after.endpoint()) && before.enabled() == after.enabled();
     }
 
@@ -118,8 +149,8 @@ final class ServiceConfiguration {
         try {
             if (chars.length == 0 || chars.length > 1280) return completedFuture(failed("请检查 API Key 长度"));
             for (char c : chars) {
-                if (Character.isWhitespace(c) || Character.isISOControl(c))
-                    return completedFuture(failed("API Key 不能含空白或控制字符"));
+                if (c < 33 || c > 126)
+                    return completedFuture(failed("API Key 只能包含非空白的可打印 ASCII 字符"));
             }
             return change(saved, chars.clone());
         } finally {
@@ -140,9 +171,9 @@ final class ServiceConfiguration {
             uncertain = true;
             invalidate.accept(endpoint);
             return call(() -> {
-                if (secret == null) return credentials.remove(endpoint);
+                if (secret == null) return credentials.remove(saved);
                 try {
-                    return credentials.set(endpoint, secret);
+                    return credentials.set(saved, secret);
                 } finally {
                     Arrays.fill(secret, '\0');
                 }
@@ -160,8 +191,10 @@ final class ServiceConfiguration {
     private CompletionStage<Result<Binding>> checkUnconfirmed(ServiceSetting saved) {
         return real().thenCompose(read -> {
             var after = read.status() == Status.OK ? read.value().orElse(null) : null;
+            if (!warning().isEmpty()) return completedFuture(failed(warning()));
             if (after == null || !after.endpoint().equals(saved.endpoint())) return completedFuture(failed(KEY_UNKNOWN));
-            return status(after).thenApply(binding -> failed(switch (binding.value().credential()) {
+            return status(after).thenApply(binding -> failed(binding.status() != Status.OK ? KEY_UNKNOWN
+                    : switch (binding.value().credential()) {
                 case PRESENT -> "检测到凭据，但无法核实是否已更换。请重新读取并重新设置凭据";
                 case ABSENT -> "未检测到凭据，变更结果待核对。请重新读取并重新设置凭据";
                 case UNREADABLE -> KEY_UNKNOWN;
@@ -173,38 +206,52 @@ final class ServiceConfiguration {
         return real().thenCompose(read -> {
             var after = read.status() == Status.OK ? read.value().orElse(null) : null;
             // An integrated credential store advances the revision itself. A split host must CAS before reuse.
-            if (saved.equals(after)) return configure(saved);
+            if (saved.equals(after)) return configure(saved, defaults(saved));
             return completedFuture(advanced(saved, after) ? ok(after) : ServiceConfiguration.<ServiceSetting>failed(KEY_UNKNOWN));
         }).thenCompose(next -> {
             if (next.status() != Status.OK) return completedFuture(failed(KEY_UNKNOWN));
             return status(next.value()).thenApply(binding -> {
-                if (binding.value().credential() != expected) return failed(KEY_UNKNOWN);
+                if (binding.status() != Status.OK || binding.value().credential() != expected) return failed(KEY_UNKNOWN);
                 uncertain = false;
                 return binding;
             });
         });
     }
 
+    /** Take a ticket before the platform read, which may finish after another full probe. */
+    private synchronized long beginProbe(Endpoint endpoint) {
+        invalidate.accept(endpoint);
+        return ++probeOrder;
+    }
+
     CompletionStage<Result<ProbeView>> probe(ServiceSetting saved) {
         if (LocalGeneration.MOCK.equals(saved)) return connections.probe(saved);
         if (saved == null || !allowed(saved.endpoint()) || !saved.enabled()) return completedFuture(failed(STALE));
         if (uncertain) return completedFuture(failed(KEY_UNKNOWN));
-        invalidate.accept(saved.endpoint());
+        long ticket = beginProbe(saved.endpoint());
         return current(saved).thenCompose(matches -> {
-            if (!matches) return completedFuture(ServiceConfiguration.<ProbeView>failed(STALE));
-            return call(() -> connections.probe(saved), "连接测试失败，请检查端点、凭据及网络")
-                    .thenCompose(probe -> {
-                        if (probe.status() != Status.OK) return completedFuture(probe);
-                        return current(saved).thenCompose(stillCurrent -> {
-                            if (!stillCurrent) return completedFuture(ServiceConfiguration.<ProbeView>failed(STALE));
-                            return call(() -> connections.readyForDispatch(saved), "尚未核实单图文生图能力，请检查模型或授权");
-                        }).whenComplete((result, error) -> {
-                            // A superseded probe cannot revoke a newer success for the same setting.
-                            if ((error != null || result.status() != Status.OK)
-                                    && connections.cached(saved).orElse(null) == probe.value())
-                                invalidate.accept(saved.endpoint());
-                        });
-                    });
+            CompletionStage<Result<ProbeView>> request;
+            synchronized (this) {
+                if (!matches || ticket != probeOrder || uncertain)
+                    return completedFuture(ServiceConfiguration.<ProbeView>failed(STALE));
+                request = connections.probe(saved);
+            }
+            return request.handle((reply, failure) -> {
+                if (failure == null && reply != null && (reply.status() == Status.OK
+                        || BailianModelProbe.knownMessage(reply.problem().message()))) return reply;
+                return ServiceConfiguration.<ProbeView>failed("连接测试失败，请检查端点、凭据及网络");
+            }).thenCompose(probe -> current(saved).thenCompose(stillCurrent -> {
+                if (!stillCurrent) return completedFuture(ServiceConfiguration.<ProbeView>failed(STALE));
+                if (probe.status() != Status.OK) return completedFuture(probe);
+                return call(() -> connections.readyForDispatch(saved), "尚未核实单图文生图能力，请检查模型或授权");
+            }).handle((result, error) -> {
+                synchronized (this) {
+                    if (ticket != probeOrder) return ServiceConfiguration.<ProbeView>failed(STALE);
+                    if ((error != null || result.status() != Status.OK) && probe.status() == Status.OK
+                            && connections.cached(saved).orElse(null) == probe.value()) invalidate.accept(saved.endpoint());
+                    return error == null ? result : ServiceConfiguration.<ProbeView>failed(STALE);
+                }
+            }));
         });
     }
 

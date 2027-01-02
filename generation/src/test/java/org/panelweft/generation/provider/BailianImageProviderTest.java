@@ -242,8 +242,12 @@ class BailianImageProviderTest {
         assertEquals("wan2.7-image", BailianModels.DEFAULT_MODEL);
         assertTrue(BailianModels.find("qwen-image-3.0-pro").orElseThrow().referenceImages()
                 == org.panelweft.api.Support.YES);
-        assertTrue(BailianModels.find("wan2.7-image").orElseThrow().referenceImages()
-                == org.panelweft.api.Support.UNKNOWN);
+        // Upstream protocol limits. PanelWeft still transmits text only.
+        for (var model : BailianModels.modelNames()) {
+            var profile = BailianModels.require(model);
+            assertEquals(org.panelweft.api.Support.YES, profile.referenceImages());
+            assertEquals(model.startsWith("wan") ? 9 : 3, profile.documentedReferenceImageLimit());
+        }
         assertFalse(BailianModels.find("unknown-model").isPresent());
         assertThrows(IllegalArgumentException.class,
                 () -> new RemoteImage("http://example.invalid/a.png", Media.PNG));

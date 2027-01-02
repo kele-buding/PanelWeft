@@ -1,7 +1,6 @@
 package org.panelweft.generation.provider;
 
 import java.net.URI;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -11,6 +10,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -48,7 +48,9 @@ public final class BailianImageProvider implements ImageProviderAdapter {
 
     public BailianImageProvider(BailianTransport transport, ObjectMapper mapper) {
         this.transport = Objects.requireNonNull(transport, "transport");
-        this.mapper = Objects.requireNonNull(mapper, "mapper");
+        this.mapper = Objects.requireNonNull(mapper, "mapper").copy()
+                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     }
 
     @Override
@@ -68,13 +70,15 @@ public final class BailianImageProvider implements ImageProviderAdapter {
             throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "MOCK_ENDPOINT",
                     "百炼适配器只接受真实端点");
         }
+        if (BailianTransport.tracingEnabled()) {
+            throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "HTTP_TRACING", "请关闭 HTTP 调试输出后再生成");
+        }
         URI uri = endpointUri(request.endpoint());
         String body = buildBody(request, profile);
-        return call(uri, request.endpoint(), body, profile, credentials);
+        return call(uri, request.endpoint(), body, credentials);
     }
 
     private CompletionStage<ProviderResult> call(URI uri, Endpoint endpoint, String body,
-                                                 BailianModelProfile profile,
                                                  CredentialGuard credentials) {
         CompletableFuture<ProviderResult> result = new CompletableFuture<>();
         // Claim the one-shot grant for either the transport or a terminal credential failure.
@@ -104,7 +108,7 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                             return;
                         }
                         try {
-                            result.complete(responseResult(http, profile));
+                            result.complete(responseResult(http));
                         } catch (RuntimeException invalid) {
                             result.completeExceptionally(callFailure(true,
                                     Code.PROVIDER_UNAVAILABLE, "RESPONSE",
@@ -172,7 +176,19 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         }
     }
 
+    /** Wan truncates longer prompts on the service. Qwen's token recommendation is not a character limit. */
+    public static void validatePrompt(BailianModelProfile profile, String prompt) {
+        if (prompt == null || prompt.isBlank()) {
+            throw callFailure(false, Code.INVALID_ARGUMENT, "EMPTY_PROMPT", "请填写生成要求");
+        }
+        if (profile.maxPromptCharacters() > 0 && prompt.codePointCount(0, prompt.length()) > profile.maxPromptCharacters()) {
+            throw callFailure(false, Code.INVALID_ARGUMENT, "PROMPT_TOO_LONG",
+                    "万相最多接收 5000 个字符，请精简生成要求或所选输入后重新预览");
+        }
+    }
+
     private String buildBody(ProviderRequest request, BailianModelProfile profile) {
+        validatePrompt(profile, request.prompt());
         ObjectNode root = mapper.createObjectNode();
         root.put("model", profile.model());
         ObjectNode input = root.putObject("input");
@@ -206,8 +222,7 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         }
     }
 
-    private ProviderResult responseResult(BailianHttpResponse response,
-                                          BailianModelProfile profile) {
+    private ProviderResult responseResult(BailianHttpResponse response) {
         int status = response.status();
         JsonNode root = null;
         try {
@@ -230,7 +245,8 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         String usageSource = usage == null ? "UNKNOWN" : "BAILIAN";
 
         if (status >= 200 && status < 300) {
-            if (root == null) {
+            if (root == null || status != 200 || root.path("success").isBoolean()
+                    && !root.path("success").booleanValue()) {
                 return outcome(AttemptRecord.RemoteOutcome.UNKNOWN, reportedCount,
                         requestId, status, "INVALID_RESPONSE", "百炼响应无法解析",
                         inputTokens, outputTokens, totalTokens, usageSource, List.of());
@@ -248,7 +264,7 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                         requestId, status, "INVALID_RESPONSE", "百炼图片引用不可用",
                         inputTokens, outputTokens, totalTokens, usageSource, List.of());
             }
-            if (images.size() != 1) {
+            if (images.size() != 1 || reportedCount != null && reportedCount != 1) {
                 return outcome(AttemptRecord.RemoteOutcome.UNKNOWN, reportedCount,
                         requestId, status, "RESPONSE_SHAPE", "百炼响应图片数量异常，停止自动交付",
                         inputTokens, outputTokens, totalTokens, usageSource, List.of());
@@ -258,10 +274,10 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                     null, null, inputTokens, outputTokens, totalTokens, reportedCount, null,
                     null, usageSource, images);
         }
-        if (status >= 400 && status < 500) {
+        if (status >= 400 && status < 500 && status != 408 && status != 499) {
             return outcome(AttemptRecord.RemoteOutcome.FAILED, reportedCount, requestId,
                     status, errorCode == null || errorCode.isBlank() ? "HTTP_" + status : errorCode,
-                    failureMessage(status), inputTokens, outputTokens, totalTokens, usageSource,
+                    failureMessage(status, errorCode), inputTokens, outputTokens, totalTokens, usageSource,
                     List.of());
         }
         return outcome(AttemptRecord.RemoteOutcome.UNKNOWN, reportedCount, requestId, status,
@@ -280,34 +296,43 @@ public final class BailianImageProvider implements ImageProviderAdapter {
                 totalTokens, reportedCount, null, null, usageSource, remoteImages);
     }
 
-    private List<RemoteImage> remoteImages(JsonNode root) {
-        List<RemoteImage> images = new ArrayList<>();
-        JsonNode choices = root.path("output").path("choices");
-        if (choices.isArray()) {
-            for (JsonNode choice : choices) {
-                JsonNode content = choice.path("message").path("content");
-                if (!content.isArray()) {
-                    continue;
-                }
-                for (JsonNode item : content) {
-                    JsonNode image = item.get("image");
-                    if (image != null && image.isTextual() && !image.asText().isBlank()) {
-                        images.add(new RemoteImage(image.asText(), Media.PNG));
-                    }
-                }
-            }
+    private static List<RemoteImage> remoteImages(JsonNode root) {
+        JsonNode output = root.path("output");
+        if (output.has("finished") && !output.get("finished").asBoolean(false)) return List.of();
+        JsonNode choices = output.path("choices");
+        if (!choices.isArray() || choices.size() != 1) return List.of();
+        JsonNode choice = choices.get(0);
+        if (choice.hasNonNull("finish_reason") && !"stop".equals(choice.get("finish_reason").textValue())
+                || choice.path("finished").isBoolean() && !choice.path("finished").booleanValue()) {
+            return List.of();
         }
-        return List.copyOf(images);
+        JsonNode message = choice.path("message");
+        if (message.has("role") && !"assistant".equals(message.get("role").textValue())) return List.of();
+        JsonNode content = message.path("content");
+        if (!content.isArray() || content.size() != 1) return List.of();
+        var item = content.get(0);
+        if (item.has("type") && !"image".equals(item.get("type").textValue())) return List.of();
+        String url = item.path("image").textValue();
+        if (url == null || !BailianImages.trusted(URI.create(url))) {
+            throw new IllegalArgumentException("不受信任的图片地址");
+        }
+        return List.of(new RemoteImage(url, Media.PNG));
     }
 
-    private static String failureMessage(int status) {
-        if (status == 401 || status == 403) {
-            return "百炼鉴权失败";
+    private static String failureMessage(int status, String errorCode) {
+        String code = errorCode == null ? "" : errorCode.toLowerCase(Locale.ROOT);
+        if (status == 401) return "百炼鉴权失败";
+        if (code.equals("arrearage") || code.equals("throttling.allocationquota")
+                || code.equals("insufficient_quota") || status == 402) {
+            return "服务额度或账户状态受限，请在服务方核对";
         }
-        if (status == 429) {
-            return "百炼请求被限流，未自动重试";
-        }
-        return "百炼拒绝请求";
+        return switch (status) {
+            case 403 -> "无权访问所选模型或服务，请核对模型授权及地域";
+            case 404 -> "服务或模型不存在，请核对服务地址及模型";
+            case 429 -> "百炼请求被限流，未自动重试";
+            case 400, 422 -> "百炼拒绝请求，请核对模型、输入内容及尺寸";
+            default -> "百炼拒绝请求";
+        };
     }
 
     private static String text(JsonNode root, String field) {
@@ -350,38 +375,43 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         }
     }
 
+    /**
+     * Single recipient identity for configuration, probing and inference. Accept the old native
+     * prefix or a pasted full inference URL once. Never resolve user-controlled relative paths.
+     */
+    public static String normalizeBaseUrl(String raw) {
+        try {
+            URI address = URI.create(raw == null ? "" : raw.strip());
+            String host = address.getHost();
+            if (!"https".equalsIgnoreCase(address.getScheme()) || host == null || !approvedHost(host)
+                    || !address.getRawAuthority().equalsIgnoreCase(host)
+                    && !address.getRawAuthority().equalsIgnoreCase(host + ":443")
+                    || address.getRawQuery() != null || address.getRawFragment() != null) {
+                throw new IllegalArgumentException();
+            }
+            String path = address.getRawPath();
+            int last = path.length();
+            while (last > 0 && path.charAt(last - 1) == '/') last--;
+            path = path.substring(0, last);
+            if (!path.isEmpty() && !path.equals("/api/v1") && !path.equals(ENDPOINT_PATH)) {
+                throw new IllegalArgumentException();
+            }
+            return "https://" + host.toLowerCase(Locale.ROOT);
+        } catch (IllegalArgumentException invalid) {
+            // URI.create diagnostics can contain the entire input, including a mistakenly pasted key.
+            throw new IllegalArgumentException("请填写受支持的百炼 HTTPS 服务根地址，去掉用户名、查询参数和片段");
+        }
+    }
+
+    static boolean sharedHost(String baseUrl) {
+        return APPROVED_SHARED_HOSTS.contains(URI.create(normalizeBaseUrl(baseUrl)).getHost());
+    }
+
     private static URI endpointUri(Endpoint endpoint) {
         try {
-            URI address = URI.create(endpoint.address());
-            if (!"https".equalsIgnoreCase(address.getScheme()) || address.getHost() == null
-                    || address.getUserInfo() != null || address.getQuery() != null
-                    || address.getFragment() != null
-                    || (address.getPort() != -1 && address.getPort() != 443)
-                    || !approvedHost(address.getHost())) {
-                throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
-                        "百炼端点不是已批准的官方业务空间或共享主机");
-            }
-            String path = address.getPath() == null ? "" : address.getPath();
-            while (path.endsWith("/")) {
-                path = path.substring(0, path.length() - 1);
-            }
-            if (path.isEmpty() || path.equals("/api/v1")) {
-                path = ENDPOINT_PATH;
-            }
-            if (!path.equals(ENDPOINT_PATH)) {
-                throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
-                        "百炼端点路径不符合已核实的同步图像接口");
-            }
-            return new URI("https", null, address.getHost().toLowerCase(Locale.ROOT), -1,
-                    path, null, null);
-        } catch (ProviderCallException failure) {
-            throw failure;
-        } catch (java.net.URISyntaxException failure) {
-            throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
-                    "百炼端点地址无效");
-        } catch (RuntimeException failure) {
-            throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT",
-                    "百炼端点地址无效");
+            return URI.create(normalizeBaseUrl(endpoint.address()) + ENDPOINT_PATH);
+        } catch (IllegalArgumentException invalid) {
+            throw callFailure(false, Code.PROVIDER_UNAVAILABLE, "ENDPOINT", "无效或不受支持的百炼服务地址");
         }
     }
 
@@ -392,7 +422,8 @@ public final class BailianImageProvider implements ImageProviderAdapter {
         }
         String[] labels = normalized.split("\\.", -1);
         return labels.length == 5
-                && labels[0].matches("[a-z0-9][a-z0-9_-]*")
+                && labels[0].matches("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+                && !labels[0].startsWith("sk-")
                 && APPROVED_WORKSPACE_REGIONS.contains(labels[1])
                 && labels[2].equals("maas")
                 && labels[3].equals("aliyuncs")

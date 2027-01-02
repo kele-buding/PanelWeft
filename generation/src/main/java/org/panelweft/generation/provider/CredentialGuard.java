@@ -11,6 +11,7 @@ import org.panelweft.api.CredentialStore;
 import org.panelweft.api.Endpoint;
 import org.panelweft.api.Result;
 import org.panelweft.api.Status;
+import org.panelweft.api.ServiceSetting;
 import org.panelweft.api.Unit;
 
 /**
@@ -71,12 +72,21 @@ public final class CredentialGuard {
      * and clears that copy after the store operation finishes.
      */
     public CompletionStage<Result<Unit>> set(Endpoint endpoint, char[] secret) {
+        return set(endpoint, null, secret);
+    }
+
+    public CompletionStage<Result<Unit>> set(ServiceSetting expected, char[] secret) {
+        return set(expected.endpoint(), expected, secret);
+    }
+
+    private CompletionStage<Result<Unit>> set(Endpoint endpoint, ServiceSetting expected, char[] secret) {
         Objects.requireNonNull(endpoint, "endpoint");
         Objects.requireNonNull(secret, "secret");
         invalidate(endpoint);
         char[] copy = secret.clone();
         try {
-            return store.set(endpoint, copy)
+            return (expected != null && store instanceof RevisionedCredentialStore versioned
+                    ? versioned.set(expected, copy) : store.set(endpoint, copy))
                     .whenComplete((result, failure) -> {
                         Arrays.fill(copy, '\0');
                         // A lost response may have changed the credential as well.
@@ -90,10 +100,19 @@ public final class CredentialGuard {
     }
 
     public CompletionStage<Result<Unit>> remove(Endpoint endpoint) {
+        return remove(endpoint, null);
+    }
+
+    public CompletionStage<Result<Unit>> remove(ServiceSetting expected) {
+        return remove(expected.endpoint(), expected);
+    }
+
+    private CompletionStage<Result<Unit>> remove(Endpoint endpoint, ServiceSetting expected) {
         Objects.requireNonNull(endpoint, "endpoint");
         invalidate(endpoint);
         try {
-            return store.remove(endpoint).whenComplete((result, failure) -> invalidate(endpoint))
+            return (expected != null && store instanceof RevisionedCredentialStore versioned
+                    ? versioned.remove(expected) : store.remove(endpoint)).whenComplete((result, failure) -> invalidate(endpoint))
                     .toCompletableFuture().minimalCompletionStage();
         } catch (RuntimeException failure) {
             invalidate(endpoint);
@@ -114,16 +133,29 @@ public final class CredentialGuard {
     public CompletionStage<Result<Unit>> use(Endpoint endpoint, Consumer<char[]> binder) {
         Objects.requireNonNull(endpoint, "endpoint");
         Objects.requireNonNull(binder, "binder");
-        return store.use(endpoint, secret -> {
+        return borrow(endpoint, proof == null ? null : proof.setting(), binder);
+    }
+
+    /** A content-free model probe has no prior proof, but still has an expected revision. */
+    public CompletionStage<Result<Unit>> use(ServiceSetting setting, Consumer<char[]> binder) {
+        return borrow(setting.endpoint(), setting, binder);
+    }
+
+    private CompletionStage<Result<Unit>> borrow(Endpoint endpoint, ServiceSetting expected,
+                                                  Consumer<char[]> binder) {
+        Consumer<char[]> checked = secret -> {
             try {
                 // A credential callback can arrive long after the settings were replaced.
-                if (proof == null || (proof.setting().endpoint().equals(endpoint)
+                if (proof == null || (proof.setting().equals(expected) && proof.setting().endpoint().equals(endpoint)
                         && capabilities.find(proof.setting()).orElse(null) == proof)) binder.accept(secret);
             } finally {
                 if (secret != null) {
                     Arrays.fill(secret, '\0');
                 }
             }
-        });
+        };
+        if (expected != null && store instanceof RevisionedCredentialStore versioned)
+            return versioned.use(expected, checked);
+        return store.use(endpoint, checked);
     }
 }

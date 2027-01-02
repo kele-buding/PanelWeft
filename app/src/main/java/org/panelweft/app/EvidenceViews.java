@@ -167,6 +167,8 @@ final class EvidenceViews implements TabProvider, NavigationContribution {
     }
 
     static String position(String text) {
+        if (text.matches("text-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) return "设定文字";
+        if (text.matches("shot(-[0-9]+)?")) return "来源分镜";
         return switch (text) {
             case "TOP" -> "上格";
             case "BOTTOM" -> "下格";

@@ -46,14 +46,14 @@ final class NativeCredentialStore implements CredentialStore, AutoCloseable {
         }
     }
 
-    private static String account(Endpoint endpoint) {
+    static String account(Endpoint endpoint, String slot) {
         URI address = URI.create(endpoint.address()).normalize();
         if (!"https".equalsIgnoreCase(address.getScheme()) || address.getHost() == null
                 || address.getUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null
                 || address.getPort() > 65535 || address.getPort() == 0) {
             throw new IllegalArgumentException("Unsupported service address");
         }
-        String key = endpoint.id() + "|" + address.getHost().toLowerCase(Locale.ROOT)
+        String key = slot + endpoint.id() + "|" + address.getHost().toLowerCase(Locale.ROOT)
                 + "|" + (address.getPort() < 0 ? 443 : address.getPort())
                 + "|" + (address.getRawPath().isEmpty() ? "/" : address.getRawPath());
         try {
@@ -69,12 +69,18 @@ final class NativeCredentialStore implements CredentialStore, AutoCloseable {
     }
 
     private <T> CompletionStage<Result<T>> run(Endpoint endpoint, char[] owned, Function<String, Result<T>> work) {
+        return submit(owned, () -> endpoint.mode() == Mode.REAL
+                ? work.apply(account(endpoint, "")) : fail(Code.INVALID_ARGUMENT));
+    }
+
+    /** Run a profile transaction without adding another credential thread per project. */
+    <T> CompletionStage<Result<T>> submit(char[] owned, Supplier<Result<T>> work) {
         var answer = new CompletableFuture<Result<T>>();
         try {
             serial.execute(() -> {
                 Result<T> outcome;
                 try {
-                    outcome = endpoint.mode() == Mode.REAL ? work.apply(account(endpoint)) : fail(Code.INVALID_ARGUMENT);
+                    outcome = work.get();
                 } catch (RuntimeException | LinkageError error) {
                     outcome = fail(Code.CREDENTIAL_UNAVAILABLE);
                 } finally {
@@ -86,22 +92,40 @@ final class NativeCredentialStore implements CredentialStore, AutoCloseable {
             wipe(owned);
             answer.complete(fail(Code.CREDENTIAL_UNAVAILABLE));
         }
-        return answer;
+        return answer.minimalCompletionStage();
     }
 
     @Override public CompletionStage<Result<CredentialState>> status(Endpoint endpoint) {
         if (endpoint.mode() == Mode.MOCK) return CompletableFuture.completedFuture(ok(CredentialState.ABSENT));
-        return run(endpoint, null, key -> {
-            char[] current = null;
-            try {
-                current = backend().read(key);
-                return ok(current == null ? CredentialState.ABSENT : CredentialState.PRESENT);
-            } catch (RuntimeException | LinkageError denied) {
-                return ok(CredentialState.UNREADABLE);
-            } finally {
-                wipe(current);
-            }
-        });
+        return run(endpoint, null, this::statusOf);
+    }
+
+    Result<CredentialState> statusOf(String key) {
+        char[] current = null;
+        try {
+            current = backend().read(key);
+            return ok(current == null ? CredentialState.ABSENT : CredentialState.PRESENT);
+        } catch (RuntimeException | LinkageError denied) {
+            return ok(CredentialState.UNREADABLE);
+        } finally {
+            wipe(current);
+        }
+    }
+
+    void stage(String key, char[] secret) {
+        backend().put(key, secret);
+        char[] stored = backend().read(key);
+        try {
+            if (!Arrays.equals(secret, stored)) throw new IllegalStateException("Credential not confirmed");
+        } finally {
+            wipe(stored);
+        }
+    }
+
+    void erase(String key) {
+        backend().remove(key);
+        if (statusOf(key).value() != CredentialState.ABSENT)
+            throw new IllegalStateException("Credential removal not confirmed");
     }
 
     @Override public CompletionStage<Result<Unit>> set(Endpoint endpoint, char[] secret) {
@@ -113,16 +137,18 @@ final class NativeCredentialStore implements CredentialStore, AutoCloseable {
     }
 
     @Override public CompletionStage<Result<Unit>> use(Endpoint endpoint, Consumer<char[]> authorized) {
-        return run(endpoint, null, key -> {
-            char[] borrowed = backend().read(key);
-            if (borrowed == null) return fail(Code.CREDENTIAL_UNAVAILABLE);
-            try {
-                authorized.accept(borrowed);
-                return ok(Unit.DONE);
-            } finally {
-                wipe(borrowed);
-            }
-        });
+        return run(endpoint, null, key -> borrow(key, authorized));
+    }
+
+    Result<Unit> borrow(String key, Consumer<char[]> authorized) {
+        char[] borrowed = backend().read(key);
+        if (borrowed == null) return fail(Code.CREDENTIAL_UNAVAILABLE);
+        try {
+            authorized.accept(borrowed);
+            return ok(Unit.DONE);
+        } finally {
+            wipe(borrowed);
+        }
     }
 
     @Override public CompletionStage<Result<Unit>> remove(Endpoint endpoint) {

@@ -160,7 +160,7 @@ final class Desktop implements AutoCloseable {
         dialog.initOwner(launcher);
         dialog.initModality(javafx.stage.Modality.WINDOW_MODAL);
         dialog.setTitle("应用设置");
-        var panel = StartViews.settings(themes, this, () -> {
+        var panel = StartViews.settings(themes, this, catalog.launcherServices(), () -> {
             compact.set(false);
             projects.values().forEach(w -> w.host().resetLayout());
             remember(UiPreferences.DEFAULT);
@@ -318,7 +318,7 @@ final class Desktop implements AutoCloseable {
                     if (samePath || window.id().equals(expected)) return Results.fail(Code.STATE_CONFLICT);
                 }
             }
-            runtime = ProjectRuntime.production(home);
+            runtime = catalog.projectWindow();
             Context context;
             if (mode == Launch.NEW_SAMPLE) {
                 SampleProject.seed(runtime, path, true);

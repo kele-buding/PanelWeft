@@ -219,6 +219,24 @@ public final class GenerationSchema {
                         ) STRICT""")),
                 new Migration("generation", 4, List.of(
                         "ALTER TABLE gen_remote_image ADD COLUMN fetch_claim TEXT")),
-                new Migration("generation", 5, List.of(PlanFeedback.SCHEMA, PlanReplacements.SCHEMA)));
+                new Migration("generation", 5, List.of(PlanFeedback.SCHEMA, PlanReplacements.SCHEMA)),
+                // SQLite cannot extend a CHECK in place. Only replace the B-owned leaf table.
+                new Migration("generation", 6, List.of(
+                """
+                CREATE TABLE gen_task_input_v6(
+                    task_id TEXT NOT NULL REFERENCES gen_task(task_id),
+                    ordinal INTEGER NOT NULL CHECK(ordinal>0),
+                    asset_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    use_kind TEXT NOT NULL CHECK(use_kind IN ('SOURCE','CHARACTER','SCENE','PROP')),
+                    position TEXT NOT NULL CHECK(length(trim(position))>0),
+                    note TEXT,
+                    PRIMARY KEY(task_id,ordinal),
+                    UNIQUE(task_id,position)
+                ) STRICT""",
+                "INSERT INTO gen_task_input_v6 SELECT task_id,ordinal,asset_id,version_id,use_kind,position,note FROM gen_task_input",
+                "DROP TABLE gen_task_input",
+                "ALTER TABLE gen_task_input_v6 RENAME TO gen_task_input",
+                "CREATE INDEX gen_task_input_asset ON gen_task_input(asset_id,version_id)")));
     }
 }

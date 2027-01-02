@@ -94,12 +94,8 @@ public final class LocalGeneration implements GenerationPort {
         }
         var clock = Clock.systemUTC();
         guard = new CredentialGuard(credentials, capabilities, previews::clear);
-        connections = new ConnectionService(capabilities, guard, setting -> {
-            if (realProbe == null || !BailianImageProvider.supports(setting.endpoint())) {
-                return unavailable(Code.PROVIDER_UNAVAILABLE, "未接入该端点或模型");
-            }
-            return realProbe.probe(setting);
-        }, clock);
+        connections = new ConnectionService(capabilities, guard, realProbe != null ? realProbe
+                : setting -> unavailable(Code.PROVIDER_UNAVAILABLE, "未接入该端点或模型"), clock);
         contexts = new ContextDraftService(assets, platform, connections, new PromptComposer(), previews);
         var submissions = new SubmissionService(repository, transactions, contexts, previews, clock);
         sends = new SendIntentCoordinator(repository, transactions, platform, assets, connections,
@@ -120,6 +116,8 @@ public final class LocalGeneration implements GenerationPort {
     public PlatformService platform() { return platform; }
     public ConnectionService connections() { return connections; }
     public CredentialGuard credentials() { return guard; }
+    public boolean verified(ServiceSetting setting) { return sends.verified(setting); }
+    public void configurationChanged() { capabilities.clear(); previews.clear(); }
     public void invalidatePreviews() { previews.clear(); }
     public void invalidate(Endpoint endpoint) { capabilities.invalidate(endpoint); invalidatePreviews(); }
     public void planGuard(Function<TaskId, CompletionStage<Result<Unit>>> guard) { sends.planGuard(guard); }
@@ -129,16 +127,24 @@ public final class LocalGeneration implements GenerationPort {
     public void taskEvents(EventBus events) {
         if (this.events != null) throw new IllegalStateException("Task events already connected");
         this.events = Objects.requireNonNull(events);
+        sends.onSending(this::publishTask);
     }
 
     private <T> CompletionStage<Result<T>> changed(TaskId task, CompletionStage<Result<T>> work) {
-        if (events != null) work.thenAccept(reply -> {
-            if (reply.status() == Status.OK || reply.status() == Status.UNKNOWN) {
-                events.publish(new Event(UUID.randomUUID(), session, Topic.TASK_CHANGED, Instant.now(),
-                        null, null, null, task, null));
-            }
-        });
+        // A failed GET or reconciliation can commit new evidence, too. This signal only
+        // invalidates readers. Observer failures cannot change the original command result.
+        if (events != null) work.whenComplete((reply, error) -> publishTask(task));
         return work;
+    }
+
+    private void publishTask(TaskId task) {
+        if (events == null) return;
+        try {
+            events.publish(new Event(UUID.randomUUID(), session, Topic.TASK_CHANGED,
+                    Instant.now(), null, null, null, task, null));
+        } catch (RuntimeException ignored) {
+            // A listener must never interrupt the handoff of an already confirmed response.
+        }
     }
 
     public CompletionStage<Result<GenerationPreview>> preview(Location entry, GenerationDraft draft) {
@@ -150,8 +156,9 @@ public final class LocalGeneration implements GenerationPort {
             if (result.status() != Status.OK || result.value().endpoint().mode() == Mode.MOCK) return result;
             var preview = result.value();
             try {
-                BailianImageProvider.validateOutput(BailianModels.require(preview.endpoint().model()),
-                        preview.parameters());
+                var profile = BailianModels.require(preview.endpoint().model());
+                BailianImageProvider.validateOutput(profile, preview.parameters());
+                BailianImageProvider.validatePrompt(profile, preview.prompt());
                 return result;
             } catch (ProviderCallException unsupported) {
                 previews.invalidate(preview);
@@ -195,7 +202,8 @@ public final class LocalGeneration implements GenerationPort {
     }
 
     public CompletionStage<Result<CandidateRecord>> land(DispatchOutcome response) {
-        return execute(() -> landResponse(response));
+        return execute(() -> response == null ? landResponse(null)
+                : changed(response.view().task(), landResponse(response)));
     }
 
     private CompletionStage<Result<CandidateRecord>> landResponse(DispatchOutcome response) {
@@ -209,6 +217,7 @@ public final class LocalGeneration implements GenerationPort {
             if (!pendingResponse.compareAndSet(response, null)) {
                 return unavailable(Code.STATE_CONFLICT, "下载已启动，请核对原任务");
             }
+            publishTask(task.task());
             return fetch(task.task(), task.attempt());
         }
         return landing.land(session, task.task(), task.attempt(), response.images())
@@ -217,19 +226,21 @@ public final class LocalGeneration implements GenerationPort {
 
     /** Explicit GET of the original URL. Never calls submit or the image provider. */
     public CompletionStage<Result<CandidateRecord>> download(TaskId task, int attempt) {
-        return execute(() -> {
-            var issued = pendingResponse.get();
-            if (issued != null && !issued.remoteImages().isEmpty()
-                    && task.equals(issued.view().task()) && attempt == issued.view().attempt()) {
-                return landResponse(issued);
-            }
-            return fetch(task, attempt);
-        });
+        return execute(() -> changed(task, downloadOriginal(task, attempt)));
+    }
+
+    private CompletionStage<Result<CandidateRecord>> downloadOriginal(TaskId task, int attempt) {
+        var issued = pendingResponse.get();
+        if (issued != null && !issued.remoteImages().isEmpty()
+                && task.equals(issued.view().task()) && attempt == issued.view().attempt()) {
+            return landResponse(issued);
+        }
+        return fetch(task, attempt);
     }
 
     private CompletionStage<Result<CandidateRecord>> fetch(TaskId task, int attempt) {
         return downloads == null ? unavailable(Code.PROVIDER_UNAVAILABLE, "未安装远程图片下载服务")
-                : downloads.download(session, task, attempt);
+                : downloads.download(session, task, attempt, () -> publishTask(task));
     }
 
     private CompletionStage<Result<CandidateRecord>> handoff(DispatchOutcome response, Result<CandidateRecord> result) {
@@ -267,7 +278,7 @@ public final class LocalGeneration implements GenerationPort {
 
     /** Explicit local recovery only. An existing operation must be reconciled, never replaced. */
     public CompletionStage<Result<CandidateRecord>> recoverPreparation(TaskId task, int attempt) {
-        return execute(() -> recoverLocal(task, attempt));
+        return execute(() -> changed(task, recoverLocal(task, attempt)));
     }
 
     private CompletionStage<Result<CandidateRecord>> recoverLocal(TaskId task, int attempt) {
@@ -299,10 +310,11 @@ public final class LocalGeneration implements GenerationPort {
         return execute(() -> changed(preview.taskId(), tasks.submit(preview, confirmation).thenCompose(result -> {
             if (result.status() != Status.OK) return LocalGeneration.<CandidateView>failure(result);
             var task = result.value();
+            publishTask(task.task());
             return switch (task.state()) {
-                case QUEUED -> dispatchConfirmed(task.task())
+                case QUEUED -> changed(task.task(), dispatchConfirmed(task.task()))
                         .thenCompose(sent -> sent.status() == Status.OK
-                                ? landResponse(sent.value()) : LocalGeneration.<CandidateRecord>failure(sent))
+                                ? changed(task.task(), landResponse(sent.value())) : LocalGeneration.<CandidateRecord>failure(sent))
                         .thenCompose(saved -> saved.status() == Status.OK
                                 ? workflow.retain(session, saved.value().candidateId()) : failure(saved));
                 case SUCCEEDED -> workflow.view(session, task.task(), task.attempt(), 1);

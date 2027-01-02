@@ -38,7 +38,8 @@ class GenerationMigrationTest {
             "fae4146aec3d43bd34ee2cbf7cc9f3194b33360d73fdc407fd9e536435e992c5",
             "1367b03cba736382d2fb79bfe0e5098000e8dbf557e9959c0221318c6f659103",
             "d97a56250bd0eb621062fa198590f21b720351c530fab685acc2f91f94e319e9",
-            "c60a513499581f6218ef86fe0ff5b405e6ea528b45d0e35b47b51e7bf892d9e6");
+            "c60a513499581f6218ef86fe0ff5b405e6ea528b45d0e35b47b51e7bf892d9e6",
+            "f1a51efbe196e7872e7f2ca9b724a8837a2e8996fa43efe5a3484cecd50ec3c4");
     private final GenerationRepository repository = new GenerationRepository();
     private final ProjectId project = new ProjectId(randomUUID());
     private final TaskId task = new TaskId(randomUUID());
@@ -49,7 +50,7 @@ class GenerationMigrationTest {
     private record History(TaskRecord task, AttemptRecord attempt, SendIntentRecord intent, CallRecord call,
                            CandidateRecord candidate, Receipt receipt) {}
 
-    @ParameterizedTest @ValueSource(ints = {1, 4, 5})
+    @ParameterizedTest @ValueSource(ints = {1, 4, 5, 6})
     void int16UpgradeAndReopenPreserveRegisteredCandidateAndOriginals(int version) throws Exception {
         var directory = root.resolve("历史项目");
         var home = root.resolve("catalog");
@@ -57,7 +58,7 @@ class GenerationMigrationTest {
         History original;
         String owner;
         byte[] bytes;
-        try (var runtime = version == 5 ? ProjectRuntime.production(home) : ProjectRuntime.assemble(home, historical)) {
+        try (var runtime = version == 6 ? ProjectRuntime.production(home) : ProjectRuntime.assemble(home, historical)) {
             value(runtime.create(new CreateProject(project, new OperationId(randomUUID()), directory, "历史", null)));
             var session = value(runtime.open(null, project, directory)).session();
             var member = new ShotMember(new DraftId(randomUUID()), null, null, new AssetEdit(Kind.SHOT,
@@ -89,7 +90,7 @@ class GenerationMigrationTest {
             try (var runtime = ProjectRuntime.production(home)) {
                 var session = value(runtime.open(null, project, directory)).session();
                 var backups = directory.resolve("backups");
-                if (version < 5) {
+                if (version < 6) {
                     try (var files = Files.list(backups)) {
                         var copies = files.filter(Files::isDirectory).toList();
                         assertEquals(1, copies.size());
@@ -99,7 +100,7 @@ class GenerationMigrationTest {
                     assertTrue(Files.notExists(backups));
                 }
                 var now = applied(directory);
-                assertEquals(List.of(1, 2, 3, 4, 5), now.stream().map(Applied::version).toList());
+                assertEquals(List.of(1, 2, 3, 4, 5, 6), now.stream().map(Applied::version).toList());
                 assertEquals(CHECKSUMS, now.stream().map(Applied::checksum).toList());
                 assertEquals(initial, now.subList(0, initial.size()));
                 if (pass == 0) upgraded = now;

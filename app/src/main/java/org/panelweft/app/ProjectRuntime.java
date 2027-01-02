@@ -24,6 +24,7 @@ import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.spi.CandidateParticipant;
 import org.panelweft.generation.store.PlanAttempts;
 import org.panelweft.generation.workspace.GenerationWorkspace;
+import org.panelweft.generation.workspace.ServiceSession;
 import org.panelweft.core.ResourceOperations;
 import org.panelweft.core.StructureOperations;
 import org.panelweft.core.DraftOperations;
@@ -50,6 +51,8 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     private final DraftService drafts;
     private final StructureService structures;
     private final OutputPlatform outputs;
+    private final ImageServices images;
+    private volatile ServiceSession launcher;
     private final CandidateService candidates;
     private final PlanOperations plans;
     private final GenerationPort generationPort;
@@ -82,7 +85,20 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
     }
 
     static ProjectRuntime production(Path home) {
-        return assemble(home, new ProjectGeneration());
+        return production(home, ImageServices.production());
+    }
+
+    static ProjectRuntime production(Path home, ImageServices images) {
+        var generation = new ProjectGeneration(images);
+        return new ProjectRuntime(home, generation.migrations(), generation.participant(), null, generation, images);
+    }
+
+    ProjectRuntime projectWindow() { return production(home, images); }
+
+    ServiceSession launcherServices() {
+        if (launcher == null) launcher = ServiceSession.launcher(
+                outputs, outputs.credentials(), images.catalog().apply(outputs.credentials()));
+        return launcher;
     }
 
     static ProjectRuntime assemble(Path home, GenerationModule module) {
@@ -96,6 +112,12 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
 
     private ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant,
                            GenerationPort port, GenerationModule module) {
+        this(home, generation, participant, port, module, ImageServices.production());
+    }
+
+    private ProjectRuntime(Path home, List<Migration> generation, CandidateParticipant participant,
+                           GenerationPort port, GenerationModule module, ImageServices images) {
+        this.images = images;
         this.home = home;
         this.layout = UiPreferences.read(home);
         var migrations = new ArrayList<>(CoreSchema.migrations());
@@ -112,12 +134,19 @@ final class ProjectRuntime implements ProjectService, AutoCloseable {
         assets = new AssetOperations(writes, resources);
         drafts = new DraftOperations(writes);
         structures = new StructureOperations(writes);
-        outputs = new OutputPlatform(home, () -> Optional.ofNullable(active));
+        outputs = new OutputPlatform(home, () -> Optional.ofNullable(active), images.vault());
         try {
             generationPort = module == null ? port : Objects.requireNonNull(module.connect(
                     new GenerationModule.Services(GenerationModule.transactions(storage), assets, assets, resources,
                             candidates, plans, outputs, outputs.credentials(), events, () -> active,
                             (write, item) -> CandidateTransactions.matchesRetain(writes, write, item))));
+            if (generationPort instanceof ProjectGeneration project) {
+                outputs.onSettingsChanged(setting -> {
+                    project.configurationChanged(setting);
+                    var welcome = launcher;
+                    if (welcome != null) welcome.configurationChanged(setting);
+                });
+            }
         } catch (RuntimeException | Error failure) {
             close();
             throw failure;

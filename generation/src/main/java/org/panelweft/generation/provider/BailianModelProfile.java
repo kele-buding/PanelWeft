@@ -36,6 +36,13 @@ public record BailianModelProfile(
         }
     }
 
+    public int maxPromptCharacters() {
+        return switch (model) {
+            case "wan2.7-image", "wan2.7-image-pro" -> 5000;
+            default -> 0; // Qwen documents a token recommendation rather than a character limit.
+        };
+    }
+
     public Support referenceImages() {
         return documentedReferenceImageLimit == null ? Support.UNKNOWN : Support.YES;
     }

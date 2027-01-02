@@ -130,7 +130,10 @@ final class FxWorkbench implements Workbench, AutoCloseable {
             else desktop.themeProperty().set(after);
         });
         tasks = new LocalTaskManager(session, Platform::runLater, this::showJob);
-        activity = new BottomPanel(job -> tasks.cancel(job.session(), job.job()), () -> panes.strip(false));
+        activity = new BottomPanel(job -> tasks.cancel(job.session(), job.job()),
+                job -> studio == null ? null : studio.jobLocation(job)
+                        .<Runnable>map(at -> () -> open(at).thenAccept(this::failedRoute)).orElse(null),
+                () -> panes.strip(false));
         pending = new PendingPanel(runtime, this::hasEditor, location -> open(location).thenAccept(this::failedRoute), () -> {
             if (selected() instanceof OverviewTab home) home.refreshRecovery();
         });
@@ -192,6 +195,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         pending.bind(studio.plans());
         studio.reviewEvents(runtime.events());
     }
+
+    GenerationWorkspace imageServices() { return studio; }
 
     PlanReview.Reader planReviews() { return new PlanReview.Reader(runtime, studio); }
 
@@ -414,6 +419,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         topics.addAll(Set.of(Topic.TASK_CHANGED, Topic.CANDIDATE_CHANGED, Topic.STEP_CHANGED));
         invalidations = runtime.events().subscribe(Optional.of(owner), topics, event -> Platform.runLater(() -> {
             if (closed || !owner.equals(event.session()) || session.get().filter(owner::equals).isEmpty()) return;
+            if (studio != null && event.version() != null) studio.inputChanged(event.version());
             changesToRead.add(event.topic());
             refreshViews.playFromStart();
         }));
@@ -975,7 +981,7 @@ final class FxWorkbench implements Workbench, AutoCloseable {
     }
 
     CompletionStage<Boolean> prepareExit() {
-        if (busy() || exiting) return CompletableFuture.completedFuture(false);
+        if (busy() || exiting || studio != null && studio.generationRunning()) return CompletableFuture.completedFuture(false);
         exiting = true;
         var active = session.get();
         CompletionStage<Boolean> closing = active.isPresent()
@@ -997,7 +1003,8 @@ final class FxWorkbench implements Workbench, AutoCloseable {
         if (!session.get().equals(Optional.of(expected))) {
             return failure(Code.SESSION_INVALID, "没有对应的项目会话");
         }
-        if (busy()) return failure(Code.STATE_CONFLICT, "请等待当前操作结束");
+        if (busy() || studio != null && studio.generationRunning())
+            return failure(Code.STATE_CONFLICT, "请等待当前操作结束");
         leaving = true;
         updateCommands();
         var selected = tabs.getTabs().stream()

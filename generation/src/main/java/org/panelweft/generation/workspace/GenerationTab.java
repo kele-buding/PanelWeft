@@ -23,6 +23,10 @@ final class GenerationTab extends StudioTab {
     private final VBox previewBox = new VBox(8);
     private final VBox resultBox = new VBox(8);
     private final ComboBox<String> size = new ComboBox<>();
+    private List<Parameters> sizes = List.of();
+    private boolean applyingSetting;
+    private boolean previewing;
+    private GenerationProgress progress;
     private final Button send = Ui.button("确认生成", Icon.PLAY, this::confirmGeneration);
     private final Button preview = Ui.button("预览发送内容", Icon.EYE, this::preview);
     private GenerationPreview frozen;
@@ -33,7 +37,12 @@ final class GenerationTab extends StudioTab {
     private boolean edited;
     private long revision;
     private boolean planSubmitted;
-    private CandidateId submittedCandidate;
+    private TaskId submittedTask;
+    private CandidateRecord delivered;
+    private Label deliverySummary;
+    private long submissionRevision;
+    private boolean waiting;
+    private Runnable releaseTask = () -> {};
     private boolean planChanged;
     private int planRequest;
     private Runnable releasePlan = () -> {};
@@ -45,12 +54,19 @@ final class GenerationTab extends StudioTab {
 
     GenerationTab(GenerationWorkspace studio, Location at) {
         super(studio, at);
+        // A fresh preview must stay in view even if an earlier result arrives underneath it.
+        resultBox.managedProperty().bind(resultBox.visibleProperty());
+        resultBox.visibleProperty().bind(javafx.beans.binding.Bindings.isEmpty(previewBox.getChildren()));
         setting = studio.selected();
         unsubscribe = studio.onSettings(() -> {
-            setting = studio.selected();
-            model.setText(service(setting.endpoint()));
+            var next = studio.selected();
+            boolean changed = !setting.equals(next);
+            setting = next;
+            if (shot == null || planSubmitted) return;
+            applySetting(changed);
             invalidate();
-            message.setText("生成设置或探测结果已变化，请重新预览");
+            if (!busy) message.setText(changed ? "已载入当前服务的默认尺寸，请核对模型与参数后重新预览"
+                    : "配置或连接验证已变化，请重新预览");
         });
         if (at.plan() != null) {
             releasePlan = studio.listen(() -> readPlan(false));
@@ -77,22 +93,7 @@ final class GenerationTab extends StudioTab {
 
     @Override public void activate(Location target) {
         super.activate(target);
-        // A review may have finished while this tab kept the original preview.
-        var id = submittedCandidate;
-        if (id == null) return;
-        studio.transactions.read(at.session(), () -> studio.repository.findCandidate(at.session(), id))
-                .thenAcceptAsync(row -> {
-                    if (closed || !id.equals(submittedCandidate) || row == null) return;
-                    boolean rejected = row.state() == CandidateRecord.State.REJECTED;
-                    if (!rejected && row.state() != CandidateRecord.State.ADOPTED) return;
-                    submittedCandidate = null;
-                    var review = go(rejected ? "查看拒绝记录" : "查看采用记录", Icon.REVIEW, studio.task(row.taskId(), id));
-                    review.setId("generation-review");
-                    var links = new FlowPane(8, 6, review, go("查看原任务", Icon.CLOCK, studio.task(row.taskId(), null)));
-                    if (rejected) links.getChildren().add(go("重新规划", Icon.PLAN, studio.at(View.IMPACT, frame)));
-                    message.setText(rejected ? "唯一候选已拒绝，如需重绘请重新规划。" : "候选已采用，可查看正式成果。");
-                    resultBox.getChildren().setAll(new Picture(this, "候选 · " + CandidateTab.state(row)).load(row.resourceId()), links);
-                }, studio::runLater);
+        if (submittedTask != null) studio.jobs.reload(submittedTask);
     }
 
     private void planTools(String title) {
@@ -120,7 +121,7 @@ final class GenerationTab extends StudioTab {
                 return;
             }
             var current = reply.value();
-            if (!requested && current.equals(plan)) return;
+            if (!requested && !planChanged && current.equals(plan)) return;
             invalidate();
             if (shot != null && (!current.inputs().equals(plan.inputs())
                     || !current.originalFrame().equals(frame))) {
@@ -150,7 +151,6 @@ final class GenerationTab extends StudioTab {
             return;
         }
         if (shot != null) {
-            resultBox.getChildren().clear();
             preview.setDisable(inputs.blocked());
             message.setText("已重读计划，请重新预览并核对后确认");
             return;
@@ -291,21 +291,28 @@ final class GenerationTab extends StudioTab {
             if (frame != null) body.getChildren().add(more("重绘原稿 · " + frameTitle,
                     new VBox(8, new Picture(this, frameTitle).from(frame), links(frame))));
         }
+        if (plan == null) releaseSources = studio.onInputChange(asset -> {
+            if (closed || frozen == null && !previewing) return;
+            if (!source.input().asset().equals(asset) && (frame == null || !frame.asset().equals(asset))
+                    && this.inputs.selected().stream().noneMatch(link -> link.input().asset().equals(asset))) return;
+            invalidate();
+            message.setText("资产记录已变化。请确认实际输入版本并重新预览。");
+        });
         this.inputs = new GenerationInputs(this, plan != null);
         var context = new VBox(8, this.inputs);
         for (var input : inputs) {
-            if (input.use() != Use.SOURCE) this.inputs.add(input, allowed(input));
+            if (input.use() != Use.SOURCE) this.inputs.add(input, textKind(input.use()) != null);
         }
         for (var input : shot.effective()) {
             if (plan == null || input.use() == Use.PROP || input.use() == Use.REFERENCE_IMAGE) {
                 this.inputs.add(input, false);
             }
         }
-        if (plan == null) for (var kind : List.of(Kind.CHARACTER, Kind.SCENE)) {
-            var use = kind == Kind.CHARACTER ? Use.CHARACTER : Use.SCENE;
-            var picker = new SourcePicker(studio, kind, "加入提示词", version -> this.inputs.pick(version.ref(), use));
+        if (plan == null) for (var use : List.of(Use.CHARACTER, Use.SCENE, Use.PROP)) {
+            var picker = new SourcePicker(studio, textKind(use), "加入提示词", version -> this.inputs.pick(version.ref(), use));
             pickers.add(picker);
-            context.getChildren().add(more(kind == Kind.CHARACTER ? "添加角色文字" : "添加场景文字", picker));
+            context.getChildren().add(more(use == Use.CHARACTER ? "添加角色文字"
+                    : use == Use.SCENE ? "添加场景文字" : "添加道具文字", picker));
         }
         if (frame != null && plan == null)
             context.getChildren().addFirst(wrap("取消勾选或移除的内容不会用于本次生成，也不会写入新画格的引用。"));
@@ -318,10 +325,10 @@ final class GenerationTab extends StudioTab {
         addition.setPrefRowCount(3);
         addition.textProperty().addListener((o, old, value) -> changed());
         var rebuild = Ui.button("重新构建", Icon.REFRESH, () -> { invalidate(); compose(); });
-        size.getItems().setAll("默认尺寸", "1024 × 1024", "1280 × 960", "960 × 1280");
-        size.getSelectionModel().selectFirst();
         size.setId("generation-size");
-        size.valueProperty().addListener((o, old, value) -> changed());
+        size.setAccessibleText("本次图片尺寸");
+        size.valueProperty().addListener((o, old, value) -> { if (!applyingSetting) changed(); });
+        applySetting(true);
         body.getChildren().addAll(section, Ui.row(8, Ui.label("基础提示词", "section"), Ui.spacer(), rebuild),
                 base, Ui.label("我的补充", "section"), addition, options(), previewBox, resultBox);
         preview.setId("generation-preview");
@@ -341,11 +348,27 @@ final class GenerationTab extends StudioTab {
         return new Link(shot.info().ref(), Use.SOURCE, position, null, null, null);
     }
 
-    private FlowPane options() {
-        model.setText(service(setting.endpoint()));
+    private void applySetting(boolean resetSize) {
+        var endpoint = setting.endpoint();
+        boolean real = endpoint.mode() == Mode.REAL;
+        model.setId("generation-model");
+        model.setText(service(endpoint) + (!real ? " · 离线演示" :
+                studio.connections().cached(setting).isEmpty() ? " · 请先测试连接"
+                        : studio.verified(setting) ? " · 已成功生成" : " · 真实生成尚未验证"));
+        send.setText(real ? "确认真实生成" : "确认生成");
+        if (!resetSize) return;
+        applyingSetting = true;
+        var defaults = real ? studio.config().defaults(setting) : OutputSizes.AUTOMATIC;
+        sizes = OutputSizes.choices(real ? endpoint.model() : null, defaults);
+        size.getItems().setAll(sizes.stream().map(OutputSizes::label).toList());
+        size.getSelectionModel().select(Math.max(0, sizes.indexOf(defaults)));
+        applyingSetting = false;
+    }
+
+    private VBox options() {
         var settings = Ui.button("服务与模型", Icon.SETTINGS, () -> studio.settings(root.getScene().getWindow()));
         settings.setId("generation-settings");
-        return new FlowPane(8, 6, model, size, settings);
+        return new VBox(6, model, new FlowPane(8, 6, new Label("图片尺寸"), size, settings));
     }
 
     static boolean usable(Detail detail) {
@@ -353,8 +376,13 @@ final class GenerationTab extends StudioTab {
                 && detail.info().content() == Access.AVAILABLE;
     }
 
-    private static boolean allowed(Link link) {
-        return link.use() == Use.CHARACTER || link.use() == Use.SCENE;
+    static Kind textKind(Use use) {
+        return switch (use) {
+            case CHARACTER -> Kind.CHARACTER;
+            case SCENE -> Kind.SCENE;
+            case PROP -> Kind.PROP;
+            default -> null;
+        };
     }
 
     void inputChanged(boolean userEdit) {
@@ -377,19 +405,16 @@ final class GenerationTab extends StudioTab {
 
     private void invalidate() {
         revision++;
-        if (frozen != null) message.setText("输入已变化，请重新预览");
+        previewing = false;
+        if (frozen != null || submittedTask != null && !planSubmitted && !busy)
+            message.setText("输入已变化，请重新预览");
         frozen = null;
         previewBox.getChildren().clear();
         send.setDisable(true);
     }
 
     private Parameters parameters() {
-        return switch (size.getSelectionModel().getSelectedIndex()) {
-            case 1 -> new Parameters(1, 1024, 1024, null);
-            case 2 -> new Parameters(1, 1280, 960, null);
-            case 3 -> new Parameters(1, 960, 1280, null);
-            default -> new Parameters(1, null, null, null);
-        };
+        return sizes.get(size.getSelectionModel().getSelectedIndex());
     }
 
     private void preview() {
@@ -399,8 +424,8 @@ final class GenerationTab extends StudioTab {
             return;
         }
         invalidate();
-        resultBox.getChildren().clear();
         long ticket = revision;
+        previewing = true;
         var draft = new GenerationDraft(new TaskId(UUID.randomUUID()), inputs.selected(), frame,
                 addition.getText(), parameters(), setting.endpoint().id(), plan, source);
         message.setText("正在核对版本和模型能力…");
@@ -408,23 +433,31 @@ final class GenerationTab extends StudioTab {
                 : studio.plans.preview(studio.local, entry, draft);
         request.whenCompleteAsync((reply, error) -> {
             if (closed || ticket != revision) return;
+            previewing = false;
             if (error != null || reply == null || reply.status() != Status.OK) {
                 message.setText(reply == null ? "未能取得预览，请重新核对" : reply.problem().message());
                 return;
             }
             var value = reply.value();
-            frozen = value;
             var endpoint = value.endpoint();
+            if (!setting.endpoint().equals(endpoint) || setting.revision() != value.settingRevision()) {
+                message.setText("预览期间服务已变化，请重新选择并核实当前服务。");
+                return;
+            }
+            frozen = value;
             String network = endpoint.mode() == Mode.REAL
-                    ? "真实网络调用 · " + endpoint.address() + "\n" + value.costNotice()
+                    ? "接收地址　" + endpoint.address() + "\n" + COST_NOTICE
+                            + (value.capability().catalogVerified() ? "" : "\n该地址暂不支持模型查询，服务授权尚未核实。")
                     : "本地模拟 · 不联网，不产生真实费用。演示图为 8 × 8 色块";
             var summary = value.promptSegments().stream()
-                    .map(item -> item.title() + " V" + item.versionNumber() + " · " + item.position()).collect(Collectors.joining("、"));
+                    .map(item -> item.title() + " V" + item.versionNumber() + " · " + inputPosition(item.use(), item.position()))
+                    .collect(Collectors.joining("、"));
             var full = read(value.prompt(), 6);
             full.setId("generation-final");
             previewBox.getChildren().setAll(Ui.label("发送前核对", "headline"),
                     wrap(service(endpoint) + " · " + output(value.parameters())), wrap(network),
-                    wrap("输入文字　" + summary + "\n参考图片　无" + (frame == null ? "" : "\n重绘原稿　" + frameTitle)), full);
+                    wrap("提示词与依赖　" + summary + "\n参考图片　无，仅发送文字"
+                            + (frame == null ? "" : "\n重绘目标　" + frameTitle + "（不上传原图）")), full);
             send.setDisable(false);
             message.setText("请核对上方最终提示词、版本与费用");
             scrollToEnd();
@@ -433,85 +466,181 @@ final class GenerationTab extends StudioTab {
 
     private void confirmGeneration() {
         var value = frozen;
-        if (value == null) return;
-        confirm("确认生成一张候选", service(value.endpoint()) + " · " + output(value.parameters())
-                + (value.endpoint().mode() == Mode.REAL ? "\n将外发预览中的文字，可能产生费用。确认发送？" : "\n仅运行本地模拟。"), () -> {
+        if (value == null || closed || busy || planSubmitted) return;
+        if (studio.jobs.running()) {
+            invalidate();
+            message.setText("已有生成任务正在执行，请在生成记录中查看进度。完成后请重新预览。");
+            return;
+        }
+        boolean real = value.endpoint().mode() == Mode.REAL;
+        String notice = !real ? "\n仅运行本地模拟。" : "\n接收地址　" + value.endpoint().address()
+                + "\n只发送预览中的提示词，不上传图片。"
+                + (value.capability().catalogVerified() ? "" : "\n此地址暂不支持模型查询，调用权限尚未核实。");
+        confirm(real ? "确认调用外部 AI 服务" : "确认生成一张候选",
+                (real ? COST_NOTICE + "\n" : "") + service(value.endpoint())
+                + (real ? "\n" : " · ") + output(value.parameters()) + notice, () -> {
             if (frozen != value) { message.setText("预览已失效，请重新核对"); return; }
             generate(value);
         });
     }
 
     private void generate(GenerationPreview value) {
-        busy(true);
+        invalidate();
+        if (studio.jobs.running()) {
+            message.setText("已有生成任务正在执行，请在生成记录中查看进度。完成后请重新预览。");
+            return;
+        }
         ++planRequest;
-        frozen = null;
-        send.setDisable(true);
-        var job = value.taskId();
+        waiting = true;
+        busy(true);
+        submissionRevision = revision;
+        releaseTask.run();
+        submittedTask = value.taskId();
+        delivered = null;
+        releaseTask = studio.jobs.watch(submittedTask, this::updateTask);
+        resultBox.getChildren().clear();
+        planSubmitted = value.plan() != null;
+        if (planSubmitted) {
+            preview.setDisable(true);
+            planHeader(at.plan(), at.step(), "任务 " + shortId(submittedTask.value()) + " · 正在处理");
+        }
+        message.setText("正在受理 · 正在准备生成请求…");
+        if (value.endpoint().mode() == Mode.REAL) progress = new GenerationProgress(this, submittedTask);
         var operation = new OperationId(UUID.randomUUID());
-        message.setText("正在受理并生成候选…");
-        report(job, JobState.RUNNING, message.getText());
-        var submitted = plan == null ? studio.local.generate(value, operation)
-                : studio.plans.generate(studio.local, value, operation);
-        submitted.whenCompleteAsync((result, failure) -> {
-            if (closed) return;
-            busy(false);
-            studio.refresh();
-            var original = job;
-            if (result != null && result.problem() != null && result.problem().code() == Code.STATE_CONFLICT) {
-                String id = result.problem().location();
-                if (id != null && id.length() == 36) {
-                    try { original = new TaskId(UUID.fromString(id)); }
-                    catch (IllegalArgumentException invalid) { /* A field location is not a task id. */ }
-                }
+        var workspace = studio;
+        workspace.jobs.execute(submittedTask, shot.name(), () -> value.plan() == null
+                ? workspace.local.generate(value, operation)
+                : workspace.plans.generate(workspace.local, value, operation));
+    }
+
+    void background(TaskId task) {
+        if (closed || !waiting || progress == null || !task.equals(submittedTask)) return;
+        studio.jobs.background(task);
+        endWait();
+        if (revision == submissionRevision) edited = false;
+        message.setText("生成任务已转入后台，可在后台任务或生成记录中查看进度。远端可能已执行或计费，请勿重复提交。");
+        resultBox.getChildren().setAll(go("查看原任务", Icon.CLOCK, studio.task(task, null)));
+        scrollToEnd();
+    }
+
+    private void endWait() {
+        waiting = false;
+        if (progress != null) { progress.close(); progress = null; }
+        busy(false);
+    }
+
+    /** Only the latest task is subscribed. Results belong to their own panel and never
+     * consume an edited draft, a second preview, or a different confirmation's busy flag. */
+    private void updateTask(GenerationJobs.Update update) {
+        if (closed) return;
+        var status = update.status();
+        if (update.active()) {
+            if (waiting) {
+                if (progress != null) progress.admitted();
+                message.setText(status.message());
             }
-            var taskLink = go("查看原任务", Icon.CLOCK, studio.task(original, null));
-            if (failure != null || result == null || result.status() != Status.OK) {
-                String reason = failure != null || result == null ? "结果待核对，请查询原任务"
-                        : result.problem().message();
-                if (result != null && result.status() == Status.UNKNOWN) reason = "结果待核对 · " + reason;
-                message.setText(reason);
-                if (plan == null) resultBox.getChildren().setAll(taskLink);
-                else readPlan(false);
-                report(job, JobState.FAILED, reason);
-            } else {
-                edited = false;
-                if (plan != null) {
-                    planSubmitted = true;
-                    submittedCandidate = result.value().source().candidate();
-                    planHeader(at.plan(), at.step(), "任务 " + shortId(job.value()) + " · 已生成候选");
-                    preview.setDisable(true);
-                }
-                previewBox.getChildren().clear();
-                var candidate = result.value();
-                message.setText("已获得候选，采用后才写入正式画格");
-                var open = go("核对并采用", Icon.REVIEW, studio.task(job, candidate.source().candidate()));
-                open.setId("generation-review");
-                open.getStyleClass().add("primary");
-                resultBox.getChildren().setAll(new Picture(this, "候选 · 待审核").load(candidate.image()),
-                        new FlowPane(8, 6, open, taskLink));
-                report(job, JobState.COMPLETED, "已登记候选");
+            else if (status.candidate() == null) {
+                if (!busy && revision == submissionRevision) message.setText(status.message());
+                displayDelivery(status);
             }
-            scrollToEnd();
-        }, studio::runLater);
+            return;
+        }
+        boolean foreground = waiting;
+        if (foreground) endWait();
+        if (!status.task().equals(submittedTask) || update.missing()) {
+            // An equal wire request can belong to another plan or to an ordinary redraw.
+            // Offer navigation, but never borrow that task's candidate or step identity.
+            releaseTask.run();
+            submittedTask = null;
+            delivered = null;
+            String text = update.missing() ? status.message() : "相同请求仍待核对，请查看原任务";
+            resultBox.getChildren().setAll(wrap(text));
+            if (!update.missing()) resultBox.getChildren().add(go("查看原任务", Icon.CLOCK, studio.task(status.task(), null)));
+            if (!busy && revision == submissionRevision) message.setText(text);
+            if (plan != null) {
+                planSubmitted = false;
+                planChanged = true;
+                readPlan(false);
+            }
+            return;
+        }
+        boolean unchanged = !busy && submissionRevision == revision;
+        if (unchanged || foreground) {
+            applySetting(false);
+            message.setText(status.message());
+            if (foreground && unchanged && status.candidate() != null) edited = false;
+        }
+        if (plan != null) {
+            planHeader(at.plan(), at.step(), "任务 " + shortId(submittedTask.value()) + " · " + status.message());
+            // A failed download still owns the step. Only a terminal result without a
+            // candidate can require a fresh read to decide if the step is executable.
+            if (status.candidate() != null || status.state() == JobState.QUEUED) {
+                ++planRequest;
+                planSubmitted = true;
+                preview.setDisable(true);
+            } else if (planSubmitted) {
+                planSubmitted = false;
+                planChanged = true;
+                readPlan(false);
+            }
+        }
+        displayDelivery(status);
+        if (foreground && unchanged) scrollToEnd();
+    }
+
+    private void displayDelivery(GenerationStatus status) {
+        var row = status.candidate();
+        var task = go("查看原任务", Icon.CLOCK, studio.task(status.task(), null));
+        if (row == null) {
+            delivered = null;
+            resultBox.getChildren().setAll(wrap(status.message()), task);
+            return;
+        }
+        if (row.equals(delivered)) {
+            if (row.state() != CandidateRecord.State.ADOPTED) deliverySummary.setText(status.message());
+            return;
+        }
+        delivered = row;
+        String action = switch (row.state()) {
+            case ADOPTED -> "查看采用记录";
+            case REJECTED -> "查看拒绝记录";
+            default -> "核对并采用";
+        };
+        var review = go(action, Icon.REVIEW, studio.task(row.taskId(), row.candidateId()));
+        review.setId("generation-review");
+        if (row.state() == CandidateRecord.State.AVAILABLE) review.getStyleClass().add("primary");
+        var links = new FlowPane(8, 6, review, task);
+        var summary = wrap(status.message());
+        deliverySummary = summary;
+        if (row.state() == CandidateRecord.State.REJECTED && plan != null && frame != null)
+            links.getChildren().add(go("重新规划", Icon.PLAN, studio.at(View.IMPACT, frame)));
+        if (row.state() == CandidateRecord.State.ADOPTED && row.adoptedAssetId() != null) {
+            var ref = new Ref(row.adoptedAssetId(), row.adoptedVersionId());
+            links.getChildren().addFirst(go("查看正式画格", Icon.IMAGE, studio.at(View.FRAME, ref)));
+            studio.assets.detail(studio.query(), ref).thenAcceptAsync(reply -> {
+                if (!closed && delivered == row && reply.status() == Status.OK
+                        && ref.equals(reply.value().info().ref())) summary.setText("已采用 · " + caption(reply.value()));
+            }, studio::runLater);
+        }
+        resultBox.getChildren().setAll(summary, new Picture(this, "候选 · " + CandidateTab.state(row))
+                .load(row.resourceId()), links);
     }
 
     private void scrollToEnd() {
+        long stamp = revision;
         studio.runLater(() -> {
-            if (closed) return;
+            if (closed || stamp != revision) return;
             root.applyCss();
             root.layout();
             scroll.setVvalue(scroll.getVmax());
         });
     }
 
-    private void report(TaskId job, JobState state, String message) {
-        studio.host.showJob(new JobView(job.value(), at.session(), "生成 · " + shot.name(), state,
-                new Progress(message, 0, null), false, message));
-    }
-
     @Override public void close() {
         if (shotPicker != null) shotPicker.close();
         pickers.forEach(SourcePicker::close);
+        if (progress != null) progress.close();
+        releaseTask.run();
         unsubscribe.run();
         releasePlan.run();
         releaseSources.run();

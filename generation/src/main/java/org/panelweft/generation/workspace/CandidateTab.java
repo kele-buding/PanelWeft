@@ -127,7 +127,7 @@ final class CandidateTab extends StudioTab {
         body.getChildren().setAll(wrap(service(source.endpoint()) + "    " + date(row.createdAt())),
                 pictures, evidence, more("生成来源与实际提示词", new VBox(8,
                         wrap(output(source.sent()) + " · 无参考图片外发"), read(source.prompt(), 5),
-                        read(source.inputs().stream().map(link -> link.position()
+                        read(source.inputs().stream().map(link -> inputPosition(link.use(), link.position())
                                 + (link.note() == null ? "" : " · " + link.note()))
                                 .collect(java.util.stream.Collectors.joining("\n")), 3),
                         read("任务 " + at.task().value() + "\n候选 " + at.candidate().value()
@@ -181,7 +181,7 @@ final class CandidateTab extends StudioTab {
                     var predecessor = context.step().spec().inputs().get(i).predecessor();
                     var origin = predecessor != null ? "前置成果 " + shortId(predecessor)
                             : prior.input().equals(input.input()) ? "沿用" : "更新";
-                    origins.add(input.position() + " · " + origin);
+                    origins.add(inputPosition(input.use(), input.position()) + " · " + origin);
                 }
                 var pending = context.step().state() != StepState.AWAITING_ACCEPTANCE;
                 basis.setText((pending ? "原候选已生成，计划状态尚未同步。确认采用时将先核对并尝试恢复，不会重新调用模型。\n" : "")
@@ -189,6 +189,14 @@ final class CandidateTab extends StudioTab {
             }
             controls();
         }, studio::runLater);
+    }
+
+    /** Core preparation allocates a resource id before the RETAIN transaction has committed. */
+    static boolean registered(CandidateRecord row) {
+        return row != null && row.resourceId() != null && switch (row.state()) {
+            case AVAILABLE, REJECTED, ADOPTED -> true;
+            default -> false;
+        };
     }
 
     static String state(CandidateRecord row) {
@@ -259,7 +267,7 @@ final class CandidateTab extends StudioTab {
             busy(false);
             if (error != null || result == null) message.setText("状态待核对，请重新读取");
             else if (result.status() != Status.OK) message.setText(result.problem().message());
-            else { studio.refresh(); load(); }
+            else { studio.jobs.reload(at.task()); studio.refresh(); load(); }
         }, studio::runLater);
     }
 
@@ -325,6 +333,7 @@ final class CandidateTab extends StudioTab {
                 if (closed) return;
                 if (failure != null || !Boolean.TRUE.equals(done)) { pending(); return; }
                 busy(false);
+                studio.jobs.reload(at.task());
                 studio.refresh();
                 if (review.pending() != null) { load(); return; }
                 if (delivery.canReconfirm()) {

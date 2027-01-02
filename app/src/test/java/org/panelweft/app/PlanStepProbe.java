@@ -326,7 +326,12 @@ public final class PlanStepProbe {
         runtime = project.runtime();
         session = project.context().session();
         until(() -> active(project) instanceof OverviewTab);
+        // A macOS visual area of 827 px can clamp an 800 px scene to 799 px.
+        // Ask for the full test height including decorations before checking exact dimensions.
+        double minimum = fx(stage::getMinHeight);
+        change(() -> stage.setMinHeight(800 + stage.getHeight() - stage.getScene().getHeight()));
         size(stage, 1280, 800);
+        change(() -> stage.setMinHeight(minimum));
         change(() -> {
             project.host().showLibrary();
             project.host().panes().left(true);

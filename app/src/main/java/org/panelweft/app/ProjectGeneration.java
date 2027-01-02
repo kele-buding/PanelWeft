@@ -9,6 +9,7 @@ import org.panelweft.api.*;
 import org.panelweft.core.CandidateTransactions;
 import org.panelweft.core.WriteCoordinator;
 import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.provider.BailianImageProvider;
 import org.panelweft.generation.api.GenerationPort;
 import org.panelweft.generation.api.TaskView;
 import org.panelweft.generation.candidate.CandidateParticipantImpl;
@@ -30,7 +31,19 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     private final GenerationRepository repository = new GenerationRepository();
     private final CandidateParticipant participant = new CandidateParticipantImpl(repository,
             java.time.Clock.systemUTC(), CandidateTransactions::matchesImage);
+    private final ImageServices images;
     private Services services;
+
+    ProjectGeneration() { this(ImageServices.production()); }
+
+    ProjectGeneration(ImageServices images) { this.images = images; }
+
+    /** Immediately invalidate the worker gate. The owning workspace checks its FX session again. */
+    synchronized void configurationChanged(ServiceSetting setting) {
+        if (active != null) active.configurationChanged();
+        if (workspace != null) workspace.configurationChanged(setting);
+    }
+
     private ProjectTxSupport transactions;
     private LocalGeneration active;
     private GenerationWorkspace workspace;
@@ -83,7 +96,9 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
                 if (active == null) {
                     active = new LocalGeneration(session, context.project().directory().resolve(".generation-responses"),
                             repository, transactions, services.assets(), services.commands(), services.resources(),
-                            services.candidates(), services.platform(), services.credentials(), services.retainCheck());
+                            services.candidates(), services.platform(), services.credentials(), services.retainCheck(),
+                            new BailianImageProvider(images.inference()), images.catalog().apply(services.credentials()),
+                            images.download());
                     active.taskEvents(services.events());
                 }
                 return ok(Unit.DONE);
@@ -93,7 +108,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
 
     @Override public synchronized CompletionStage<Result<Unit>> quiesce(Session session, boolean detachConfirmed) {
         if (active != null && !session.equals(active.session())) return completedFuture(fail(Code.SESSION_INVALID));
-        if (recovery != null || running != 0) return completedFuture(fail(Code.STATE_CONFLICT));
+        if (recovery != null || running != 0 || workspace != null && workspace.generationRunning())
+            return completedFuture(fail(Code.STATE_CONFLICT));
         if (active == null) return completedFuture(ok(Unit.DONE));
         paused = true;
         return active.quiesce(session, detachConfirmed);
@@ -110,7 +126,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
     /** Manual Core recovery keeps this session and all its preview identities. */
     synchronized boolean pauseIfIdle() {
         // Keep any unconfirmed response in memory through refresh. Closing still requires handoff.
-        if (recovery != null || running != 0 || active == null) return false;
+        if (recovery != null || running != 0 || active == null || workspace != null && workspace.generationRunning())
+            return false;
         recovery = active.pauseIfIdle().orElse(null);
         return recovery != null;
     }
@@ -164,7 +181,8 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
                     || !candidate.taskId().value().equals(pending.subject())) {
                 return completedFuture(org.panelweft.core.Results.<CandidateView>fail(Code.STATE_CONFLICT));
             }
-            return local.reconcileRetained(candidate.candidateId());
+            return local.reconcileRetained(candidate.candidateId()).whenComplete((reply, error) ->
+                    deliveryChanged(session, candidate.taskId()));
         })).thenApply(result -> result.status() == Status.OK
                 ? displayed.status() == Status.OK && result.value().image().equals(pending.resource())
                 : displayed.status() == Status.FAILED && displayed.problem().equals(result.problem()))
@@ -223,7 +241,19 @@ final class ProjectGeneration implements GenerationModule, GenerationPort {
         });
     }
 
+    // Manual writer recovery may close an interrupted attempt without a new Core commit.
+    // In that case there is no CANDIDATE_CHANGED to invalidate the previous pending status.
+    private void deliveryChanged(Session session, TaskId task) {
+        try {
+            services.events().publish(new Event(java.util.UUID.randomUUID(), session, Topic.TASK_CHANGED,
+                    java.time.Instant.now(), null, null, null, task, null));
+        } catch (RuntimeException ignored) {
+            // A notification cannot alter a reconciled receipt.
+        }
+    }
+
     private CompletionStage<Result<Unit>> recoveryResult(Session session, CandidateRecord row, Result<?> result) {
+        deliveryChanged(session, row.taskId());
         if (result.status() == Status.OK) return completedFuture(ok(Unit.DONE));
         if (result.status() == Status.UNKNOWN) return completedFuture(fail(Code.PENDING));
         // A verified non-commit is a successful check only after B has actually closed the attempt.

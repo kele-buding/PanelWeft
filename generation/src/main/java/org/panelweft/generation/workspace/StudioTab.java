@@ -12,6 +12,7 @@ import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import org.panelweft.api.*;
 import org.panelweft.ui.*;
+import org.panelweft.generation.provider.BailianModels;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
@@ -80,9 +81,25 @@ abstract class StudioTab implements WorkspaceTab {
                 + (info.ability().readable() && info.content() == Access.AVAILABLE ? "" : " · 资源不可读");
     }
 
-    static String service(Endpoint endpoint) {
-        return (endpoint.mode() == Mode.REAL ? "百炼 · " : "本地模拟 · ") + endpoint.model();
+    /** Keep authored locations intact. Internal link positions are only for matching and replay. */
+    static String inputPosition(Use use, String position) {
+        if (use == Use.SOURCE && position.matches("shot(-[0-9]+)?")) return "来源分镜";
+        if (!position.matches("text-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) return position;
+        return switch (use) {
+            case CHARACTER -> "角色";
+            case SCENE -> "场景";
+            case PROP -> "道具";
+            default -> position;
+        };
     }
+
+    static String service(Endpoint endpoint) {
+        if (endpoint.mode() == Mode.MOCK) return "本地模拟 · " + endpoint.model();
+        if (BailianModels.find(endpoint.model()).isEmpty()) return "真实服务 · " + endpoint.model();
+        return "真实服务 · 百炼 · " + BailianModels.displayName(endpoint.model()) + "（" + endpoint.model() + "）";
+    }
+
+    static final String COST_NOTICE = "本次操作将调用外部 AI 服务，可能消耗服务额度或产生费用。";
 
     static String output(Parameters p) {
         return "单图 · " + (p.width() == null ? "默认尺寸" : p.width() + " × " + p.height())

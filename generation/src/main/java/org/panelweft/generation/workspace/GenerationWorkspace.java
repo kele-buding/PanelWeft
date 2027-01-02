@@ -1,6 +1,7 @@
 package org.panelweft.generation.workspace;
 
 import java.util.*;
+import java.util.function.Consumer;
 import org.panelweft.api.*;
 import org.panelweft.generation.LocalGeneration;
 import org.panelweft.generation.plan.PlanWorkflow;
@@ -11,10 +12,12 @@ import org.panelweft.generation.store.*;
 import org.panelweft.ui.*;
 
 /** Project-scoped contributions. Share the running module's session, transaction gateway and provider. */
-public final class GenerationWorkspace implements TabProvider, AutoCloseable {
+public final class GenerationWorkspace implements TabProvider, ServiceSession, AutoCloseable {
     final Session session;
     final LocalGeneration local;
     final Workbench host;
+    final GenerationJobs jobs;
+    private Subscription jobEvents;
     final AssetQueryService assets;
     final ResourceService resources;
     final GenerationRepository repository;
@@ -25,10 +28,13 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     final ProjectService projects;
     private final AssetCommandService commands;
     private final Set<Runnable> configurations = new LinkedHashSet<>();
+    private ServiceSetting latestSaved;
+    public ServiceSetting latestSaved() { return latestSaved; }
     private ServiceSetting selected = LocalGeneration.MOCK;
     private boolean closed;
     private EventBus reviewEvents;
     private final Set<Runnable> sources = new LinkedHashSet<>();
+    private final Set<Consumer<AssetId>> inputListeners = new LinkedHashSet<>();
     private final Set<Runnable> observers = new LinkedHashSet<>();
 
     public GenerationWorkspace(LocalGeneration local, GenerationRepository repository,
@@ -43,6 +49,13 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
         this.assets = assets;
         this.resources = resources;
         this.host = host;
+        jobs = new GenerationJobs(session, host, (id, live) -> transactions.read(session,
+                () -> GenerationStatus.Evidence.read(repository, session, id)).thenCompose(evidence -> {
+            if (evidence == null) return CompletableFuture.completedFuture(null);
+            if (!evidence.needsPlan()) return CompletableFuture.completedFuture(evidence.describe(live, null));
+            return updates.get(query(), evidence.task().planId()).handle((plan, error) ->
+                    evidence.describe(live, plan == null ? null : plan.value()));
+        }), this::runLater, this::refresh);
         this.projects = projects;
         this.commands = commands;
         plans = new PlanWorkflow(session, updates, assets, commands, projects, repository, transactions);
@@ -61,8 +74,21 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
         return transactions.read(session, () -> PlanCandidate.read(session, batch));
     }
 
-    /** A local review mark has no Core command to publish its change. */
-    public void reviewEvents(EventBus events) { reviewEvents = Objects.requireNonNull(events); }
+    /** Core delivers adoption, B publishes rejection. Both invalidate the original job. */
+    public void reviewEvents(EventBus events) {
+        reviewEvents = Objects.requireNonNull(events);
+        if (jobEvents != null) jobEvents.close();
+        jobEvents = events.subscribe(Optional.of(session),
+                Set.of(Topic.TASK_CHANGED, Topic.CANDIDATE_CHANGED, Topic.STEP_CHANGED),
+                event -> runLater(() -> jobs.changed(event)));
+    }
+
+    /** The host guards project handover even after the originating tab is gone. */
+    public boolean generationRunning() { return jobs.running(); }
+
+    public Optional<Location> jobLocation(JobView job) {
+        return jobs.owns(job) ? Optional.of(task(new TaskId(job.job()), null)) : Optional.empty();
+    }
 
     CompletionStage<Result<CandidateView>> reject(CandidateAdoption.Review review) {
         var write = adoption.reject(review);
@@ -88,12 +114,26 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
         List.copyOf(configurations).forEach(Runnable::run);
     }
 
-    Runnable onSettings(Runnable listener) {
+    public Runnable onSettings(Runnable listener) {
         configurations.add(listener);
         return () -> configurations.remove(listener);
     }
 
-    public void settings(javafx.stage.Window owner) { ServiceSettings.show(this, owner); }
+    public ServiceConfiguration config() { return services; }
+    public boolean supportsReal() { return local.supportsReal(); }
+    public org.panelweft.generation.provider.ConnectionService connections() { return local.connections(); }
+    public void invalidate(Endpoint endpoint) { local.invalidate(endpoint); }
+    public boolean verified(ServiceSetting setting) { return local.verified(setting); }
+
+    /** An edit in another window never opts an offline workspace into a paid service. */
+    public void configurationChanged(ServiceSetting saved) {
+        runLater(() -> {
+            if (ServiceSession.newer(latestSaved, saved)) return;
+            latestSaved = saved;
+            if (selected.equals(saved) || ServiceSession.newer(selected, saved)) return;
+            settingsChanged(selected.endpoint().mode() == Mode.REAL && saved.enabled() ? saved : LocalGeneration.MOCK);
+        });
+    }
 
     /** Only after the registered candidate and source have been displayed to the user. */
     CompletionStage<Boolean> received(CandidateRecord row) {
@@ -150,7 +190,7 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
     }
 
     /** Terminal UI callbacks only. Check the live project at FX delivery, even if the read succeeded. */
-    void runLater(Runnable update) {
+    public void runLater(Runnable update) {
         javafx.application.Platform.runLater(() -> projects.current().thenAccept(current -> {
             if (current.status() != Status.OK || current.value().map(Context::session).filter(session::equals).isEmpty())
                 return;
@@ -175,6 +215,16 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
         return () -> observers.remove(refresh);
     }
 
+    Runnable onInputChange(Consumer<AssetId> listener) {
+        inputListeners.add(listener);
+        return () -> inputListeners.remove(listener);
+    }
+
+    /** Revoke affected previews before the coalesced refresh of lists, reviews and plans. */
+    public void inputChanged(Ref version) {
+        List.copyOf(inputListeners).forEach(listener -> listener.accept(version.asset()));
+    }
+
     Runnable onSources(Runnable refresh) {
         sources.add(refresh);
         return () -> sources.remove(refresh);
@@ -184,8 +234,11 @@ public final class GenerationWorkspace implements TabProvider, AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        if (jobEvents != null) jobEvents.close();
+        jobs.close();
         observers.clear();
         sources.clear();
+        inputListeners.clear();
         configurations.clear();
     }
 

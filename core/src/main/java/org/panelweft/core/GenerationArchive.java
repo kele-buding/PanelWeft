@@ -57,7 +57,7 @@ final class GenerationArchive {
         int shots = 0;
         for (var link : source.inputs()) {
             if (link.use() == Use.SOURCE && source.shot().equals(link.input())) shots++;
-            else if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) return false;
+            else if (link.use() != Use.CHARACTER && link.use() != Use.SCENE && link.use() != Use.PROP) return false;
         }
         return shots == 1;
     }

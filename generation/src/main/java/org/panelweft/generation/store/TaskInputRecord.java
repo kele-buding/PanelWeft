@@ -11,7 +11,7 @@ import org.panelweft.api.Use;
 public record TaskInputRecord(TaskId taskId, int ordinal, Ref input, Use useKind,
                               String position, String note) {
 
-    private static final Set<Use> ALLOWED = Set.of(Use.SOURCE, Use.CHARACTER, Use.SCENE);
+    private static final Set<Use> ALLOWED = Set.of(Use.SOURCE, Use.CHARACTER, Use.SCENE, Use.PROP);
 
     public TaskInputRecord {
         Objects.requireNonNull(taskId, "taskId");

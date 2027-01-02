@@ -64,6 +64,11 @@ public final class RemoteImageDownloadService {
 
     public CompletionStage<Result<CandidateRecord>> download(Session session, TaskId taskId,
                                                              int attemptNo) {
+        return download(session, taskId, attemptNo, () -> {});
+    }
+
+    public CompletionStage<Result<CandidateRecord>> download(Session session, TaskId taskId,
+                                                            int attemptNo, Runnable started) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(taskId, "taskId");
         return CompletableFuture.completedFuture(session)
@@ -72,14 +77,14 @@ public final class RemoteImageDownloadService {
                     if (loaded.status() != Status.OK) {
                         return completed(CandidateResults.<CandidateRecord>copyFailure(loaded));
                     }
-                    return downloadLoaded(session, loaded.value());
+                    return downloadLoaded(session, loaded.value(), started);
                 })
                 .exceptionally(TaskResults::storageFailure)
                 .minimalCompletionStage();
     }
 
     private CompletionStage<Result<CandidateRecord>> downloadLoaded(Session session,
-                                                                     DownloadContext context) {
+                                                                     DownloadContext context, Runnable started) {
         var key = new ActiveKey(session, context.candidate().candidateId());
         // Every execution gets a fresh token, even when retrying the same durable claim.
         UUID token = UUID.randomUUID();
@@ -90,7 +95,7 @@ public final class RemoteImageDownloadService {
         // Capture synchronous failures too. Only the internal operation owns cleanup.
         return CompletableFuture.completedFuture(context)
                 .thenCompose(loaded -> loaded.candidate().state() == CandidateRecord.State.EXPECTED
-                        ? startFetch(session, loaded, token) : recoverStored(session, loaded))
+                        ? startFetch(session, loaded, token, started) : recoverStored(session, loaded))
                 .whenComplete((result, failure) -> key.deactivate(token));
     }
 
@@ -115,7 +120,7 @@ public final class RemoteImageDownloadService {
     }
 
     private CompletionStage<Result<CandidateRecord>> startFetch(Session session,
-                                                                DownloadContext context, UUID claim) {
+                                                                DownloadContext context, UUID claim, Runnable onStarted) {
         String observed = context.remote().fetchClaim();
         UUID previousClaim;
         try {
@@ -170,6 +175,11 @@ public final class RemoteImageDownloadService {
                     if (started.status() != Status.OK) {
                         return completed(CandidateResults.copyFailure(started));
                     }
+                    try {
+                        onStarted.run();
+                    } catch (RuntimeException ignored) {
+                        // The durable claim already belongs to this GET. Notification is best effort.
+                    }
                     return fetch(session, context, claim);
                 });
     }
@@ -195,6 +205,11 @@ public final class RemoteImageDownloadService {
     private CompletionStage<Result<CandidateRecord>> fetchFailed(
             Session session, DownloadContext context, UUID claim, Result<?> failure) {
         String error = failure.problem().code().name();
+        String message = switch (failure.problem().code()) {
+            case FORBIDDEN -> "图片地址已过期或访问被拒，请核对原任务，不会重新生成";
+            case RESOURCE_UNREADABLE -> "下载内容不是可用图片，请核对原任务，不会重新生成";
+            default -> "图片下载失败，可恢复原图，不会重新生成";
+        };
         return transactions.write(session, () -> {
                     if (!repository.markRemoteFetchFailed(session,
                             context.candidate().candidateId(), claim, error)) {
@@ -216,13 +231,12 @@ public final class RemoteImageDownloadService {
                     if (!repository.updateAttemptAfterSend(session, context.task().taskId(),
                             attempt.attemptNo(), attempt.phase(), AttemptRecord.Phase.DELIVERING,
                             attempt.remoteOutcome(), AttemptRecord.DeliveryState.FAILED_RETRYABLE,
-                            null, attempt.externalJobId(), error, "图片下载失败，可恢复原图，不会重新生成",
+                            null, attempt.externalJobId(), error, message,
                             Math.incrementExact(attempt.fetchFailures()))) {
                         throw new IllegalStateException("download failure not updated");
                     }
                     if (!repository.updateTaskStatus(session, context.task().taskId(),
-                            task.state(), TaskState.RUNNING, clock.instant(),
-                            "图片下载失败，可重试；不会重新生成")) {
+                            task.state(), TaskState.RUNNING, clock.instant(), message)) {
                         throw new IllegalStateException("download failure task not updated");
                     }
                     return CandidateResults.ok(Unit.DONE);

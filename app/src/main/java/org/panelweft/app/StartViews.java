@@ -45,13 +45,14 @@ final class StartViews implements TabProvider {
 
     @Override public WorkspaceTab create(Location target) {
         if (target.view() == View.PROJECTS) return new OverviewTab(runtime, workbench, target);
-        return settings(workbench.themes(), workbench.desktop(), () -> {
+        return settings(workbench.themes(), workbench.desktop(), workbench.imageServices(), () -> {
             workbench.resetLayout();
             workbench.notifyUser("已恢复默认布局", Optional.empty());
         });
     }
 
-    static WorkspaceTab settings(ThemeManager themes, Desktop desktop, Runnable resetLayout) {
+    static WorkspaceTab settings(ThemeManager themes, Desktop desktop,
+                                 org.panelweft.generation.workspace.ServiceSession services, Runnable resetLayout) {
         var light = new ToggleButton("浅色", Icon.SUN.node());
         var dark = new ToggleButton("深色", Icon.MOON.node());
         var group = new ToggleGroup();
@@ -72,6 +73,11 @@ final class StartViews implements TabProvider {
         var palette = Ui.row(8, label("界面主题", "section"), Ui.spacer(), light, dark);
         var layout = Ui.row(8, label("面板布局", "section"), Ui.spacer(), reset);
         var content = new VBox(16, label("应用设置", "headline"), new Separator(), palette);
+        if (services != null) {
+            var ai = Ui.button("配置 AI 服务", Icon.SETTINGS, () -> services.settings(content.getScene().getWindow()));
+            ai.setId("settings-ai");
+            content.getChildren().add(Ui.row(8, label("图像生成", "section"), Ui.spacer(), ai));
+        }
         var bindings = new java.util.ArrayList<Runnable>();
         if (desktop != null) {
             var compact = option("紧凑导航栏（仅图标）", "compact", desktop.compactProperty(), bindings);

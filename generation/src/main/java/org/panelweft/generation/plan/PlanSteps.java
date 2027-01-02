@@ -99,7 +99,7 @@ final class PlanSteps {
                 }
                 var shots = inputs.stream().filter(l -> l.use() == Use.SOURCE).toList();
                 if (shots.size() != 1 || !shots.getFirst().input().equals(entry.exact())
-                        || inputs.stream().anyMatch(l -> !Set.of(Use.CHARACTER, Use.SCENE, Use.SOURCE).contains(l.use()))) {
+                        || inputs.stream().anyMatch(l -> !Set.of(Use.CHARACTER, Use.SCENE, Use.PROP, Use.SOURCE).contains(l.use()))) {
                     return reject("计划指定的分镜或生成输入不符");
                 }
                 return tx.read(session, () -> {

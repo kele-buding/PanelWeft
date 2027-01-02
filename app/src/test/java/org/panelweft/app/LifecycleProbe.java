@@ -45,8 +45,10 @@ public final class LifecycleProbe {
         if (!ok) throw new AssertionError(message);
     }
 
-    void start() throws Exception {
-        catalog = ProjectRuntime.production(home);
+    void start() throws Exception { start(ImageServices.production()); }
+
+    void start(ImageServices images) throws Exception {
+        catalog = ProjectRuntime.production(home, images);
         var settings = LocalState.read(home.resolve("desktop.properties"));
         change(() -> {
             Thread.currentThread().setUncaughtExceptionHandler((thread, error) -> {

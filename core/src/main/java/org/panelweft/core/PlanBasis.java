@@ -69,7 +69,7 @@ record PlanBasis(GraphSnapshot graph, Map<UUID, Cause> causes, Set<UUID> occupie
                 }
                 if (step.work() == Work.GENERATE) {
                     if (link.use() == Use.SOURCE && graph.assets.get(ref.asset()).kind() == Kind.SHOT) shots++;
-                    else if (link.use() != Use.CHARACTER && link.use() != Use.SCENE) {
+                    else if (link.use() != Use.CHARACTER && link.use() != Use.SCENE && link.use() != Use.PROP) {
                         return invalid(position, "当前生成只支持正式分镜及角色、场景文本，请改为手改");
                     }
                 }

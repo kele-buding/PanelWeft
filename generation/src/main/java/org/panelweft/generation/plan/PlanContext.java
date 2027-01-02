@@ -20,7 +20,7 @@ public record PlanContext(Location entry, Plan plan, Step step, Detail target,
 
     public List<Link> selectedLinks() {
         return inputs.stream().filter(link -> link.use() != Use.SOURCE)
-                .sorted(java.util.Comparator.comparingInt(link -> link.use() == Use.CHARACTER ? 0 : 1))
+                .sorted(java.util.Comparator.comparingInt(link -> link.use() == Use.CHARACTER ? 0 : link.use() == Use.SCENE ? 1 : 2))
                 .toList();
     }
 

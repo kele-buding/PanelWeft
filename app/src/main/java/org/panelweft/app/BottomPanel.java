@@ -19,7 +19,7 @@ final class BottomPanel extends BorderPane {
     private Node strip;
     private boolean records;
 
-    BottomPanel(Consumer<JobView> cancel, Runnable hide) {
+    BottomPanel(Consumer<JobView> cancel, java.util.function.Function<JobView, Runnable> details, Runnable hide) {
         tasks.setId("bottom-jobs");
         images.setId("bottom-images");
         log.setId("bottom-notices");
@@ -30,6 +30,7 @@ final class BottomPanel extends BorderPane {
         images.setOnAction(e -> display(images, strip));
         images.managedProperty().bind(images.visibleProperty());
         images.setVisible(false);
+        jobs.setId("bottom-job-list");
         jobs.setPlaceholder(Ui.label("当前没有后台任务", "muted"));
         notices.setPlaceholder(Ui.label("暂无通知", "muted"));
         jobs.setCellFactory(list -> new ListCell<>() {
@@ -42,7 +43,9 @@ final class BottomPanel extends BorderPane {
                 var detail = describe(job);
                 setText(detail);
                 setTooltip(new Tooltip(detail));
-                if (job.cancellable() && switch (job.state()) {
+                var open = details.apply(job);
+                if (open != null) setGraphic(Ui.button("查看任务", Icon.CLOCK, open));
+                else if (job.cancellable() && switch (job.state()) {
                     case QUEUED, RUNNING -> true;
                     default -> false;
                 }) setGraphic(Ui.button("取消", Icon.CLOSE, () -> cancel.accept(job)));
@@ -84,7 +87,7 @@ final class BottomPanel extends BorderPane {
     void update(JobView job) {
         var rows = jobs.getItems();
         for (int i = 0; i < rows.size(); i++) {
-            if (rows.get(i).job().equals(job.job())) {
+            if (rows.get(i).session().equals(job.session()) && rows.get(i).job().equals(job.job())) {
                 rows.set(i, job);
                 return;
             }
@@ -98,7 +101,7 @@ final class BottomPanel extends BorderPane {
             case QUEUED, RUNNING -> p.stage() + (p.total() == null ? "" : " " + p.completed() + "/" + p.total());
             case CANCELLING -> "正在取消";
             case CANCELLED -> "已取消";
-            case COMPLETED -> "已完成";
+            case COMPLETED -> Objects.requireNonNullElse(job.message(), "已完成");
             case FAILED -> job.message() == null ? "未完成，请核对" : job.message();
         };
     }

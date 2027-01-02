@@ -9,6 +9,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -37,11 +38,14 @@ public final class ResponseStore {
             throw new IllegalArgumentException("invalid response limit");
         }
         try {
-            Files.createDirectories(authorizedDirectory);
-            this.root = authorizedDirectory.toRealPath();
-            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
-                throw new IllegalArgumentException("response directory is not a directory");
-            }
+            Path folder = authorizedDirectory.toAbsolutePath().normalize();
+            if (folder.getParent() == null) throw new IllegalArgumentException("invalid response directory");
+            Files.createDirectories(folder);
+            // Ancestors may be aliases (e.g. /var on macOS). The project-owned leaf itself
+            // must never redirect response files through a symlink or a directory junction.
+            this.root = folder.getParent().toRealPath().resolve(folder.getFileName());
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) || !root.equals(root.toRealPath()))
+                throw new IllegalArgumentException("invalid response directory");
         } catch (IOException failure) {
             throw new IllegalArgumentException("cannot prepare response directory", failure);
         }
@@ -93,28 +97,51 @@ public final class ResponseStore {
             throw new FileAlreadyExistsException(target.toString());
         }
         String digest = sha256(bytes);
-        try (var channel = FileChannel.open(part, StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-            ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
+        if (!root.equals(root.toRealPath())) throw new IOException("response directory changed");
+        Object created = null;
+        try {
+            try (var channel = FileChannel.open(part, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                created = identity(part);
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) channel.write(buffer);
+                channel.force(true);
             }
-            channel.force(true);
-        }
-        if (!matches(part, digest, bytes.length)) {
-            throw new IOException("staged response did not verify");
+            if (!matches(part, digest, bytes.length)) {
+                throw new IOException("staged response did not verify");
+            }
+        } catch (IOException failure) {
+            // Only this writer can prove a failed, unpublished transfer. A previous partial file,
+            // a replacement or an unidentifiable file must survive for explicit reconciliation.
+            try {
+                if (created != null && root.equals(root.toRealPath()) && created.equals(identity(part))) {
+                    Files.deleteIfExists(part);
+                }
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
         return new StagedResponse(part, target, finalRef, digest, bytes.length);
     }
 
+    private static Object identity(Path file) throws IOException {
+        var attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile()) return null;
+        // Windows JDK 21 has no BasicFileAttributes.fileKey(). Keep the creation timestamp of
+        // the name we exclusively created instead; a replacement is not ours to remove.
+        return attributes.fileKey() != null ? attributes.fileKey() : attributes.creationTime();
+    }
+
     public void publish(StagedResponse staged) throws IOException {
         Objects.requireNonNull(staged, "staged");
-        if (!Files.exists(staged.part(), LinkOption.NOFOLLOW_LINKS)) {
-            if (Files.exists(staged.finalPath(), LinkOption.NOFOLLOW_LINKS)) {
-                return;
-            }
-            throw new IOException("staged response is missing");
+        if (Files.exists(staged.finalPath(), LinkOption.NOFOLLOW_LINKS)) {
+            if (matches(staged.finalPath(), staged.sha256(), staged.byteSize())) return;
+            throw new FileAlreadyExistsException(staged.finalPath().toString());
         }
+        if (!root.equals(staged.finalPath().getParent())
+                || !matches(staged.part(), staged.sha256(), staged.byteSize()))
+            throw new IOException("staged response changed");
         Files.move(staged.part(), staged.finalPath(), StandardCopyOption.ATOMIC_MOVE);
     }
 
@@ -128,12 +155,25 @@ public final class ResponseStore {
                 || Files.size(file) != expectedSize || expectedSize > maxBytes) {
             return false;
         }
-        return sha256(Files.readAllBytes(file)).equals(expectedSha256);
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            var hash = digest();
+            var block = new byte[64 * 1024];
+            long total = 0;
+            for (int n; (n = input.read(block)) != -1;) {
+                if ((total += n) > expectedSize) return false;
+                hash.update(block, 0, n);
+            }
+            return total == expectedSize && HexFormat.of().formatHex(hash.digest()).equals(expectedSha256);
+        }
     }
 
     public static String sha256(byte[] bytes) {
+        return HexFormat.of().formatHex(digest().digest(bytes));
+    }
+
+    private static MessageDigest digest() {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException(impossible);
         }
