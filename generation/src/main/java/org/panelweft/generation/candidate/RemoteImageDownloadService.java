@@ -195,6 +195,11 @@ public final class RemoteImageDownloadService {
     private CompletionStage<Result<CandidateRecord>> fetchFailed(
             Session session, DownloadContext context, UUID claim, Result<?> failure) {
         String error = failure.problem().code().name();
+        String message = switch (failure.problem().code()) {
+            case FORBIDDEN -> "图片地址已过期或访问被拒，请核对原任务，不会重新生成";
+            case RESOURCE_UNREADABLE -> "下载内容不是可用图片，请核对原任务，不会重新生成";
+            default -> "图片下载失败，可恢复原图，不会重新生成";
+        };
         return transactions.write(session, () -> {
                     if (!repository.markRemoteFetchFailed(session,
                             context.candidate().candidateId(), claim, error)) {
@@ -216,13 +221,12 @@ public final class RemoteImageDownloadService {
                     if (!repository.updateAttemptAfterSend(session, context.task().taskId(),
                             attempt.attemptNo(), attempt.phase(), AttemptRecord.Phase.DELIVERING,
                             attempt.remoteOutcome(), AttemptRecord.DeliveryState.FAILED_RETRYABLE,
-                            null, attempt.externalJobId(), error, "图片下载失败，可恢复原图，不会重新生成",
+                            null, attempt.externalJobId(), error, message,
                             Math.incrementExact(attempt.fetchFailures()))) {
                         throw new IllegalStateException("download failure not updated");
                     }
                     if (!repository.updateTaskStatus(session, context.task().taskId(),
-                            task.state(), TaskState.RUNNING, clock.instant(),
-                            "图片下载失败，可重试；不会重新生成")) {
+                            task.state(), TaskState.RUNNING, clock.instant(), message)) {
                         throw new IllegalStateException("download failure task not updated");
                     }
                     return CandidateResults.ok(Unit.DONE);

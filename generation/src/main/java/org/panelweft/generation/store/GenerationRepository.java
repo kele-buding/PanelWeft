@@ -1030,7 +1030,7 @@ public final class GenerationRepository {
         Objects.requireNonNull(candidateId, "candidateId");
         Objects.requireNonNull(retainOperationId, "retainOperationId");
         Objects.requireNonNull(retainedAt, "retainedAt");
-        return sql().update("""
+        boolean retained = sql().update("""
                 UPDATE gen_candidate SET state='AVAILABLE',retained_at=?,message=?,
                        revision=revision+1
                  WHERE candidate_id=? AND state='RETAIN_PENDING'
@@ -1041,6 +1041,13 @@ public final class GenerationRepository {
                 """, retainedAt.toString(), message, candidateId.value().toString(),
                 retainOperationId.value().toString(),
                 session.project().value().toString()) == 1;
+        // Only a committed Core original makes a signed download query unnecessary.
+        // Keep the host, path and attempt evidence. A rollback also restores the recovery URL.
+        if (retained) sql().update("""
+                UPDATE gen_remote_image SET source_url=substr(source_url,1,instr(source_url,'?')-1)
+                 WHERE candidate_id=? AND instr(source_url,'?')>1
+                """, candidateId.value().toString());
+        return retained;
     }
 
     /**
