@@ -8,8 +8,9 @@ import java.nio.channels.Channels;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
 import org.panelweft.api.*;
-import org.panelweft.generation.LocalGeneration;
+import org.panelweft.generation.workspace.ServicePreferences;
 import org.panelweft.app.OutputFiles.Evidence;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -18,10 +19,10 @@ import static org.panelweft.core.Results.*;
 import static org.panelweft.app.OutputFiles.*;
 
 /** App-owned output grants. The renderer receives an existing, empty temporary file, never a directory grant. */
-final class OutputPlatform implements PlatformService, AutoCloseable {
+final class OutputPlatform implements ServicePreferences, AutoCloseable {
     private final ExecutorService worker = Executors.newSingleThreadExecutor(
             Thread.ofPlatform().daemon().name("panelweft-output").factory());
-    private final NativeCredentialStore credentials = new NativeCredentialStore();
+    private final ServiceProfiles services;
     private final Supplier<Optional<Context>> active;
     private final Path journal;
     private final Map<UUID, Grant> grants = new HashMap<>();
@@ -30,11 +31,18 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
     private int operations;
 
     OutputPlatform(Path home, Supplier<Optional<Context>> active) {
+        this(home, active, NativeVault::load);
+    }
+
+    OutputPlatform(Path home, Supplier<Optional<Context>> active, Supplier<NativeCredentialStore.Vault> vault) {
+        services = new ServiceProfiles(home, new NativeCredentialStore(vault));
         this.active = active;
         this.journal = home.toAbsolutePath().normalize().resolve("output-recovery");
     }
 
-    CredentialStore credentials() { return credentials; }
+    CredentialStore credentials() { return services; }
+
+    void onSettingsChanged(Consumer<ServiceSetting> listener) { services.onChange(listener); }
 
     private record Grant(Session session, OutputTarget target, String directory, String temporary, Evidence previous,
                          OutputLock owner) {}
@@ -342,21 +350,31 @@ final class OutputPlatform implements PlatformService, AutoCloseable {
 
     @Override public CompletionStage<Result<PlatformInfo>> capabilities() {
         return CompletableFuture.supplyAsync(() -> ok(new PlatformInfo(System.getProperty("os.name"),
-                Desktop.isDesktopSupported(), credentials.available())), worker);
+                Desktop.isDesktopSupported(), services.available())), worker);
     }
 
     @Override public CompletionStage<Result<List<ServiceSetting>>> settings() {
-        return completedFuture(ok(List.of(LocalGeneration.MOCK)));
+        return services.settings();
     }
 
     @Override public CompletionStage<Result<ServiceSetting>> configure(ServiceSetting setting) {
-        return completedFuture(fail(Code.PROVIDER_UNAVAILABLE));
+        return services.configure(setting, null);
+    }
+
+    @Override public CompletionStage<Result<ServiceSetting>> configure(ServiceSetting setting, Parameters parameters) {
+        return services.configure(setting, parameters);
+    }
+
+    @Override public String settingsWarning() { return services.warning(); }
+
+    @Override public Parameters defaults(ServiceSetting setting) {
+        return services.defaults(setting);
     }
 
     @Override public void close() {
         worker.close();
         grants.values().forEach(grant -> grant.owner().close());
         grants.clear();
-        credentials.close();
+        services.close();
     }
 }

@@ -235,6 +235,35 @@ class ServiceConfigurationTest {
         assertTrue(cache.find(saved).isEmpty());
     }
 
+    @Test void failedProbeOnlyDisplaysLocalMessagesAndNeverUsesExternalDiagnostics() {
+        var saved = value(config.set(save(), sample())).setting();
+        provider = ignored -> completedFuture(problem("凭据无效，请核对密钥与地域"));
+        var known = await(config.probe(saved));
+        assertEquals(Code.CREDENTIAL_UNAVAILABLE, known.problem().code());
+        assertEquals("凭据无效，请核对密钥与地域", known.problem().message());
+        provider = ignored -> completedFuture(problem(DIAGNOSTIC));
+        rejected(config.probe(saved));
+        assertTrue(cache.find(saved).isEmpty());
+    }
+
+    @Test void delayedSettingsLookupCannotStartAnOlderProbeAfterANewerOneFinished() {
+        var saved = value(config.set(save(), sample())).setting();
+        var slow = new CompletableFuture<Result<List<ServiceSetting>>>();
+        host.delayedRead = slow;
+        var old = config.probe(saved);
+        await(host.readStarted);
+        var latest = value(config.probe(saved));
+        slow.complete(ok(List.of(MOCK, saved)));
+        rejected(old);
+        assertSame(latest, cache.find(saved).orElseThrow());
+        assertEquals(1, probes);
+    }
+
+    private static Result<ProviderCapabilities> problem(String message) {
+        return new Result<>(Status.FAILED, null, new Problem(Code.CREDENTIAL_UNAVAILABLE, message, null,
+                UUID.randomUUID(), List.of(), List.of(), List.of(), List.of(), null));
+    }
+
     private ServiceSetting save() {
         var draft = config.draft(null, DEFAULT_ADDRESS, BailianModels.DEFAULT_MODEL, true).value();
         return value(config.save(null, draft)).setting();
@@ -273,6 +302,8 @@ class ServiceConfigurationTest {
         private Endpoint bound;
         private char[] received;
         private CompletableFuture<Result<Unit>> pending;
+        private CompletableFuture<Result<List<ServiceSetting>>> delayedRead;
+        private final CompletableFuture<Void> readStarted = new CompletableFuture<>();
         private int reads, writes, statuses, changes;
         private boolean integrated, statusFailure, failChange, rejectWrites, failReading;
 
@@ -282,6 +313,12 @@ class ServiceConfigurationTest {
                         case "settings" -> {
                             reads++;
                             if (failReading) throw new IllegalStateException(DIAGNOSTIC);
+                            if (delayedRead != null) {
+                                var pendingRead = delayedRead;
+                                delayedRead = null;
+                                readStarted.complete(null);
+                                yield pendingRead;
+                            }
                             yield completedFuture(ok(saved == null ? List.of(MOCK) : List.of(MOCK, saved)));
                         }
                         case "configure" -> {
