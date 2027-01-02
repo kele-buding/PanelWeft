@@ -267,7 +267,7 @@ final class CandidateTab extends StudioTab {
             busy(false);
             if (error != null || result == null) message.setText("状态待核对，请重新读取");
             else if (result.status() != Status.OK) message.setText(result.problem().message());
-            else { studio.refresh(); load(); }
+            else { studio.jobs.reload(at.task()); studio.refresh(); load(); }
         }, studio::runLater);
     }
 
@@ -333,6 +333,7 @@ final class CandidateTab extends StudioTab {
                 if (closed) return;
                 if (failure != null || !Boolean.TRUE.equals(done)) { pending(); return; }
                 busy(false);
+                studio.jobs.reload(at.task());
                 studio.refresh();
                 if (review.pending() != null) { load(); return; }
                 if (delivery.canReconfirm()) {
